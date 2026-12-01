@@ -55,7 +55,8 @@ def staging_args(c, s=None, **kw):
 def old_prod(service, port, host_port, env=(), env_file=None):
     """Production arguments exactly as the pipeline built them before the contract grew."""
     cmd = ["docker", "run", "-d", "--name", f"gmshield-{service}", "--network", "gmshield-app",
-           "--restart", "unless-stopped", "--label", f"gmshield.service={service}", "--label", f"gmshield.sha={SHA}"]
+           "--restart", "unless-stopped", "--stop-timeout", "60",   # 60 s to stop since the mail queue
+           "--label", f"gmshield.service={service}", "--label", f"gmshield.sha={SHA}"]
     if port and host_port:
         cmd += ["-p", f"127.0.0.1:{host_port}:{port}"]
     for k, v in env:
@@ -295,7 +296,7 @@ class OptionTest(unittest.TestCase):
         args = prod_args(c, certs_dir=Path("/srv/ci/certs/api"), create=True)
         self.assertEqual(args, [
             "docker", "create", "--name", "gmshield-api", "--network", "gmshield-app", "--restart", "unless-stopped",
-            "--label", "gmshield.service=api", "--label", f"gmshield.sha={SHA}",
+            "--stop-timeout", "60", "--label", "gmshield.service=api", "--label", f"gmshield.sha={SHA}",
             "--read-only", "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--memory", "768m", "--cpus", "1.5", "--cgroup-parent", "containers.slice",
             "--tmpfs", "/tmp", "--tmpfs", "/run/app:size=16m",
