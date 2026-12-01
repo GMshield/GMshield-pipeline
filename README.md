@@ -581,7 +581,9 @@ in `~/gmshield-ci/secrets/<service>.env` (the backend's include `GMSHIELD_VAULT_
 `GMSHIELD_VAULT_INDEX_KEY`, Base64, Story 1.7: an existing vault key is never replaced, since data
 encrypted under it would be lost; no off-server copy exists until Epic 10; Story 1.9 adds empty
 placeholders `GMSHIELD_GOOGLE_CLIENT_ID=` and `GMSHIELD_GOOGLE_CLIENT_SECRET=`, which Dalton fills by
-hand and the script never overwrites; Story 1.10 adds `GMSHIELD_FRONTEND_CREDENTIAL`, one random secret
+hand and the script never overwrites; Story 8.1 adds the empty placeholder `GMSHIELD_MAIL_APP_PASSWORD=`
+the same way, for the Gmail app password of `resenhasecretarpg@gmail.com`, the one sender of every account
+mail, needed before `GMSHIELD_PASSWORD_SIGN_UP=true`; Story 1.10 adds `GMSHIELD_FRONTEND_CREDENTIAL`, one random secret
 written to both `backend.env` and `frontend.env`: the frontend sends it as `Authorization: Bearer` on
 every `/api/v1` call and the backend refuses any call without it; the script stops when the two files
 hold different values; Story 1.12 adds `GMSHIELD_WORKER_CREDENTIAL` the same way, written to both
@@ -622,7 +624,11 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
    `GMSHIELD_GOOGLE_CLIENT_SECRET` by hand in `~/gmshield-ci/secrets/backend.env`, from a Google OAuth
    client whose redirect URI is the backend contract's `GMSHIELD_PUBLIC_URL` followed by
    `/auth/google/callback` (`http://localhost:3000/auth/google/callback`, through the SSH tunnel to the
-   frontend); the backend refuses to start without them.
+   frontend); the backend refuses to start without them. Before turning on password sign-up
+   (`GMSHIELD_PASSWORD_SIGN_UP=true`, Story 8.1), fill `GMSHIELD_MAIL_APP_PASSWORD` the same way with an app
+   password of `resenhasecretarpg@gmail.com` (Google account, 2-Step Verification, App passwords; the spaces
+   Gmail shows may stay); the backend mails through `smtp.gmail.com:587` (STARTTLS) and refuses to start with
+   sign-up on and no app password.
 4. `bash deploy/stack.sh up` (also after `certs.sh issue --renew` or a new account list: it recreates
    each service whose certificates, accounts or start script changed since the last successful `up`)
 5. `sudo bash deploy/secure-ollama.sh apply`
