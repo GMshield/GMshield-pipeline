@@ -10,7 +10,8 @@
 #                                      the vault's master and index keys (Story 1.7, AD-19), the frontend's
 #                                      service credential (Story 1.10), the worker's credential (Story 1.12),
 #                                      and empty placeholders for the Google OAuth client id and secret
-#                                      (Story 1.9), which Dalton enters by hand and this script never overwrites
+#                                      (Story 1.9) and the Gmail app password of the mail sender (Story 8.1),
+#                                      which Dalton enters by hand and this script never overwrites
 #   ~/gmshield-ci/secrets/worker.env   Redis account worker, the Qdrant key (Epic 2) and the same worker
 #                                      credential as backend.env (Story 1.12: Authorization: Bearer on every
 #                                      /internal/v1 call)
@@ -61,10 +62,11 @@ setting() {  # setting <file> <key> <value>: a plain setting, once
   elif [ "$cur" = "$3" ]; then echo "    $2: already done"
   else echo "    $2: kept (differs from the default $3)"; fi
 }
-placeholder() {  # placeholder <file> <key>: a secret entered by hand; an empty KEY= once, a value never touched
+placeholder() {  # placeholder <file> <key> [why]: a secret entered by hand; an empty KEY= once, a value never touched
+  local why=${3:-the backend refuses to start without it}
   if has "$1" "$2"; then echo "    $2: already done (entered by hand)"
-  elif [ -f "$1" ] && grep -q "^$2=" "$1"; then echo "    $2: still empty; enter it by hand (the backend refuses to start without it)"
-  else put "$1" "$2" ""; echo "    $2: placeholder added; enter it by hand (the backend refuses to start without it)"; fi
+  elif [ -f "$1" ] && grep -q "^$2=" "$1"; then echo "    $2: still empty; enter it by hand ($why)"
+  else put "$1" "$2" ""; echo "    $2: placeholder added; enter it by hand ($why)"; fi
 }
 copied() {   # copied <from file> <from key> <to file> <to key>: the same secret in two places
   local src dst; src=$(value "$1" "$2"); dst=$(value "$3" "$4")
@@ -95,6 +97,11 @@ key_b64 "$B" GMSHIELD_VAULT_INDEX_KEY
 # being set in the backend's .gmshield/pipeline.toml). Created by Dalton in the Google Cloud console.
 placeholder "$B" GMSHIELD_GOOGLE_CLIENT_ID
 placeholder "$B" GMSHIELD_GOOGLE_CLIENT_SECRET
+# Story 8.1: the Gmail app password of resenhasecretarpg@gmail.com, the one sender of every account mail (sign-up
+# confirmation, recovery, password and email changes), sent through smtp.gmail.com:587 with STARTTLS. Created by
+# Dalton in that Google account (2-Step Verification, then App passwords). The backend needs it only once
+# GMSHIELD_PASSWORD_SIGN_UP=true; with sign-up off an empty value is fine.
+placeholder "$B" GMSHIELD_MAIL_APP_PASSWORD "needed before GMSHIELD_PASSWORD_SIGN_UP=true"
 # Story 1.10: the frontend's service credential. The backend refuses every /api/v1 call without it; the same
 # value goes into frontend.env below (copied dies when the two differ).
 secret "$B" GMSHIELD_FRONTEND_CREDENTIAL

@@ -122,6 +122,26 @@ class DataCredentialsTest(unittest.TestCase):
         self.assertNotIn("123-abc", res.stdout + res.stderr)
         self.assertEqual(b.stat().st_mode & 0o777, 0o600)
 
+    def test_mail_app_password_gets_an_empty_placeholder_that_is_never_overwritten(self):
+        b = self.base / "gmshield-ci/secrets/backend.env"
+        res = self.ok()
+        self.assertEqual(env_file(b)["GMSHIELD_MAIL_APP_PASSWORD"], "")
+        self.assertIn("GMSHIELD_MAIL_APP_PASSWORD: placeholder added; enter it by hand "
+                      "(needed before GMSHIELD_PASSWORD_SIGN_UP=true)", res.stdout)
+        res = self.ok()
+        self.assertIn("GMSHIELD_MAIL_APP_PASSWORD: still empty; enter it by hand", res.stdout)
+        self.assertEqual(b.read_text().count("GMSHIELD_MAIL_APP_PASSWORD="), 1)
+        # Entered by hand (Gmail shows it in four groups): kept as it is, never printed.
+        b.write_text(b.read_text().replace("GMSHIELD_MAIL_APP_PASSWORD=\n",
+                                           "GMSHIELD_MAIL_APP_PASSWORD=wxyz wxyz wxyz wxyz\n"))
+        before = self.digests()
+        res = self.ok()
+        self.assertEqual(self.digests(), before)
+        self.assertEqual(env_file(b)["GMSHIELD_MAIL_APP_PASSWORD"], "wxyz wxyz wxyz wxyz")
+        self.assertIn("GMSHIELD_MAIL_APP_PASSWORD: already done (entered by hand)", res.stdout)
+        self.assertNotIn("wxyz", res.stdout + res.stderr)
+        self.assertEqual(b.stat().st_mode & 0o777, 0o600)
+
     def test_backend_settings_use_its_own_accounts_and_verified_tls(self):
         self.ok()
         b = env_file(self.base / "gmshield-ci/secrets/backend.env")
