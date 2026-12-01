@@ -459,6 +459,9 @@ def volume_name(c: Contract, m: Mount, run_id: str = "") -> str:
 
 # ---------------------------------------------------------------- docker run arguments
 
+PROD_STOP_TIMEOUT = 60   # seconds; see container_args
+
+
 def container_args(c: Contract, s: Settings, role: str, *, name: str, image: str, network: str,
                    labels: Sequence[str] = (), env_file: Path | None = None, run_id: str = "",
                    certs_dir: Path | None = None, create: bool = False, alias: str | None = "app",
@@ -478,8 +481,11 @@ def container_args(c: Contract, s: Settings, role: str, *, name: str, image: str
     verb = ["docker", "create"] if create else ["docker", "run"]
     detach = [] if create else ["-d"]
     if role == "production":
+        # PROD_STOP_TIMEOUT: docker stop (a deploy), a restart and the host's shutdown give the app this long
+        # after SIGTERM before SIGKILL, instead of Docker's 10 s: the backend first finishes its requests,
+        # then sends the mails still queued (up to 20 s).
         cmd = [*verb, *detach, "--name", name, "--network", network, "--restart", "unless-stopped",
-               "--label", f"gmshield.service={c.service}", "--label", f"gmshield.sha={image.rsplit(':', 1)[-1]}"]
+               "--stop-timeout", str(PROD_STOP_TIMEOUT), "--label", f"gmshield.service={c.service}", "--label", f"gmshield.sha={image.rsplit(':', 1)[-1]}"]
         if c.http and c.host_port:
             cmd += ["-p", f"127.0.0.1:{c.host_port}:{c.port}"]
         for k, v in c.env.items():
