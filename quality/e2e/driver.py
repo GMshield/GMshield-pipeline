@@ -10,7 +10,12 @@ config.json (written by the pipeline): {"base", "pdf", "question", "username", "
 looks for comes from it, so a reworded label never breaks the test, only a renamed key does.
 
 Steps, each with its own time limit (and never past the whole budget), recorded in <out>/result.json as
-{step, status, seconds, error}: sign_in, upload, accept, ask, open_reference. The first failure stops the run (later
+{step, status, seconds, error}: sign_in, upload, accept, ask, open_reference. From frontend Story 10.5 a new account
+lands on the first-run guidance: sign_in creates the system and the campaign with its suggested names, and accept ends
+it with "Ask the first question". With a backend older than public contract 1.90.0 (it sends no first-run state and
+still gives a new account its starter system and campaign) no guidance shows, and the steps run as before, whatever the
+frontend; a 1.90.0 backend with a frontend older than the guidance cannot pass, since that frontend cannot create the
+campaign a new account no longer gets. The first failure stops the run (later
 steps are not_run) and leaves <out>/<step>-failed.png. A Content-Security-Policy violation the browser reports during a
 step fails that step. Exit status 0 only when every step passed.
 
@@ -55,6 +60,15 @@ class Messages:
         parts = re.split(r"\{\w+\}", self(key))
         return re.compile("^" + r"\d[\d,.]*".join(re.escape(x) for x in parts) + "$")
 
+    def has(self, key: str) -> bool:
+        """Whether the frontend has the text `key` (a newer frontend's message, absent from an older one)."""
+        node = self.data
+        for part in key.split("."):
+            if not isinstance(node, dict) or part not in node:
+                return False
+            node = node[part]
+        return isinstance(node, str)
+
     def prefix(self, key: str) -> str:
         """The text before the message's first placeholder."""
         return self(key).split("{", 1)[0].strip()
@@ -69,6 +83,7 @@ class Driver:
         self.material_url = ""
         self.reference = None
         self.deadline = 0.0
+        self.guided = False
 
     # -- helpers
     def left(self) -> float:
@@ -122,10 +137,50 @@ class Driver:
         # conversation, /questions/new, where the first question makes the conversation.
         self.go("/questions/new")
         # The backend has just started: its first answers can outlast the frontend's backend timeout, so this first
-        # page may render "service unavailable" with no composer. Reload until it appears, as a GM would.
+        # page may render "service unavailable" with no composer. Reload until it appears, as a GM would. From frontend
+        # Story 10.5 a new account sees the first-run guidance there instead, until it ends it.
         composer = page.get_by_label(m("conversation.composer.label"), exact=True)
-        self.until(lambda: self.visible(composer), "the questions screen never showed its composer", every=2.0,
+        guide = (page.get_by_role("heading", level=1, name=m("firstRun.title"), exact=True)
+                 if m.has("firstRun.title") else None)
+
+        def landed():
+            if guide is not None and self.visible(guide):
+                return "guide"
+            return "composer" if self.visible(composer) else None
+        where = self.until(landed, "the questions screen never showed its composer", every=2.0, reload_every=10.0)
+        if where == "guide":
+            self.follow_guidance()
+
+    def follow_guidance(self) -> None:
+        """Steps 1 and 2 of the first-run guidance (frontend Story 10.5): the system and the campaign, each with the name
+        the guidance suggests; then step 3's "Add a material" shows. The upload step adds the material."""
+        m, page = self.m, self.page
+        self.guided = True
+        steps = page.get_by_role("list", name=m("firstRun.steps"), exact=True)
+        for kind in ("system", "campaign"):
+            name = m(f"firstRun.{kind}.suggested")
+            done = steps.get_by_text(m(f"firstRun.{kind}.done", name=name), exact=True)
+            steps.get_by_label(m(f"firstRun.{kind}.name"), exact=True).fill(name, timeout=self.ms())
+            steps.get_by_role("button", name=m(f"firstRun.{kind}.submit"), exact=True).click(timeout=self.ms())
+            self.until(lambda: self.visible(done), f"the guidance's {kind} step was not checked off", every=1.0,
+                       reload_every=15.0)
+        add = steps.get_by_role("button", name=m("firstRun.material.add"), exact=True)
+        self.until(lambda: self.visible(add), "the guidance's material step never opened", every=1.0,
+                   reload_every=15.0)
+
+    def finish_guidance(self) -> None:
+        """Ends the first-run guidance with "Ask the first question" (frontend Story 10.5), which opens a new question;
+        nothing when sign_in found no guidance."""
+        if not self.guided:
+            return
+        m, page = self.m, self.page
+        self.go("/questions")
+        ask = page.get_by_role("button", name=m("firstRun.finished.ask"), exact=True)
+        self.until(lambda: self.visible(ask), "the guidance never offered the first question", every=2.0,
                    reload_every=10.0)
+        ask.click(timeout=self.ms())
+        page.wait_for_url(re.compile(r"/questions/new(?:[?#].*)?$"), timeout=self.ms())
+        self.guided = False
 
     def upload(self) -> None:
         m, page = self.m, self.page
@@ -179,6 +234,8 @@ class Driver:
                 raise StepFailed(f"the accept was refused: {alert.first.inner_text().strip()[:200]}")
             return not self.visible(accept) and self.visible(ready)
         self.until(accepted, "the material was not ready after Accept", every=2.0, reload_every=30.0)
+        # Frontend Story 10.5: the guidance ends here, the material accepted.
+        self.finish_guidance()
         # A new conversation (frontend Story 3.10): its screen shows the indexing notice and the composer `ask` uses.
         self.go("/questions/new")
         pending = page.get_by_text(re.compile("^" + re.escape(m.prefix("notice.indexing"))))

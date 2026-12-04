@@ -377,6 +377,142 @@ class DriverSignInAddressTest(unittest.TestCase):
         self.assertEqual(self.opened({"/sign-in": None}), ["/sign-in"])
 
 
+class DriverFirstRunTest(unittest.TestCase):
+    """Frontend Story 10.5, with a stand-in page that plays the guidance from what the driver presses. With the
+    guidance on screen, sign_in follows it (the system and the campaign with the suggested names) and accept ends it
+    before /questions/new. Without the guidance messages, or without guidance on screen, the steps run as before; against
+    a 1.90.0 backend that needs a frontend with the guidance, since a new account there gets no campaign."""
+    BASE = "http://localhost:3000"
+    EN = {
+        "signIn": {"google": "Continue with Google"},
+        "username": {"label": "Username", "terms": "I accept", "submit": "Continue"},
+        "conversation": {"composer": {"label": "Your question"}},
+    }
+    FIRST_RUN = {
+        "title": "Getting started",
+        "steps": "Steps of the getting-started guide",
+        "system": {"name": "System name", "suggested": "Untitled system", "submit": "Create",
+                   "done": "System \u00ab{name}\u00bb created."},
+        "campaign": {"name": "Campaign name", "suggested": "First campaign", "submit": "Create",
+                     "done": "Campaign \u00ab{name}\u00bb created."},
+        "material": {"add": "Add a material"},
+        "finished": {"ask": "Ask the first question"},
+    }
+
+    def page(self, guidance: bool):
+        base = self.BASE
+
+        class Locator:
+            def __init__(self, page, key):
+                self.page, self.key = page, key
+                self.first = self
+
+            def count(self):
+                return 1 if self.page.shown(self.key) else 0
+
+            def is_visible(self):
+                return self.page.shown(self.key)
+
+            def fill(self, value, **_):
+                self.page.actions.append(("fill", self.key[-1], value))
+
+            def check(self, **_):
+                self.page.actions.append(("check", self.key[-1]))
+
+            def click(self, **_):
+                self.page.click(self.key)
+
+            def get_by_role(self, role, name=None, **_):
+                return Locator(self.page, ("role", role, name))
+
+            def get_by_label(self, label, **_):
+                return Locator(self.page, ("label", label))
+
+            def get_by_text(self, text, **_):
+                return Locator(self.page, ("text", text))
+
+        class Page(Locator):
+            def __init__(self):
+                super().__init__(self, ("page",))
+                self.guidance, self.done, self.actions = guidance, set(), []
+
+            def goto(self, url, **_):
+                self.actions.append(("goto", url.removeprefix(base)))
+                return type("Response", (), {"status": 200})()
+
+            def reload(self, **_):
+                self.actions.append(("reload",))
+
+            def wait_for_url(self, pattern, **_):
+                self.actions.append(("wait_for_url", pattern.pattern))
+
+            def shown(self, key):
+                if key == ("role", "heading", "Getting started"):
+                    return self.guidance
+                if key == ("label", "Your question"):
+                    return not self.guidance
+                if key == ("text", "System \u00abUntitled system\u00bb created."):
+                    return "system" in self.done
+                if key in (("text", "Campaign \u00abFirst campaign\u00bb created."), ("role", "button", "Add a material")):
+                    return "campaign" in self.done
+                if key == ("role", "button", "Ask the first question"):
+                    return self.guidance and "material" in self.done
+                return True
+
+            def click(self, key):
+                self.actions.append(("click", key[-1]))
+                if key == ("role", "button", "Create"):
+                    self.done.add("campaign" if "system" in self.done else "system")
+                if key == ("role", "button", "Ask the first question"):
+                    self.guidance = False
+
+        return Page()
+
+    def driver(self, page, first_run: bool):
+        mod = load_driver()
+        m = mod.Messages.__new__(mod.Messages)
+        m.data = {**self.EN, **({"firstRun": self.FIRST_RUN} if first_run else {})}
+        d = mod.Driver({"base": self.BASE + "/", "username": "e2e_user"}, page, m, None)
+        d.deadline = e2e.time.monotonic() + 60
+        return d
+
+    def test_a_new_account_creates_the_system_and_the_campaign_with_the_suggested_names(self):
+        page = self.page(guidance=True)
+        d = self.driver(page, first_run=True)
+        d.sign_in()
+        fills = [a for a in page.actions if a[0] == "fill"]
+        self.assertEqual(fills, [("fill", "Username", "e2e_user"), ("fill", "System name", "Untitled system"),
+                                 ("fill", "Campaign name", "First campaign")])
+        self.assertEqual(page.done, {"system", "campaign"})
+        self.assertTrue(d.guided)
+        self.assertNotIn(("reload",), page.actions)
+
+    def test_accept_ends_the_guidance_with_ask_the_first_question(self):
+        page = self.page(guidance=True)
+        d = self.driver(page, first_run=True)
+        d.sign_in()
+        page.done.add("material")
+        page.actions.clear()
+        d.finish_guidance()
+        self.assertEqual(page.actions, [("goto", "/questions"), ("click", "Ask the first question"),
+                                        ("wait_for_url", r"/questions/new(?:[?#].*)?$")])
+        self.assertFalse(page.guidance)
+        self.assertFalse(d.guided)
+
+    def test_an_older_frontend_or_a_backend_without_the_state_runs_as_before(self):
+        for first_run in (False, True):
+            with self.subTest(first_run_messages=first_run):
+                page = self.page(guidance=False)
+                d = self.driver(page, first_run=first_run)
+                d.sign_in()
+                self.assertEqual([a for a in page.actions if a[0] == "fill"], [("fill", "Username", "e2e_user")])
+                self.assertEqual(page.actions[-1], ("goto", "/questions/new"))
+                self.assertFalse(d.guided)
+                page.actions.clear()
+                d.finish_guidance()
+                self.assertEqual(page.actions, [])
+
+
 class PdfTest(unittest.TestCase):
     def test_two_pages_holding_the_fact(self):
         pdf = e2e.pdf_bytes()
