@@ -101,13 +101,17 @@ class Driver:
         except Exception:  # noqa: BLE001 - a page that navigates meanwhile
             return False
 
-    def go(self, path: str) -> None:
-        self.page.goto(self.base + path, wait_until="load", timeout=self.ms(60))
+    def go(self, path: str):
+        """Opens the path; Playwright's response, or None when there is none."""
+        return self.page.goto(self.base + path, wait_until="load", timeout=self.ms(60))
 
     # -- the steps
     def sign_in(self) -> None:
         m, page = self.m, self.page
-        self.go("/")
+        # From frontend Story 10.1 the sign-in screen is at /sign-in; before it, that address is 404 and / is the screen.
+        response = self.go("/sign-in")
+        if response is not None and response.status == 404:
+            self.go("/")
         page.get_by_role("button", name=m("signIn.google"), exact=True).click(timeout=self.ms())
         page.wait_for_url(re.compile(r"/sign-in/username"), timeout=self.ms())
         page.get_by_label(m("username.label"), exact=True).fill(self.cfg["username"], timeout=self.ms())
