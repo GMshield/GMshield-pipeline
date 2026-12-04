@@ -49,6 +49,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import smtplib
 import socket
 import ssl
@@ -100,6 +101,21 @@ BACKUP_LABEL = "gmshield.backup=1"
 EXIT_OK, EXIT_FAILED, EXIT_BUSY, EXIT_OFFSITE = 0, 1, 2, 3
 POLL_LOCK_WAIT = 3600                       # the restore test waits this long for a pipeline run to end
 BACKEND_TIMEOUT = 900                       # the restore check: start, Flyway, replay, the whole library read back
+SOURCE_WAIT = 300                           # a missed night runs at boot: wait this long for postgres and the backend
+STEP = 300                                  # a short restic command: cat config, init, unlock, snapshots, one dump
+DUMP_TIMEOUT = 3600                         # pg_dump, bounded inside the container too (`timeout`)
+FILES_TIMEOUT = 3600                        # the files volume's snapshot
+PRUNE_TIMEOUT = 1800                        # forget --prune, each repository
+COPY_TIMEOUT = 7200                         # restic copy to R2
+RESTORE_TIMEOUT = 3600                      # the restore test's database, then its files
+STARTUP_ASSUMED = 180                       # tools.toml [limits] startup: the throwaway's Postgres and Redis
+# The longest each command can take, from its steps' own timeouts (plus a few seconds each for the alert and the
+# kills). deploy/install-backups.sh sets the service's TimeoutStartSec above their sum (tests check it).
+BACKUP_MAX_SECONDS = (3 * STEP + SOURCE_WAIT + 60 + 2 * 120 + DUMP_TIMEOUT + 120 + FILES_TIMEOUT + STEP
+                      + PRUNE_TIMEOUT + 2 * STEP + COPY_TIMEOUT + PRUNE_TIMEOUT + 3 * 30)
+RESTORE_TEST_MAX_SECONDS = (POLL_LOCK_WAIT + 30 + 2 * (6 * 60 + 3 * 120) + 3 * STEP + 3 * 60 + 4 * 60 + 2 * 300
+                            + 2 * (STARTUP_ASSUMED + 32) + 120 + RESTORE_TIMEOUT + 120 + RESTORE_TIMEOUT + 600
+                            + BACKEND_TIMEOUT + 3 * 60 + 30)
 
 # The backend's restore-check exit statuses (GMshield-backend README, "Restore check").
 CHECK_CODES = {70: "start_failed", 71: "manifest_invalid", 72: "sample_missing", 73: "decrypt_failed",
@@ -107,6 +123,8 @@ CHECK_CODES = {70: "start_failed", 71: "manifest_invalid", 72: "sample_missing",
 
 # The sample library as the restore check counts it (GMshield-backend materials.data.OwnerContents): every passage of
 # the reserved owner, and the pieces of its version files and complete uploads. One row, or none before Story 10.4.
+# GMshield-backend's RestoreCheckIntegrationTest.PIPELINE_SAMPLE_SQL runs this exact string against readBack()'s counts,
+# and tests/test_backups.py fails when it changes: change all three together.
 SAMPLE_SQL = (
     "select s.owner_id, s.system_id,"
     " (select count(*) from passage p where p.owner_id = s.owner_id),"
@@ -167,21 +185,41 @@ class Shell:
         The consumer's input is closed (its normal end) only when the producer exited 0 and, with `tail`, the last 2 KiB
         of its output hold it (pg_dump's closing comment; from PostgreSQL 17.6 an `unrestrict` line follows it);
         otherwise `kill` runs first (a `docker kill` of the consumer's container), so a consumer that stores what it
-        reads (restic) never sees a complete input.
+        reads (restic) never sees a complete input. A consumer that stops reading kills the producer. At `timeout`
+        a watchdog kills both (and runs `kill`): a stalled read, write or wait ends there, with exit 124.
         """
         full_env = {**os.environ, **env} if env else None
-        deadline = time.monotonic() + timeout
-        prod = subprocess.Popen(producer, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=full_env)
+        # The producer in its own process group: a kill reaches whatever it started, and its pipe closes.
+        prod = subprocess.Popen(producer, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=full_env,
+                                start_new_session=True)
         cons = subprocess.Popen(consumer, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 env=full_env)
+        expired = threading.Event()
+
+        def stop_producer() -> None:
+            with contextlib.suppress(OSError):
+                os.killpg(prod.pid, signal.SIGKILL)
+
+        def stop_consumer() -> None:
+            if kill:
+                self.run(kill, timeout=60)
+            with contextlib.suppress(OSError):
+                cons.kill()
+
+        def expire() -> None:               # the deadline: a stalled read, write or wait ends here
+            expired.set()
+            stop_producer()
+            stop_consumer()
+
+        watchdog = threading.Timer(timeout, expire)
+        watchdog.daemon = True
+        watchdog.start()
         out: list[bytes] = []
         reader = threading.Thread(target=lambda: out.append(cons.stdout.read()), daemon=True)
         reader.start()
         total, last, broken = 0, b"", False
         try:
             while True:
-                if time.monotonic() > deadline:
-                    raise subprocess.TimeoutExpired(producer, timeout)
                 chunk = prod.stdout.read(1 << 20)
                 if not chunk:
                     break
@@ -189,28 +227,26 @@ class Shell:
                 last = (last + chunk)[-2048:]
                 try:
                     cons.stdin.write(chunk)
-                except BrokenPipeError:
-                    broken = True
+                except (BrokenPipeError, OSError):
+                    broken = True               # the consumer is gone: the producer must not block on a full pipe
+                    stop_producer()
                     break
-            prod_rc = prod.wait(timeout=max(1, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            prod.kill()
-            prod_rc = 124
-        complete = prod_rc == 0 and not broken and (tail is None or tail in last)
-        if not complete:
-            if kill:
-                self.run(kill, timeout=60)
-            cons.kill()
-        with contextlib.suppress(BrokenPipeError, OSError):
-            cons.stdin.close()
-        try:
-            cons_rc = cons.wait(timeout=max(1, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            if kill:
-                self.run(kill, timeout=60)
-            cons.kill()
-            cons_rc = 124
+            prod_rc = prod.wait()
+            complete = not expired.is_set() and prod_rc == 0 and not broken and (tail is None or tail in last)
+            if not complete:
+                stop_consumer()
+            with contextlib.suppress(BrokenPipeError, OSError):
+                cons.stdin.close()
+            cons_rc = cons.wait()
+        finally:
+            watchdog.cancel()
+        if expired.is_set():
+            prod_rc = prod_rc if prod_rc == 0 else 124
+            cons_rc, complete = 124, False
         reader.join(timeout=30)
+        for pipe in (prod.stdout, cons.stdout):
+            with contextlib.suppress(OSError):
+                pipe.close()
         return Relayed(prod_rc, cons_rc, out[0] if out else b"", total, complete)
 
 
@@ -353,19 +389,19 @@ class Restic:
 
     def ensure(self, *, offsite: bool = False) -> None:
         """The repository, created when missing (off-site: with the local one's chunker parameters)."""
-        r = self.run(["cat", "config"], offsite=offsite, timeout=600)
+        r = self.run(["cat", "config"], offsite=offsite, timeout=STEP)
         if r.rc == 0:
             return
         if r.rc != 10:                          # 10: the repository does not exist
             raise Failure("repository_unreadable", exit=r.rc, repository="offsite" if offsite else "local")
         init = ["init", "--from-repo", LOCAL_REPO, "--copy-chunker-params"] if offsite else ["init"]
-        r = self.run(init, offsite=offsite, timeout=600)
+        r = self.run(init, offsite=offsite, timeout=STEP)
         if r.rc != 0:
             raise Failure("init_failed", exit=r.rc, repository="offsite" if offsite else "local")
 
     def unlock(self) -> None:
         """Every lock: the callers hold the backup lock, so no other restic of theirs runs (a killed one leaves one)."""
-        self.run(["unlock", "--remove-all"], timeout=600)
+        self.run(["unlock", "--remove-all"], timeout=STEP)
 
     def backup_stdin(self, producer: list[str], tags: list[str], timeout: int) -> tuple[Relayed, dict]:
         cmd, env, name = self._base(interactive=True)
@@ -382,7 +418,7 @@ class Restic:
         return r, summary(r.out)
 
     def snapshots(self) -> list[dict]:
-        r = self.run(["snapshots", "--tag", TAG, "--json"], timeout=600)
+        r = self.run(["snapshots", "--tag", TAG, "--json"], timeout=STEP)
         if r.rc != 0:
             raise Failure("snapshots_unreadable", exit=r.rc)
         try:
@@ -431,6 +467,7 @@ class Context:
     journal: Journal | None = None
     alerts: Alerts | None = None
     out: object = None
+    source_wait: int = SOURCE_WAIT              # tests: 0
 
     def __post_init__(self):
         self.journal = self.journal or Journal(self.s.state_dir, self.out)
@@ -449,16 +486,35 @@ def _secrets(ctx: Context) -> dict[str, str]:
     return values
 
 
+def _as_failure(e: Exception) -> Failure:
+    """A Failure as it is; anything else is `unexpected`, with its class name only (never its message)."""
+    return e if isinstance(e, Failure) else Failure("unexpected", errorType=type(e).__name__)
+
+
 def _run_id() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
 
 def manifest(ctx: Context, run: str) -> dict:
-    """The backup's manifest: time, the backend's image, the sample library's counts. Postgres unreachable: fails."""
-    image = ctx.shell.run(["docker", "inspect", "--format", "{{.Config.Image}}|{{.Image}}", BACKEND], timeout=60)
+    """The backup's manifest: time, the backend's image, the sample library's counts. Postgres unreachable: fails.
+
+    A night missed while the server was off runs at boot, maybe before postgres and the backend are up: the first
+    reads are retried for `ctx.source_wait` seconds.
+    """
+    deadline = time.monotonic() + ctx.source_wait
+    inspect = ["docker", "inspect", "--format", "{{.Config.Image}}|{{.Image}}", BACKEND]
+    while True:
+        image = ctx.shell.run(inspect, timeout=60)
+        try:
+            exists = _psql(ctx, SAMPLE_TABLE_SQL)
+            if image.rc == 0 or time.monotonic() >= deadline:
+                break
+        except Failure:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(10)
     ref, image_id = (image.text.split("|", 1) + [""])[:2] if image.rc == 0 else ("", "")
     sample = None
-    exists = _psql(ctx, SAMPLE_TABLE_SQL)
     if exists == "t":
         row = _psql(ctx, SAMPLE_SQL)
         if row:
@@ -497,27 +553,33 @@ def _backup(ctx: Context) -> int:
         restic.ensure()
         restic.unlock()
         made = _snapshots(ctx, restic, run)
-    except Failure as f:
+    except Exception as e:                      # noqa: BLE001 - every failure is a line and an alert
+        f = _as_failure(e)
         ctx.journal.line("backup.failed", run=run, code=f.code, **f.details)
         ctx.alerts.send("backup.failed", f.code, run=run, **f.details)
         return EXIT_FAILED
     ctx.journal.line("backup.done", run=run, seconds=round(time.monotonic() - started), **made)
     result = EXIT_OK
-    r = restic.run(["forget", "--tag", TAG, "--keep-within", KEEP_WITHIN, "--prune"], timeout=3600)
-    if r.rc != 0:
-        ctx.journal.line("backup.prune_failed", run=run, exit=r.rc)
-        ctx.alerts.send("backup.failed", "prune_failed", run=run, exit=r.rc, note="the backup itself was made")
+    try:
+        r = restic.run(["forget", "--tag", TAG, "--keep-within", KEEP_WITHIN, "--prune"], timeout=PRUNE_TIMEOUT)
+        if r.rc != 0:
+            raise Failure("prune_failed", exit=r.rc)
+    except Exception as e:                      # noqa: BLE001
+        f = _as_failure(e)
+        ctx.journal.line("backup.prune_failed", run=run, code=f.code, **f.details)
+        ctx.alerts.send("backup.failed", f.code, run=run, note="the backup itself was made", **f.details)
         result = EXIT_OFFSITE
     try:
         restic.ensure(offsite=True)
-        c = restic.run(["copy", "--tag", TAG], offsite=True, timeout=4 * 3600)
+        c = restic.run(["copy", "--tag", TAG], offsite=True, timeout=COPY_TIMEOUT)
         if c.rc != 0:
             raise Failure("copy_failed", exit=c.rc)
         f = restic.run(["forget", "--tag", TAG, "--keep-within", KEEP_WITHIN, "--prune"], offsite=True,
-                       timeout=3600)
+                       timeout=PRUNE_TIMEOUT)
         if f.rc != 0:
             raise Failure("prune_failed", exit=f.rc)
-    except Failure as fail:
+    except Exception as e:                      # noqa: BLE001
+        fail = _as_failure(e)
         ctx.journal.line("backup.offsite_failed", run=run, code=fail.code, **fail.details)
         ctx.alerts.send("backup.offsite_failed", fail.code, run=run, note="the local backup is kept; the next run "
                         "copies again", **fail.details)
@@ -530,9 +592,10 @@ def _snapshots(ctx: Context, restic: Restic, run: str) -> dict:
     """The run's two snapshots; on any failure none of them stays."""
     m = manifest(ctx, run)
     tags = [TAG, f"run-{run}"]
-    producer = ["docker", "exec", "-u", "postgres", POSTGRES, "pg_dump", "-U", "rpg", "-d", "gmshield",
-                "--no-password"]
-    relayed, db = restic.backup_stdin(producer, [*tags, "db"], timeout=3 * 3600)
+    # `timeout` inside the container: killing the docker exec client alone would leave pg_dump running in production.
+    producer = ["docker", "exec", "-u", "postgres", POSTGRES, "timeout", str(DUMP_TIMEOUT), "pg_dump", "-U", "rpg",
+                "-d", "gmshield", "--no-password"]
+    relayed, db = restic.backup_stdin(producer, [*tags, "db"], timeout=DUMP_TIMEOUT + 60)
     if not relayed.complete or relayed.consumer_rc != 0 or not db.get("snapshot_id"):
         raise Failure("dump_failed", pgDumpExit=relayed.producer_rc, resticExit=relayed.consumer_rc,
                       bytes=relayed.bytes)
@@ -543,11 +606,11 @@ def _snapshots(ctx: Context, restic: Restic, run: str) -> dict:
     mfile.chmod(0o644)                          # read by restic as root, and by the backend after a restore
     try:
         r, files = restic.backup_paths([f"{FILES_VOLUME}:/backup/files:ro", f"{mfile}:{MANIFEST_PATH}:ro"],
-                                       ["/backup"], [*tags, "files"], timeout=3 * 3600)
+                                       ["/backup"], [*tags, "files"], timeout=FILES_TIMEOUT)
     finally:
         mfile.unlink(missing_ok=True)
     if r.rc != 0 or not files.get("snapshot_id"):
-        restic.run(["forget", db["snapshot_id"]], timeout=600)
+        restic.run(["forget", db["snapshot_id"]], timeout=STEP)
         raise Failure("files_failed", resticExit=r.rc)
     sample = m["sample"] or {}
     return {"snapshots": [db["snapshot_id"][:8], files["snapshot_id"][:8]],
@@ -583,6 +646,7 @@ def _restore_test(ctx: Context) -> int:
     started = time.monotonic()
     test = _run_id()
     fields: dict = {}
+    failure: Failure | None = None
     try:
         cleanup(ctx.shell, None)                   # what an earlier, crashed test left
         values = _secrets(ctx)
@@ -593,23 +657,31 @@ def _restore_test(ctx: Context) -> int:
             raise Failure("no_backup")
         fields["backup"] = newest["run"]
         fields.update(_restore_and_check(ctx, restic, test, newest))
-    except Failure as f:
-        fields.update(f.details)
-        fields["seconds"] = round(time.monotonic() - started)
-        left = cleanup(ctx.shell, test)
+    except Exception as e:                         # noqa: BLE001 - every failure is a line and an alert
+        failure = _as_failure(e)
+    finally:
+        left = _safe_cleanup(ctx.shell, test)      # pass or fail, whatever was raised
+    fields["seconds"] = round(time.monotonic() - started)
+    if failure:
+        fields.update(failure.details)
         if left:
             fields["leftovers"] = left
-        ctx.journal.line("restore_test.failed", test=test, code=f.code, **fields)
-        ctx.alerts.send("restore_test.failed", f.code, test=test, **fields)
+        ctx.journal.line("restore_test.failed", test=test, code=failure.code, **fields)
+        ctx.alerts.send("restore_test.failed", failure.code, test=test, **fields)
         return EXIT_FAILED
-    left = cleanup(ctx.shell, test)
-    fields["seconds"] = round(time.monotonic() - started)
     if left:
         ctx.journal.line("restore_test.failed", test=test, code="cleanup_failed", leftovers=left, **fields)
         ctx.alerts.send("restore_test.failed", "cleanup_failed", test=test, leftovers=left, **fields)
         return EXIT_FAILED
     ctx.journal.line("restore_test.passed", test=test, **fields)
     return EXIT_OK
+
+
+def _safe_cleanup(shell: Shell, test: str) -> list[str]:
+    try:
+        return cleanup(shell, test)
+    except Exception as e:                         # noqa: BLE001
+        return [f"cleanup:{type(e).__name__}"]
 
 
 def _labels(test: str) -> list[str]:
@@ -626,14 +698,14 @@ def _restore_and_check(ctx: Context, restic: Restic, test: str, newest: dict) ->
     pg, redis, backend = f"{name}-postgres", f"{name}-redis", f"{name}-backend"
     net, pg_vol, files_vol, ledger_vol = name, f"{name}-pg", f"{name}-files", f"{name}-ledger"
 
-    m = restic.run(["dump", newest["files"], MANIFEST_PATH], timeout=600)
+    m = restic.run(["dump", newest["files"], MANIFEST_PATH], timeout=STEP)
     try:
         man = json.loads(m.out) if m.rc == 0 else None
     except json.JSONDecodeError:
         man = None
     if not isinstance(man, dict):
         raise Failure("manifest_unreadable", exit=m.rc)
-    image = next((ref for ref in (man.get("backendImage"), man.get("backendImageId"))
+    image = next((ref for ref in (man.get("backendImageId"), man.get("backendImage"))
                   if ref and sh.run(["docker", "image", "inspect", ref], timeout=60).rc == 0), None)
     if not image:
         raise Failure("image_missing", backendImage=man.get("backendImage"))
@@ -674,14 +746,14 @@ def _restore_and_check(ctx: Context, restic: Restic, test: str, newest: dict) ->
     relayed = sh.relay([*cmd, restic.image, "dump", newest["db"], DB_PATH],
                        ["docker", "exec", "-i", "-u", "postgres", pg, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1",
                         "-v", "VERBOSITY=terse", "-U", "rpg", "-d", "gmshield"],
-                       env=env, timeout=3 * 3600, kill=["docker", "kill", dump_name])
+                       env=env, timeout=RESTORE_TIMEOUT, kill=["docker", "kill", dump_name])
     if not relayed.complete or relayed.consumer_rc != 0:
         raise Failure("database_restore_failed", resticExit=relayed.producer_rc, psqlExit=relayed.consumer_rc,
                       bytes=relayed.bytes)
     restored = {"dumpBytes": relayed.bytes}
 
     r = restic.run(["restore", newest["files"], "--target", "/restore"], mounts=[f"{files_vol}:/restore"],
-                   caps=("CHOWN", "FOWNER", "DAC_OVERRIDE"), labels=_labels(test), timeout=3 * 3600)
+                   caps=("CHOWN", "FOWNER", "DAC_OVERRIDE"), labels=_labels(test), timeout=RESTORE_TIMEOUT)
     if r.rc != 0:
         raise Failure("files_restore_failed", resticExit=r.rc)
 
@@ -713,7 +785,9 @@ def _restore_and_check(ctx: Context, restic: Restic, test: str, newest: dict) ->
     for k in secret_env:
         cmd += ["-e", k]
     run = sh.run([*cmd, image], env=secret_env, timeout=BACKEND_TIMEOUT)
-    if run.rc == 124:
+    if run.rc == 124:                              # the client was killed: the log is the container's
+        logs = sh.run(["docker", "logs", "--tail", "300", backend], timeout=60)
+        _keep_backend_log(ctx, test, logs.out + logs.err.encode())
         sh.run(["docker", "kill", backend], timeout=60)
     verdict = check_line(run.out)
     fields = {**restored, "backendImage": image,
@@ -778,7 +852,7 @@ def cleanup(shell: Shell, test: str | None) -> list[str]:
     for _, ls, rm in kinds:
         ids = shell.run(ls, timeout=60).text.split()
         if ids:
-            shell.run([*rm, *ids], timeout=300)
+            shell.run([*rm, *ids], timeout=120)
     left = []
     for kind, ls, _ in kinds:
         n = len(shell.run(ls, timeout=60).text.split())

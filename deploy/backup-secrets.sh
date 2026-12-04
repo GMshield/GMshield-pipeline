@@ -92,7 +92,8 @@ fi
 if has "$ALERT_TO"; then
   echo "    $ALERT_TO: already done"
 else
-  put "$ALERT_TO" "$(ask "Alert address" '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$')"
+  alert_to=$(ask "Alert address" '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$')   # an invalid one stops here
+  put "$ALERT_TO" "$alert_to"
   echo "    $ALERT_TO: written"
 fi
 

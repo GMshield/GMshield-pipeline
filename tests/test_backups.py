@@ -8,7 +8,9 @@ volume in a backup, a throwaway left behind. Run: python3 -m unittest tests.test
 import contextlib
 import io
 import json
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -19,6 +21,7 @@ RESTIC = "restic/restic:0.20.0@sha256:test"
 POSTGRES = "postgres:18.6-alpine@sha256:test"
 REDIS = "redis:8.10.3-alpine@sha256:test"
 BACKEND_IMAGE = "localhost:5000/gmshield-backend:abc123"
+BACKEND_IMAGE_ID = "sha256:img"
 OWNER = "0f000000-0000-4000-8000-000000000001"
 SYSTEM = "0f000000-0000-4000-8000-000000000002"
 SECRETS = {"GMSHIELD_BACKUP_PASSWORD": "repo-pass-SECRET",
@@ -28,6 +31,12 @@ SECRETS = {"GMSHIELD_BACKUP_PASSWORD": "repo-pass-SECRET",
            "GMSHIELD_BACKUP_ALERT_TO": "dalton@example.test"}
 BACKEND_SECRETS = {"GMSHIELD_VAULT_MASTER_KEY": "master-SECRET", "GMSHIELD_VAULT_INDEX_KEY": "index-SECRET",
                    "GMSHIELD_MAIL_APP_PASSWORD": "abcd efgh ijkl mnop", "GMSHIELD_DB_PASSWORD": "db-SECRET"}
+PIPELINE_SAMPLE_SQL = (
+    "select s.owner_id, s.system_id,"
+    " (select count(*) from passage p where p.owner_id = s.owner_id),"
+    " (select coalesce(sum(f.piece_count), 0) from version_file f where f.owner_id = s.owner_id)"
+    " + (select coalesce(sum(u.piece_count), 0) from upload u where u.owner_id = s.owner_id and u.state = 'complete')"
+    " from sample_library s")
 DUMP = b"--\n-- PostgreSQL database dump\n--\nCOPY passage ...\n--\n-- PostgreSQL database dump complete\n--\n\n" \
        b"\\unrestrict abcdef\n\n"
 
@@ -51,6 +60,10 @@ class FakeShell(backups.Shell):
                              "ledgerConfirmed": 2, "replayMissing": 0}
         self.scratch: dict[str, set] = {"ps": set(), "network": set(), "volume": set()}
         self.counter = 0
+        self.forget_rc = {"local": 0, "offsite": 0}    # forget --prune's exit, per repository
+        self.copy_rc = 0
+        self.missing_images: set[str] = set()
+        self.explode_on: str | None = None             # a docker verb that raises (an unexpected error)
 
     # --- helpers
     def _record(self, cmd, env):
@@ -98,10 +111,14 @@ class FakeShell(backups.Shell):
             summary = {"message_type": "summary", "snapshot_id": sid, "total_bytes_processed": 4096, "data_added": 10}
             return backups.Result(0, (json.dumps({"message_type": "status"}) + "\n" + json.dumps(summary)).encode())
         if verb == "forget":
+            if "--keep-within" in args and self.forget_rc[which]:
+                return backups.Result(self.forget_rc[which])
             if "--keep-within" not in args:
                 self.repos[which] = [s for s in repo if s["id"] not in args[1:]]
             return backups.Result(0)
         if verb == "copy":
+            if self.copy_rc:
+                return backups.Result(self.copy_rc)
             local = self.repos["local"] or []
             have = {s["id"] for s in repo}
             repo.extend(dict(s) for s in local if s["id"] not in have)
@@ -123,8 +140,14 @@ class FakeShell(backups.Shell):
     # --- the docker CLI
     def run(self, cmd, *, env=None, input=None, timeout=600):
         self._record(cmd, env)
+        if self.explode_on and cmd[1:1 + len(self.explode_on.split())] == self.explode_on.split():
+            raise RuntimeError("boom with a detail that must not reach a line")
         if cmd[:2] == ["docker", "inspect"]:
-            return backups.Result(0, f"{BACKEND_IMAGE}|sha256:img".encode())
+            return backups.Result(0, f"{BACKEND_IMAGE}|{BACKEND_IMAGE_ID}".encode())
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return backups.Result(1 if cmd[3] in self.missing_images else 0)
+        if cmd[:2] == ["docker", "logs"]:
+            return backups.Result(0, (json.dumps({"event": "restore_check.started"}) + "\n").encode())
         if cmd[:2] == ["docker", "exec"] and "psql" in cmd and "-c" in cmd:
             if not self.postgres_up:
                 return backups.Result(2)
@@ -135,7 +158,7 @@ class FakeShell(backups.Shell):
                 self.scratch["ps"].add(cmd[cmd.index("--name") + 1])
                 self.scratch["ps"].discard(cmd[cmd.index("--name") + 1])     # --rm
             return self._restic(cmd[cmd.index(RESTIC) + 1:], env or {}, cmd)
-        if cmd[:3] in (["docker", "image", "inspect"], ["docker", "volume", "inspect"]):
+        if cmd[:3] == ["docker", "volume", "inspect"]:
             return backups.Result(0)
         if cmd[:3] == ["docker", "network", "create"]:
             self.scratch["network"].add(cmd[-1])
@@ -235,7 +258,8 @@ class BackupsTest(unittest.TestCase):
         self.out = io.StringIO()
         journal = backups.Journal(self.s.state_dir, self.out)
         self.ctx = backups.Context(self.s, shell=self.shell, journal=journal,
-                                   alerts=backups.Alerts(self.s.secrets_dir, journal, smtp_factory=FakeSMTP))
+                                   alerts=backups.Alerts(self.s.secrets_dir, journal, smtp_factory=FakeSMTP),
+                                   source_wait=0)
 
     def lines(self) -> list[dict]:
         return [json.loads(l) for l in self.out.getvalue().splitlines()]
@@ -302,6 +326,8 @@ class BackupsTest(unittest.TestCase):
             self.assertEqual(option(cmd, "--cgroup-parent"), ["ci.slice"])
         dump = next(cmd for cmd, _ in self.shell.calls if "pg_dump" in cmd)
         self.assertEqual(dump[:5], ["docker", "exec", "-u", "postgres", "postgres"])
+        # Bounded inside the container: a killed docker exec client must not leave pg_dump running in production.
+        self.assertEqual(dump[5:8], ["timeout", str(backups.DUMP_TIMEOUT), "pg_dump"])
         self.assertIn("gmshield", dump)
         # No dump file: the manifest is the only file written, and it is gone afterwards.
         self.assertEqual(list((self.home / "state" / "backups").glob("manifest-*")), [])
@@ -353,6 +379,41 @@ class BackupsTest(unittest.TestCase):
         self.assertEqual(backups.backup(self.ctx), backups.EXIT_OK)
         self.assertEqual(len(self.shell.repos["offsite"]), 4)
 
+    def test_a_failed_local_prune_keeps_the_backup_copies_off_site_alerts_and_exits_3(self):
+        self.shell.forget_rc["local"] = 1
+
+        self.assertEqual(backups.backup(self.ctx), backups.EXIT_OFFSITE)
+
+        self.assertEqual(self.events(), ["backup.done", "backup.prune_failed", "backup.offsite_done"])
+        self.assertEqual(self.lines()[1]["code"], "prune_failed")
+        self.assertEqual([m["Subject"] for _, m in FakeSMTP.sent], ["GMshield backup.failed: prune_failed"])
+        self.assertEqual(len(self.shell.repos["offsite"]), 2)
+
+    def test_a_failed_off_site_copy_or_prune_alerts_offsite_failed_and_exits_3(self):
+        for switch, code in (("copy", "copy_failed"), ("prune", "prune_failed")):
+            with self.subTest(switch):
+                self.setUp()
+                if switch == "copy":
+                    self.shell.copy_rc = 1
+                else:
+                    self.shell.forget_rc["offsite"] = 1
+                self.assertEqual(backups.backup(self.ctx), backups.EXIT_OFFSITE)
+                self.assertEqual(self.events(), ["backup.done", "backup.offsite_failed"])
+                self.assertEqual(self.lines()[1]["code"], code)
+                self.assertEqual([m["Subject"] for _, m in FakeSMTP.sent],
+                                 [f"GMshield backup.offsite_failed: {code}"])
+                self.assertEqual(len(self.shell.repos["local"]), 2)
+
+    def test_an_unexpected_error_in_the_backup_is_a_line_and_an_alert(self):
+        self.shell.explode_on = "exec"
+
+        self.assertEqual(backups.backup(self.ctx), backups.EXIT_FAILED)
+
+        self.assertEqual(self.events(), ["backup.failed"])
+        self.assertEqual((self.lines()[0]["code"], self.lines()[0]["errorType"]), ("unexpected", "RuntimeError"))
+        self.assertEqual(FakeSMTP.sent[0][1]["Subject"], "GMshield backup.failed: unexpected")
+        self.assertNotIn("boom", self.out.getvalue())
+
     def test_missing_secrets_fail_by_name_and_alert_mail_is_skipped_without_an_address(self):
         (self.home / "secrets" / "backup.env").write_text("GMSHIELD_BACKUP_PASSWORD=only-SECRET\n")
 
@@ -395,7 +456,7 @@ class BackupsTest(unittest.TestCase):
         self.assertIn("--internal", net)
         self.assertIn("gmshield.scratch=1", option(net, "--label"))
         backend, env = next((cmd, env) for cmd, env in calls if cmd[:2] == ["docker", "run"]
-                            and cmd[-1] == BACKEND_IMAGE)
+                            and cmd[-1] == BACKEND_IMAGE_ID)
         self.assertEqual(option(backend, "--network"), [net[-1]])
         self.assertIn("gmshield.scratch=1", option(backend, "--label"))
         self.assertEqual(env["GMSHIELD_VAULT_MASTER_KEY"], "master-SECRET")
@@ -420,7 +481,8 @@ class BackupsTest(unittest.TestCase):
                  75: ({"event": "restore_check.failed", "code": "replay_missing", "replayMissing": 1,
                        "replayMissingIds": OWNER}, "replay_missing"),
                  72: ({}, "sample_missing"),
-                 70: ({}, "start_failed")}
+                 70: ({}, "start_failed"),
+                 124: ({}, "timed_out")}
         for rc, (line, code) in cases.items():
             with self.subTest(rc):
                 self.out.truncate(0)
@@ -436,6 +498,33 @@ class BackupsTest(unittest.TestCase):
                 self.assertEqual(self.shell.scratch, {"ps": set(), "network": set(), "volume": set()})
                 self.assertTrue((self.home / "artifacts" / "backups" / "restore-tests" / failed["test"]
                                  / "backend.log").is_file())
+                if rc == 124:                   # the log comes from the container, read before the kill
+                    calls = [cmd[:2] for cmd, _ in self.shell.calls]
+                    self.assertLess(len(calls) - calls[::-1].index(["docker", "logs"]),
+                                    len(calls) - calls[::-1].index(["docker", "kill"]) + 1)
+
+    def test_an_unexpected_error_in_the_restore_test_still_removes_every_throwaway(self):
+        self.backed_up()
+        self.shell.explode_on = "exec"           # the first docker exec: pg_isready in the throwaway
+
+        self.assertEqual(backups.restore_test(self.ctx, poll_lock_wait=0), backups.EXIT_FAILED)
+
+        line = self.lines()[0]
+        self.assertEqual((line["event"], line["code"], line["errorType"]),
+                         ("restore_test.failed", "unexpected", "RuntimeError"))
+        self.assertEqual(FakeSMTP.sent[0][1]["Subject"], "GMshield restore_test.failed: unexpected")
+        self.assertEqual(self.shell.scratch, {"ps": set(), "network": set(), "volume": set()})
+        self.assertTrue([cmd for cmd, _ in self.shell.calls if cmd[:3] == ["docker", "network", "create"]])
+
+    def test_the_backup_image_id_is_started_and_its_tag_only_when_the_id_is_gone(self):
+        self.backed_up()
+        self.shell.missing_images = {BACKEND_IMAGE_ID}
+
+        self.assertEqual(backups.restore_test(self.ctx, poll_lock_wait=0), backups.EXIT_OK)
+
+        started = [cmd[-1] for cmd, _ in self.shell.calls if cmd[:2] == ["docker", "run"]
+                   and cmd[-1] in (BACKEND_IMAGE, BACKEND_IMAGE_ID)]
+        self.assertEqual(started, [BACKEND_IMAGE])
 
     def test_without_a_sample_library_the_backup_is_kept_and_the_restore_test_fails_sample_missing(self):
         self.shell.sample = ""
@@ -501,12 +590,51 @@ class BackupsTest(unittest.TestCase):
         self.assertEqual(self.lines()[-1]["event"], "alert.not_sent")
         self.assertEqual(self.lines()[-1]["reason"], "SMTPAuthenticationError")
 
+    def test_the_sample_count_query_is_the_one_the_backend_test_runs(self):
+        # GMshield-backend RestoreCheckIntegrationTest.PIPELINE_SAMPLE_SQL holds this exact string and runs it on its
+        # test data against readBack()'s counts. Change both together.
+        self.assertEqual(backups.SAMPLE_SQL, PIPELINE_SAMPLE_SQL)
+
     def test_the_cli_names_both_commands(self):
         from gmshield_ci import __main__ as cli
         for cmd in ("backup", "restore-test"):
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
                 cli.main([cmd, "--help"])
             self.assertEqual(e.exception.code, 0)
+
+
+class RelayTest(unittest.TestCase):
+    """The real Shell.relay, with local processes: a producer in sh, a consumer in Python that counts what it read."""
+
+    CONSUMER = [sys.executable, "-c", "import sys; data = sys.stdin.buffer.read(); print(len(data))"]
+
+    def relay(self, script: str, **kw) -> backups.Relayed:
+        return backups.Shell().relay(["sh", "-c", script], self.CONSUMER, timeout=kw.pop("timeout", 30),
+                                     tail=b"-- the end", **kw)
+
+    def test_a_complete_producer_delivers_every_byte_and_ends_the_consumer_normally(self):
+        r = self.relay("head -c 3000000 /dev/zero; printf -- '-- the end\\n'")
+
+        self.assertTrue(r.complete)
+        self.assertEqual((r.producer_rc, r.consumer_rc), (0, 0))
+        self.assertEqual(r.bytes, 3000000 + 11)
+        self.assertEqual(int(r.consumer_out), r.bytes)
+
+    def test_a_failed_or_truncated_producer_kills_the_consumer_before_its_input_ends(self):
+        for script in ("printf 'part'; printf -- '-- the end\\n'; exit 1", "printf 'part, no closing line'"):
+            with self.subTest(script):
+                r = self.relay(script)
+                self.assertFalse(r.complete)
+                self.assertLess(r.consumer_rc, 0)       # killed: it never printed a count of a "complete" input
+                self.assertEqual(r.consumer_out, b"")
+
+    def test_a_stalled_producer_is_stopped_at_the_deadline(self):
+        started = time.monotonic()
+        r = self.relay("printf 'x'; sleep 30", timeout=1)
+
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertFalse(r.complete)
+        self.assertEqual(r.consumer_rc, 124)
 
 
 if __name__ == "__main__":

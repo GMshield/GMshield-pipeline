@@ -310,7 +310,8 @@ service `gmshield-backup` runs two commands, each holding `state/backup.lock`:
 2. `python3 -m gmshield_ci restore-test` restores the newest complete run into a throwaway: an internal
    Docker network (no outbound, no production network), a new Postgres and Redis, the database through
    `psql -v ON_ERROR_STOP=1`, the files into a new volume, and a copy of the current ledger. It then starts
-   the backend from the backup's image with production's vault keys, dummy Google and mail settings, no
+   the backend from the backup's image (its id from the manifest; the tag only when that id is gone) with
+   production's vault keys, dummy Google and mail settings, no
    worker and no Qdrant, in its restore-check mode (`GMSHIELD_RESTORE_CHECK`, see the backend's README):
    Flyway and the ledger's replay run as at any start, then every passage and file piece of the sample
    library is decrypted as its reserved owner, the counts compared with the manifest, and every account
@@ -318,12 +319,23 @@ service `gmshield-backup` runs two commands, each holding `state/backup.lock`:
    `gmshield.restore-test=<id>` and is removed at the end, passed or failed. It waits up to an hour for a
    pipeline run to end (the poll lock), so it never competes with CI for the 4 CPUs.
 
-Exit status: 0 done; 1 failed (alerted); 2 busy (`backup` only: another backup or restore test runs);
-3 the local backup was made but the off-site copy or a prune failed (alerted; the next run copies again).
+Exit status: 0 done; 1 failed (alerted); 2 busy, either command, when another backup or restore test
+holds `state/backup.lock` (the line `backup.busy` or `restore_test.busy`, no alert); 3 (`backup` only) the
+local backup was made but the off-site copy or a prune failed (alerted; the next run copies again). A
+restore test that waits an hour for a pipeline run in vain exits 1 with the code `busy` and an alert.
 Each step writes one JSON line to standard output (the journal) and to `state/backups/history.jsonl`
 with ids, sizes, counts and codes only: `backup.done`, `backup.failed`, `backup.prune_failed`,
-`backup.offsite_done`, `backup.offsite_failed`, `restore_test.passed`, `restore_test.failed`. A failed restore test keeps the
-backend's last 300 log lines in `artifacts/backups/restore-tests/<id>/backend.log`.
+`backup.offsite_done`, `backup.offsite_failed`, `backup.busy`, `restore_test.passed`,
+`restore_test.failed`, `restore_test.busy`, and `alert.not_sent`. A failed restore test keeps the backend's
+last 300 log lines in `artifacts/backups/restore-tests/<id>/backend.log` (after a timeout, read from the
+container before it is killed).
+
+Time limits: every step has its own (`gmshield_ci/backups.py`: the dump 1 h, bounded inside the `postgres`
+container too, the files 1 h, the copy to R2 2 h, each prune 30 min, the restore test's database and files
+1 h each, the restore check 15 min); at worst they add up to about 5.7 h for `backup` and 4.6 h for
+`restore-test` (one hour of it waiting for a pipeline run). The service's `TimeoutStartSec` is 11 h. A
+night missed while the server was off runs at boot: the backup waits up to 5 minutes for `postgres` and
+`gmshield-backend` before it fails `postgres_unavailable`.
 
 | Case | What happens |
 |---|---|
@@ -336,11 +348,14 @@ backend's last 300 log lines in `artifacts/backups/restore-tests/<id>/backend.lo
 
 Backup codes: `secrets_missing`, `repository_unreadable`, `init_failed`, `snapshots_unreadable`,
 `postgres_unavailable`, `manifest_unreadable`, `dump_failed`, `files_failed`, `copy_failed`,
-`prune_failed`. Restore-test codes: the backend's `start_failed`, `manifest_invalid`, `sample_missing`,
-`decrypt_failed`, `count_mismatch`, `replay_missing`, and before it `no_backup`, `manifest_unreadable`,
+`prune_failed`, `unexpected` (any other error: its class name in `errorType`). Restore-test codes: the
+backend's `start_failed`, `manifest_invalid`, `sample_missing`, `decrypt_failed`, `count_mismatch`,
+`replay_missing`, `settings_refused` (exit 78), `timed_out` (no verdict within 15 minutes) and
+`backend_exit_<n>` (any other exit status), and before it `no_backup`, `manifest_unreadable`,
 `image_missing`, `ledger_missing`, `secrets_missing`, `network_failed`, `volume_failed`,
 `postgres_failed`, `redis_failed`, `postgres_not_ready`, `redis_not_ready`, `database_restore_failed`,
-`files_restore_failed`, `ledger_copy_failed`, then `no_verdict`, `cleanup_failed` and `busy`.
+`files_restore_failed`, `ledger_copy_failed`, then `no_verdict`, `cleanup_failed`, `busy` and
+`unexpected`.
 
 **Alerts** go by mail from the Resenha Gmail sender (`resenhasecretarpg@gmail.com`, the app password
 `GMSHIELD_MAIL_APP_PASSWORD` of `backend.env`) to `GMSHIELD_BACKUP_ALERT_TO`: the event, the code and the

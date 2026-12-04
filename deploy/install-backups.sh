@@ -75,7 +75,9 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/bin/python3 -m gmshield_ci backup
 ExecStart=/usr/bin/python3 -m gmshield_ci restore-test
 SuccessExitStatus=3
-TimeoutStartSec=4h
+# Above the steps' own timeouts added up (gmshield_ci/backups.py BACKUP_MAX_SECONDS + RESTORE_TEST_MAX_SECONDS,
+# about 10.3 h at worst, an hour of it waiting for a pipeline run; tests/test_deploy_backups.py checks it).
+TimeoutStartSec=11h
 Nice=5
 UNIT
 

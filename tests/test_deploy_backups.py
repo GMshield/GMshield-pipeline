@@ -108,6 +108,17 @@ class InstallBackupsTest(unittest.TestCase):
         self.assertFalse([c for c in self.calls() if "volume rm" in c])
 
 
+    def test_the_service_timeout_is_above_every_steps_timeout_added_up(self):
+        import re
+        from gmshield_ci import backups
+        self.assertEqual(self.run_script().returncode, 0)
+        service = (self.units / "gmshield-backup.service").read_text()
+        hours = int(re.search(r"^TimeoutStartSec=(\d+)h$", service, re.M).group(1))
+        self.assertGreater(hours * 3600, backups.BACKUP_MAX_SECONDS + backups.RESTORE_TEST_MAX_SECONDS)
+        startup = re.search(r"^startup = (\d+)", (REPO / "tools.toml").read_text(), re.M).group(1)
+        self.assertEqual(int(startup), backups.STARTUP_ASSUMED)
+
+
 class BackupSecretsTest(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -157,6 +168,15 @@ class BackupSecretsTest(unittest.TestCase):
         self.assertEqual(after["GMSHIELD_BACKUP_OFFSITE_SECRET_ACCESS_KEY"], "e" * 64)
         self.assertEqual(after["GMSHIELD_BACKUP_ALERT_TO"], "d@example.test")
         self.assertEqual(len(self.file.read_text().splitlines()), 5)
+
+    def test_an_invalid_alert_address_fails_and_writes_no_address(self):
+        if os.geteuid() == 0:
+            self.skipTest("the script refuses root")
+        r = self.run_script(f"{ENDPOINT}\ngm-backups\n{KEY_ID}\n{SECRET}\nnot-an-address\n")
+
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("DONE", r.stdout)
+        self.assertNotIn("GMSHIELD_BACKUP_ALERT_TO", self.file.read_text())
 
     def test_an_invalid_answer_fails_and_writes_nothing_for_it(self):
         if os.geteuid() == 0:
