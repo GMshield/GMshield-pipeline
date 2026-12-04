@@ -34,7 +34,9 @@ UFW_COMMENT="GMshield worker network to Ollama"
 TOOLS=(systemctl ufw ollama ss ip docker)
 
 CMD=""
-case ${1:-} in plan|apply|status) CMD=$1 ;; esac
+case ${1:-} in
+  plan|apply|status) CMD=$1 ;;
+esac
 [ -n "$CMD" ] && [ $# -eq 1 ] || { echo "Usage: $0 {plan|apply|status}" >&2; exit 2; }
 
 CUR=""; CUR_NAME=""; TOTAL=0
@@ -182,7 +184,7 @@ preconditions() {   # fills REASONS
 report_steps() {
   local i=0 e name check mark
   for e in "${STEPS[@]}"; do
-    i=$((i + 1)); name=${e%%|*}; check=${e#*|}; check=${check%%|*}
+    i=$((i + 1)); name=${e%%"|"*}; check=${e#*"|"}; check=${check%%"|"*}
     if $check 2>/dev/null; then mark="done"; else mark="  --"; fi
     printf '  [%s] %d %s\n' "$mark" "$i" "$name"
   done
@@ -216,8 +218,8 @@ cmd_apply() {
   if [ "${#REASONS[@]}" -gt 0 ]; then for r in "${REASONS[@]}"; do echo "    refused: $r" >&2; done; exit 1; fi
   echo "    ok"
   for e in "${STEPS[@]}"; do
-    i=$((i + 1)); name=${e%%|*}; rest=${e#*|}
-    step "$i" "$name" "${rest%%|*}" "${rest#*|}"
+    i=$((i + 1)); name=${e%%"|"*}; rest=${e#*"|"}
+    step "$i" "$name" "${rest%%"|"*}" "${rest#*"|"}"
   done
   CUR=""
   echo "DONE: Ollama answers on http://$GATEWAY:$PORT only. Point an SSH tunnel at $GATEWAY:$PORT, not 127.0.0.1."
