@@ -484,6 +484,21 @@ class DastAuthHeaderTest(unittest.TestCase):
         self.assertNotIn(self.VALUE, " ".join(args))
         self.assertNotIn(self.VALUE, summary)
 
+    def test_zap_runs_without_the_image_healthcheck(self):
+        # The image's check always fails on the scan's random port; roberto-server restarts unhealthy
+        # containers every 5 minutes, which began the scan again until the stage's limit.
+        with tempfile.TemporaryDirectory() as d:
+            _, kw, _ = self.zap_run(self.dast(""), Path(d))
+        self.assertIn("--no-healthcheck", kw["extra"])
+
+    def test_the_zap_image_probe_runs_without_the_image_healthcheck(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = types.SimpleNamespace(s=settings(Path(d)), docker=FakeDocker())
+            self.assertTrue(stages._probe(run, "net", "http://app:8080/actuator/health", Path(d) / "probe.log"))
+        [(name, image, _, kw)] = run.docker.calls
+        self.assertEqual((name, image), ("probe", "zap@sha256:1"))
+        self.assertIn("--no-healthcheck", kw["extra"])
+
     def test_zap_without_the_key_passes_no_header(self):
         with tempfile.TemporaryDirectory() as d:
             _, kw, _ = self.zap_run(self.dast(""), Path(d))
