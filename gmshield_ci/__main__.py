@@ -12,6 +12,7 @@
   python3 -m gmshield_ci e2e                     # the end-to-end test of the latest develop images (Story 2.9)
   python3 -m gmshield_ci leak                    # the SM-1 two-campaign leak test of the latest develop images (3.13)
   python3 -m gmshield_ci sm1 [--keep]            # SM-1 with the real model against production (Story 3.13, part B)
+  python3 -m gmshield_ci sample-library --file F # set the sample library up with the SRD 5.2.1 PDF (Story 10.4)
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from . import __version__, dashboard, e2e, github, housekeeping, leak, pipeline, sm1, sm2, sonar
+from . import __version__, dashboard, e2e, github, housekeeping, leak, pipeline, sample_library, sm1, sm2, sonar
 from .config import load_settings
 from .dockerops import capture
 
@@ -138,6 +139,14 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--network", default="gmshield-app", help="the network the backend is reached on (gm27-app)")
     m.add_argument("--keep", action="store_true",
                    help="keep the run's two systems for diagnosis (the summary says what was kept)")
+    lib = sub.add_parser("sample-library",
+                         help="set the sample library up with the SRD 5.2.1 PDF (see gmshield_ci/sample_library.py)")
+    lib.add_argument("--file", type=Path, required=True, help="the SRD 5.2.1 PDF, downloaded beforehand")
+    lib.add_argument("--session-file", type=Path, default=Path.home() / ".config" / "gmshield" / "admin-session",
+                     help="an administrator's session token (mode 600); rewritten after its renewal")
+    lib.add_argument("--backend-container", default="gmshield-backend",
+                     help="the backend container (gm27-backend for a temporary develop stack)")
+    lib.add_argument("--network", default="gmshield-app", help="the network the backend is reached on (gm27-app)")
     a = p.parse_args(argv)
     if a.cmd == "poll":
         return pipeline.poll(load_settings())
@@ -163,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "sm2":
         return sm2.run(a.session_file, backend_container=a.backend_container, network=a.network,
                        questions_file=a.questions, skip_burst=a.skip_burst)
+    if a.cmd == "sample-library":
+        return sample_library.run(a.file, a.session_file, backend_container=a.backend_container, network=a.network)
     return selftest()
 
 
