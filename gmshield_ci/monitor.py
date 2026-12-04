@@ -587,6 +587,8 @@ def _problems(ctx: Context, state: dict, survey: Survey, now: float, hold: bool)
         p = problems[key]
         if p["code"] in survey.unknown:
             continue                                      # not judged this run: kept as it is
+        if p["code"] == "app.down" and "app.down:docker" in current:
+            continue                                      # Docker said nothing about its containers: kept as is
         if not p["open"]:
             del problems[key]                             # a single miss: a line only
             continue

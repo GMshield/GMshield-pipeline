@@ -649,6 +649,21 @@ class MonitorTest(unittest.TestCase):
                                  "reason": "docker_unanswered", "containers": 7}])
         self.assertFalse([c for c in self.host.calls if c[:2] == ["docker", "run"]])
 
+    def test_a_docker_that_answers_nothing_never_clears_the_containers_already_down(self):
+        self.settled()
+        self.host.containers["gmshield-frontend"].update(Running=False, Status="exited")
+        self.once()
+        self.later(5)
+        self.once()
+        self.host.containers.clear()
+        self.later(5)
+
+        lines = self.once()
+
+        self.assertFalse([l for l in lines if l["event"] == "app.down.cleared"])
+        self.assertNotIn("GMshield app.down.cleared: gmshield-frontend", self.subjects())
+        self.assertTrue(self.state()["problems"]["app.down:gmshield-frontend"]["open"])
+
     def test_a_dry_run_does_not_touch_the_open_problems(self):
         self.settled()
         self.host.units["ollama"] = "failed"
