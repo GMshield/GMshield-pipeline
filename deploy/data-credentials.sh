@@ -21,7 +21,8 @@
 # Every secret is 32 random bytes (64 hex characters; the two vault keys in Base64, as the backend reads
 # them), written once with mode 600, never printed. A value already present is kept, even if it differs
 # from what this script would write: a vault key must never change, or what it protects is lost.
-# The vault keys have no off-server copy yet (Epic 10): keep backend.env out of reach and intact.
+# Keep backend.env out of reach and intact; copy the vault keys off the server once (Story 10.6 part B:
+# INFRASTRUCTURE.md, "Key copy"), or a backup cannot be read.
 set -euo pipefail
 umask 077
 

@@ -13,6 +13,8 @@
   python3 -m gmshield_ci leak                    # the SM-1 two-campaign leak test of the latest develop images (3.13)
   python3 -m gmshield_ci sm1 [--keep]            # SM-1 with the real model against production (Story 3.13, part B)
   python3 -m gmshield_ci sample-library --file F # set the sample library up with the SRD 5.2.1 PDF (Story 10.4)
+  python3 -m gmshield_ci backup                  # the nightly backup, local and off-site (Story 10.6 part B)
+  python3 -m gmshield_ci restore-test            # the newest backup restored into a throwaway and checked (10.6 B)
 """
 from __future__ import annotations
 
@@ -22,7 +24,8 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from . import __version__, dashboard, e2e, github, housekeeping, leak, pipeline, sample_library, sm1, sm2, sonar
+from . import (__version__, backups, dashboard, e2e, github, housekeeping, leak, pipeline, sample_library, sm1, sm2,
+               sonar)
 from .config import load_settings
 from .dockerops import capture
 
@@ -147,6 +150,10 @@ def main(argv: list[str] | None = None) -> int:
     lib.add_argument("--backend-container", default="gmshield-backend",
                      help="the backend container (gm27-backend for a temporary develop stack)")
     lib.add_argument("--network", default="gmshield-app", help="the network the backend is reached on (gm27-app)")
+    sub.add_parser("backup", help="the backup: database, files and manifest, then the off-site copy "
+                                  "(gmshield_ci/backups.py)")
+    sub.add_parser("restore-test", help="the newest backup restored into a throwaway and checked by the backend "
+                                        "(gmshield_ci/backups.py)")
     a = p.parse_args(argv)
     if a.cmd == "poll":
         return pipeline.poll(load_settings())
@@ -172,6 +179,10 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "sm2":
         return sm2.run(a.session_file, backend_container=a.backend_container, network=a.network,
                        questions_file=a.questions, skip_burst=a.skip_burst)
+    if a.cmd == "backup":
+        return backups.backup(backups.Context(load_settings()))
+    if a.cmd == "restore-test":
+        return backups.restore_test(backups.Context(load_settings()))
     if a.cmd == "sample-library":
         return sample_library.run(a.file, a.session_file, backend_container=a.backend_container, network=a.network)
     return selftest()
