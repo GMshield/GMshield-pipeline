@@ -341,6 +341,42 @@ class DriverStepsTest(unittest.TestCase):
         self.assertTrue(all(s["error"] is None for s in result["steps"]))
 
 
+class DriverSignInAddressTest(unittest.TestCase):
+    """Which address sign_in opens, with a stand-in page instead of a browser."""
+    class Stop(Exception):
+        pass
+
+    def opened(self, statuses):
+        """The paths opened before the button "Continue with Google" is looked for; `statuses` by path, None: no response."""
+        mod, stop, paths = load_driver(), self.Stop, []
+
+        class Page:
+            def goto(self, url, **_):
+                path = url.removeprefix("http://localhost:3000")
+                paths.append(path)
+                status = statuses[path]
+                return None if status is None else type("Response", (), {"status": status})()
+
+            def get_by_role(self, *_, **__):
+                raise stop
+
+        driver = mod.Driver({"base": "http://localhost:3000/"}, Page(), lambda key: key, None)
+        driver.deadline = e2e.time.monotonic() + 60
+        with self.assertRaises(stop):
+            driver.sign_in()
+        return paths
+
+    def test_a_frontend_with_the_sign_in_screen_at_its_own_address(self):
+        self.assertEqual(self.opened({"/sign-in": 200}), ["/sign-in"])
+
+    def test_a_frontend_from_before_the_landing_page_answers_404_and_the_screen_is_the_root(self):
+        self.assertEqual(self.opened({"/sign-in": 404, "/": 200}), ["/sign-in", "/"])
+
+    def test_any_other_answer_is_kept(self):
+        self.assertEqual(self.opened({"/sign-in": 500}), ["/sign-in"])
+        self.assertEqual(self.opened({"/sign-in": None}), ["/sign-in"])
+
+
 class PdfTest(unittest.TestCase):
     def test_two_pages_holding_the_fact(self):
         pdf = e2e.pdf_bytes()
