@@ -274,7 +274,8 @@ def _reachable(sess: Session, network: str, curl: str, log: Path) -> bool:
     rc = sess.docker.run(f"{sess.prefix}-probe", sess.s.images["zap"],
                          ["sh", "-c", f"for i in $(seq 1 {tries}); do curl -fsS -o /dev/null {curl} && exit 0; "
                                       f"sleep 3; done; exit 1"],
-                         log=log, timeout=limit + 60, network=network, user=None, entrypoint="")
+                         log=log, timeout=limit + 60, network=network, user=None, entrypoint="",
+                         extra=stages.ZAP_NO_HEALTHCHECK)
     return rc == 0
 
 
