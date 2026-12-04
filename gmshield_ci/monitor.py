@@ -165,7 +165,12 @@ class Context:
 # ------------------------------------------------------------------ checks
 
 def check_containers(ctx: Context, survey: Survey) -> None:
+    survey.parts += len(CONTAINERS)
     r = ctx.run(["docker", "inspect", "--format", "{{.Name}}|{{json .State}}", *CONTAINERS], INSPECT_TIMEOUT)
+    if r.rc == 124:                                       # a slow Docker: not judged (a dead one answers 1: missing)
+        survey.unknown.add("app.down")
+        ctx.journal.line("app.unknown", exit=r.rc, reason="docker inspect timed out")
+        return
     states: dict[str, dict] = {}
     for line in r.text.splitlines():
         name, _, state = line.partition("|")
@@ -173,7 +178,6 @@ def check_containers(ctx: Context, survey: Survey) -> None:
             value = json.loads(state)
             if isinstance(value, dict):
                 states[name.strip().lstrip("/")] = value
-    survey.parts += len(CONTAINERS)
     up = set()
     for name in CONTAINERS:
         st = states.get(name)

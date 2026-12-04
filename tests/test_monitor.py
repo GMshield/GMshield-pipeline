@@ -266,6 +266,23 @@ class MonitorTest(unittest.TestCase):
         reasons = {l["part"]: l["reason"] for l in lines if l["event"] == "app.down"}
         self.assertEqual(reasons, {"qdrant": "missing", "redis": "restarting", "gmshield-worker": "unhealthy"})
 
+    def test_a_docker_that_does_not_answer_in_time_leaves_app_down_unjudged(self):
+        self.settled()
+        self.host.containers["gmshield-worker"].update(Running=False)
+        self.once()
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield app.down: gmshield-worker"])
+        run = self.host.run
+        self.host.run = lambda cmd, **kw: backups.Result(124) if cmd[:2] == ["docker", "inspect"] else run(cmd, **kw)
+        self.host.containers["gmshield-worker"].update(Running=True)
+
+        self.later(5)
+        lines = self.once()
+
+        self.assertIn("app.unknown", [l["event"] for l in lines])
+        self.assertEqual(len(FakeSMTP.sent), 1)              # neither failing nor cleared
+
     def test_the_probe_is_the_deploys_curl_once_from_inside_the_apps_network_in_ci_slice(self):
         self.settled()
         self.host.calls.clear()

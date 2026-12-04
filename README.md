@@ -406,8 +406,8 @@ records the boot id.
 Every outcome is one JSON line on standard output (the journal) and in `state/monitor/history.jsonl` (its last
 5,000 lines kept): `monitor.ok` (with `skipped` and `unknown` when there are), each failing check's code,
 `monitor.problems`, `<code>.cleared`, `server.starting`, `server.started`, `server.started_degraded`,
-`server.boot_recorded`, `alert.sent`, `alert.not_sent`, `alert.deferred`, `monitor.mail_cap`, `jobs.unknown`,
-`unit.unknown`, `disk.unknown`, `monitor.busy`, `monitor.out_of_time`, `monitor.timeout`, `monitor.failed`,
+`server.boot_recorded`, `alert.sent`, `alert.not_sent`, `alert.deferred`, `monitor.mail_cap`, `app.unknown`,
+`jobs.unknown`, `unit.unknown`, `disk.unknown`, `monitor.busy`, `monitor.out_of_time`, `monitor.timeout`, `monitor.failed`,
 `monitor.state_reset` and `monitor.state_unsaved`. Lines and mails carry ids, codes and counts only: no library
 content, username, email address, secret or material name. Open problems, the day's mail count and the boot id are
 in `state/monitor/state.json`.
