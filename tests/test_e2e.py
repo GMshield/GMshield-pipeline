@@ -379,8 +379,8 @@ class DriverSignInAddressTest(unittest.TestCase):
 
 class DriverFirstRunTest(unittest.TestCase):
     """Frontend Story 10.5: sign_in follows the first-run guidance when it is on screen, and accept ends it before
-    /questions/new; an older frontend (no guidance messages) or a backend without the state (no guidance) runs as
-    before. A stand-in page plays the guidance from what the driver presses."""
+    /questions/new; with a backend older than contract 1.90.0 (no guidance on screen) an older frontend (no guidance
+    messages) or a newer one runs as before. A stand-in page plays the guidance from what the driver presses."""
     BASE = "http://localhost:3000"
     EN = {
         "signIn": {"google": "Continue with Google"},

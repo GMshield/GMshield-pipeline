@@ -12,8 +12,10 @@ looks for comes from it, so a reworded label never breaks the test, only a renam
 Steps, each with its own time limit (and never past the whole budget), recorded in <out>/result.json as
 {step, status, seconds, error}: sign_in, upload, accept, ask, open_reference. From frontend Story 10.5 a new account
 lands on the first-run guidance: sign_in creates the system and the campaign with its suggested names, and accept ends
-it with "Ask the first question"; a frontend without the guidance's messages (an older one), or a backend that sends no
-first-run state (no guidance on screen), runs the steps as before. The first failure stops the run (later
+it with "Ask the first question". With a backend older than public contract 1.90.0 (it sends no first-run state and
+still gives a new account its starter system and campaign) no guidance shows, and the steps run as before, whatever the
+frontend; a 1.90.0 backend with a frontend older than the guidance cannot pass, since that frontend cannot create the
+campaign a new account no longer gets. The first failure stops the run (later
 steps are not_run) and leaves <out>/<step>-failed.png. A Content-Security-Policy violation the browser reports during a
 step fails that step. Exit status 0 only when every step passed.
 

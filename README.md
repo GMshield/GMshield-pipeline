@@ -317,7 +317,7 @@ GM walks. It has no gate key: `ok` passes, anything else fails the run, so promo
 
   | Step | Passes when |
   |---|---|
-  | `sign_in` | the first sign-in through the Google stand-in, with the username step, reaches the questions screen; from frontend Story 10.5 that screen is the first-run guidance, where it creates the system and the campaign with the suggested names (a frontend without the guidance's messages, or no guidance on screen, goes on as before) |
+  | `sign_in` | the first sign-in through the Google stand-in, with the username step, reaches the questions screen; from frontend Story 10.5 that screen is the first-run guidance, where it creates the system and the campaign with the suggested names (with a backend older than public contract 1.90.0 no guidance shows and it goes on as before; a 1.90.0 backend needs a frontend with the guidance, since a new account no longer gets a campaign) |
   | `upload` | a generated 2-page PDF of invented game content, sent through the guided upload, reaches review |
   | `accept` | Accept makes it ready, and the indexing notice is gone; a guidance followed at `sign_in` is ended first with "Ask the first question" |
   | `ask` | a question about one invented fact in it gets a complete answer (not silent, not an error) listing a reference to it |
