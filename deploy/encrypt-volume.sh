@@ -197,7 +197,10 @@ start_services() {
   fi
   if [ -s "$st/units" ]; then
     while read -r u; do
-      case $u in docker.*|containerd.service|gmshield-ci.service|ai-healthcheck.service|"") ;; *) units="$units $u" ;; esac
+      case $u in
+        docker.*|containerd.service|gmshield-ci.service|ai-healthcheck.service|"") ;;
+        *) units="$units $u" ;;
+      esac
     done < "$st/units"
   else
     for u in gmshield-dashboard.service ai-healthcheck.timer gmshield-ci.timer; do
@@ -478,7 +481,9 @@ c_started() {
   all_switched && active docker.service || return 1
   if [ -s "$(p "$STATE")/units" ]; then
     while read -r u; do
-      case $u in gmshield-ci.service|ai-healthcheck.service|"") continue ;; esac
+      case $u in
+        gmshield-ci.service|ai-healthcheck.service|"") continue ;;
+      esac
       active "$u" || return 1
     done < "$(p "$STATE")/units"
   fi
@@ -597,7 +602,7 @@ report_steps() {    # report_steps <title> <array name>
   local i=0 e name check mark
   echo "$1"
   for e in "${steps[@]}"; do
-    i=$((i + 1)); name=${e%%|*}; check=${e#*|}; check=${check%%|*}
+    i=$((i + 1)); name=${e%%"|"*}; check=${e#*"|"}; check=${check%%"|"*}
     if $check 2>/dev/null; then mark="done"; else mark="  --"; fi
     printf '  [%s] %2d %s\n' "$mark" "$i" "$name"
   done
@@ -666,8 +671,8 @@ cmd_setup() {
     if [ "$ans" != yes ]; then echo "Nothing changed."; exit 0; fi
   fi
   for e in "${SETUP_STEPS[@]}"; do
-    i=$((i + 1)); name=${e%%|*}; rest=${e#*|}
-    step "$i" "$name" "${rest%%|*}" "${rest#*|}"
+    i=$((i + 1)); name=${e%%"|"*}; rest=${e#*"|"}
+    step "$i" "$name" "${rest%%"|"*}" "${rest#*"|"}"
   done
   CUR=""
   if [ "$DRY" = 0 ] && [ ! -f "$(p "$STATE")/setup-boot-id" ]; then boot_id > "$(p "$STATE")/setup-boot-id"; fi
@@ -680,8 +685,8 @@ cmd_finish() {
   step0 finish
   [ "$DRY" = 1 ] && echo "DRY RUN: commands that change something are printed, not run"
   for e in "${FINISH_STEPS[@]}"; do
-    i=$((i + 1)); name=${e%%|*}; rest=${e#*|}
-    step "$i" "$name" "${rest%%|*}" "${rest#*|}"
+    i=$((i + 1)); name=${e%%"|"*}; rest=${e#*"|"}
+    step "$i" "$name" "${rest%%"|"*}" "${rest#*"|"}"
   done
   CUR=""
   echo "DONE: only the encrypted volume holds the stores. Plain-text blocks may remain in the SSD's spare area."

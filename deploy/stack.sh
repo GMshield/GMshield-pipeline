@@ -22,7 +22,10 @@ OLD_NETWORK=rpg_default                        # the shared network before Story
 usage() { echo "Usage: $0 {up|status}" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 CMD=$1
-case $CMD in up|status) ;; *) usage ;; esac
+case $CMD in
+  up|status) ;;
+  *) usage ;;
+esac
 
 die() { echo "FAILED: $*" >&2; exit 1; }
 value() { [ -f "$1" ] && sed -n "s/^$2=//p" "$1" | tail -n 1 || true; }
