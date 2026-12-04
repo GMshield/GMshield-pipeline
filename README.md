@@ -209,6 +209,7 @@ Detailed reports are in each run's folder under `~/gmshield-ci/artifacts/`.
 | End-to-end test of the latest develop images (below) | `python3 -m gmshield_ci e2e` |
 | SM-1 leak test of the latest develop images (below) | `python3 -m gmshield_ci leak` |
 | SM-1 with the real model, against production (below) | `python3 -m gmshield_ci sm1 --session-file ~/.config/gmshield/sm1-session` |
+| Set the sample library up with the SRD (below) | `python3 -m gmshield_ci sample-library --file ~/SRD_CC_v5.2.1.pdf` |
 
 ### SM-2: sourced answers on the SRD (Story 2.9)
 
@@ -263,6 +264,29 @@ The result goes to `~/gmshield-ci/artifacts/quality/sm2/<UTC yyyy-mm-dd-HHMMSS>-
 section paths and HTTP statuses; the gates; the release tags of the backend, frontend and worker) and
 `summary.md`. It holds no answer text and no passage text. Housekeeping never removes these folders.
 
+### The sample library (Story 10.4)
+
+`python3 -m gmshield_ci sample-library --file <SRD.pdf>` sets the sample library up: it hands the D&D
+SRD 5.2.1 PDF to the backend's administrator route (`POST /api/v1/administration/sample-library`), which
+creates the reserved account and its system when missing, takes the file in as that account's upload, and
+accepts it and approves its proposals once it reaches review. Any signed-in user then opens the library
+from the campaigns page ("Abrir a biblioteca de exemplo"). The same file again stores nothing new: the
+command answers "already set up" with the material's state, so running it again is how to follow the
+ingestion. Each run is audited by the backend as `sample_library.set_up` (ids and counts only).
+
+The file is not downloaded by code: download the SRD 5.2.1 PDF from its official page,
+<https://www.dndbeyond.com/srd> (Wizards of the Coast LLC, CC-BY-4.0; the attribution the app shows is
+the one in `quality/sm2/ATTRIBUTION.txt`), and copy it to the server. The backend takes 1 byte to 90 MiB.
+
+Before a run, an administrator signs in in the browser and saves the session cookie's token, the part
+before the last `.`, on the server: `install -D -m 600 /dev/null ~/.config/gmshield/admin-session`, then
+paste it into that file. The command renews the session first and writes the new token back (mode 600);
+delete the file afterwards. Options: `--session-file`, `--backend-container` and `--network` (as `sm2`;
+`gm27-backend` and `gm27-app` for a temporary develop stack). Exit status: 0 when the file was taken in or
+was set up already, 1 when the backend refused it (not an administrator's session: `request.not_found`;
+not a PDF or too big: `request.invalid`), 2 when the run cannot start. Standard output carries ids, the
+state and the size only; never the credential, the token or the file's content.
+
 ### End-to-end test with the fake model (Story 2.9)
 
 Every full develop run of GMshield-backend, -frontend and -worker ends, after DAST and NFR-1, with the
@@ -293,9 +317,9 @@ GM walks. It has no gate key: `ok` passes, anything else fails the run, so promo
 
   | Step | Passes when |
   |---|---|
-  | `sign_in` | the first sign-in through the Google stand-in, with the username step, reaches the questions screen |
+  | `sign_in` | the first sign-in through the Google stand-in, with the username step, reaches the questions screen; from frontend Story 10.5 that screen is the first-run guidance, where it creates the system and the campaign with the suggested names (with a backend older than public contract 1.90.0 no guidance shows and it goes on as before; a 1.90.0 backend needs a frontend with the guidance, since a new account no longer gets a campaign) |
   | `upload` | a generated 2-page PDF of invented game content, sent through the guided upload, reaches review |
-  | `accept` | Accept makes it ready, and the indexing notice is gone |
+  | `accept` | Accept makes it ready, and the indexing notice is gone; a guidance followed at `sign_in` is ended first with "Ask the first question" |
   | `ask` | a question about one invented fact in it gets a complete answer (not silent, not an error) listing a reference to it |
   | `open_reference` | the reference opens the source view, its page picture loads (HTTP 200, an image) and the cited passage is marked |
 

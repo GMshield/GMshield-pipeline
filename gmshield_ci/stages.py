@@ -223,6 +223,13 @@ def _empty_trivy() -> dict:
 
 # ------------------------------------------------------------------ DAST
 
+# Every container of the ZAP image runs without its HEALTHCHECK. The image's check curls ZAP's default port, but
+# the scan scripts start ZAP on a random port, so the check always fails. roberto-server's ai-healthcheck timer
+# (every 5 min) restarts every unhealthy container, and a restarted scan begins again from zero. A scan longer
+# than about 5 minutes then never ends: from 2026-12-04 the backend's DAST ran until the 30-minute limit.
+ZAP_NO_HEALTHCHECK = ["--no-healthcheck"]
+
+
 def _probe(run: "Run", network: str, url: str, log: Path, ca_cert: Path | None = None) -> bool:
     """Wait for the app from inside its Docker network (works for internal networks too).
 
@@ -234,7 +241,8 @@ def _probe(run: "Run", network: str, url: str, log: Path, ca_cert: Path | None =
                         ["sh", "-c", f"for i in $(seq 1 {tries}); do curl -fsS {cacert}-o /dev/null '{url}' && exit 0; "
                                      f"sleep 3; done; exit 1"],
                         log=log, timeout=run.s.limit("startup", 180) + 60, network=network, user=None,
-                        entrypoint="", mounts=[(ca_cert, "/certs/ca.crt", "ro")] if ca_cert else [])
+                        entrypoint="", mounts=[(ca_cert, "/certs/ca.crt", "ro")] if ca_cert else [],
+                        extra=ZAP_NO_HEALTHCHECK)
     return rc == 0
 
 
@@ -267,7 +275,8 @@ def _zap(run: "Run", network: str, base: str, outdir: Path, active: bool):
                          "-x", "zap.xml", "-z", zopts],
                         log=outdir / "zap.log",
                         timeout=run.s.limit("zap_active" if active else "zap_passive", 1800),
-                        mounts=[(outdir, "/zap/wrk", "rw")], network=network, user=None, **auth)
+                        mounts=[(outdir, "/zap/wrk", "rw")], network=network, user=None,
+                        extra=ZAP_NO_HEALTHCHECK, **auth)
     rel = outdir.name
     files = [f"{rel}/{f}" for f in ("zap.html", "zap.json", "zap.md", "zap.xml", "zap.log") if (outdir / f).exists()]
     if rc in (3, 124) or not (outdir / "zap.json").exists():
@@ -548,7 +557,7 @@ def _nfr1_http(run: "Run", sess: StagingSession, name: str, url: str, work: Path
     if body is not None:
         args += ["-X", "POST", "-H", "Content-Type: application/json", "--data-binary", f"@/work/{body.name}"]
     rc = run.docker.run(name, run.s.images["zap"], [*args, url], log=log, timeout=120, network=sess.net,
-                        entrypoint="", mounts=mounts)
+                        entrypoint="", mounts=mounts, extra=ZAP_NO_HEALTHCHECK)
     if rc != 0 or not out.is_file():
         return None
     try:
