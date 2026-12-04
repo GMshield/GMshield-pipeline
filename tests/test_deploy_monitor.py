@@ -76,8 +76,10 @@ class InstallMonitorTest(unittest.TestCase):
         self.assertGreater(limit, monitor.HARD_LIMIT)
         self.assertLess(monitor.CHECKS_BUDGET, monitor.MAIL_BUDGET)
         self.assertLess(monitor.MAIL_BUDGET, monitor.HARD_LIMIT)
-        # The longest check family (two probes, or every certificate) started at the budget still ends in time.
-        longest = max(2 * monitor.PROBE_TIMEOUT, monitor.MAX_CERTS * monitor.OPENSSL_TIMEOUT)
+        # The longest check family started at the budget still ends in time: the containers (docker inspect, then two
+        # probes, each timing out and followed by its docker rm -f), or every certificate.
+        containers = monitor.INSPECT_TIMEOUT + 2 * (monitor.PROBE_TIMEOUT + monitor.PROBE_RM_TIMEOUT)
+        longest = max(containers, monitor.MAX_CERTS * monitor.OPENSSL_TIMEOUT)
         self.assertLess(monitor.CHECKS_BUDGET + longest, monitor.HARD_LIMIT)
 
     def test_it_pulls_the_pinned_zap_image_when_missing_and_is_quiet_about_present_secrets(self):

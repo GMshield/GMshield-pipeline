@@ -11,6 +11,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -41,6 +42,7 @@ class FakeHost(backups.Shell):
         self.health_rc = {"gmshield-backend": 0, "gmshield-frontend": 0}
         self.units = {u: "active" for u in (*monitor.UNITS, monitor.BACKUP_TIMER)}
         self.mounted = True
+        self.findmnt_out = b"/srv/gmshield"
         self.disks = {"/": 40, "/srv/gmshield": 55}
         self.certs: dict[str, object] = {}         # file path -> days left, or "unreadable"
         self.psql_rc = 0
@@ -61,7 +63,7 @@ class FakeHost(backups.Shell):
             states = [self.units.get(u, "inactive") for u in cmd[2:]]
             return backups.Result(0 if all(s == "active" for s in states) else 3, "\n".join(states).encode())
         if cmd[0] == "findmnt":
-            return backups.Result(0, b"/srv/gmshield") if self.mounted else backups.Result(1)
+            return backups.Result(0, self.findmnt_out) if self.mounted else backups.Result(1)
         if cmd[0] == "df":
             rows = ["Use% Mounted on"]
             for m in cmd[2:]:
@@ -582,6 +584,288 @@ class MonitorTest(unittest.TestCase):
         lines = self.once()
 
         self.assertEqual(lines[0]["event"], "monitor.state_reset")
+
+    # ---------------------------------------------------------------- review fixes
+
+    def state(self) -> dict:
+        return json.loads((self.home / "state" / "monitor" / "state.json").read_text())
+
+    def test_refused_mails_do_not_use_up_the_days_cap(self):
+        class Refusing(FakeSMTP):
+            def login(self, user, password):
+                raise alerts.smtplib.SMTPAuthenticationError(535, b"no")
+
+        self.settled()
+        self.host.units["ollama"] = "failed"
+        self.once()
+        for _ in range(25):
+            self.later(5)
+            self.once(smtp=Refusing)
+        self.assertEqual(self.state()["mails"]["count"], 0)
+
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield unit.down: ollama"])
+        self.assertEqual(self.state()["mails"]["count"], 1)
+
+    def test_a_probe_docker_cannot_start_leaves_the_app_unjudged(self):
+        self.settled()
+        self.host.health_rc["gmshield-frontend"] = 22
+        self.once()
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield app.down: gmshield-frontend"])
+
+        for rc in (125, 126, 127):
+            self.host.health_rc["gmshield-frontend"] = rc
+            self.later(5)
+            lines = self.once()
+            self.assertIn({"event": "app.unknown", "part": "gmshield-frontend", "exit": rc,
+                           "reason": "the probe could not start"},
+                          [{k: v for k, v in l.items() if k != "time"} for l in lines])
+            self.assertFalse([l for l in lines if l["event"] in ("app.down", "app.down.cleared")])
+        self.assertEqual(len(FakeSMTP.sent), 1)              # neither failing nor cleared
+
+    def test_a_probe_that_times_out_is_removed_and_is_app_down_with_its_exit(self):
+        self.settled()
+        self.host.health_rc["gmshield-backend"] = 124
+
+        lines = self.once()
+
+        self.assertIn(["docker", "rm", "-f", f"gmshield-monitor-probe-gmshield-backend-{os.getpid()}"],
+                      self.host.calls)
+        down = [l for l in lines if l["event"] == "app.down"]
+        self.assertEqual([(l["part"], l["probeExit"]) for l in down], [("gmshield-backend", 124)])
+
+    def test_a_docker_that_answers_nothing_is_one_problem_not_seven(self):
+        self.settled()
+        self.host.containers.clear()
+        self.host.calls.clear()
+
+        lines = self.once()
+
+        down = [l for l in lines if l["event"] == "app.down"]
+        self.assertEqual(down, [{"time": down[0]["time"], "event": "app.down", "part": "docker",
+                                 "reason": "docker_unanswered", "containers": 7}])
+        self.assertFalse([c for c in self.host.calls if c[:2] == ["docker", "run"]])
+
+    def test_a_dry_run_does_not_touch_the_open_problems(self):
+        self.settled()
+        self.host.units["ollama"] = "failed"
+        self.once()
+        self.later(5)
+        self.once()
+        self.host.units["ollama"] = "active"
+        before = self.state()
+
+        lines = self.once(dry_run=True)
+
+        self.assertFalse([l for l in lines if l["event"].endswith(".cleared") or l["event"] == "alert.dry_run"])
+        self.assertEqual(self.state(), before)
+
+    def test_the_boot_report_names_failing_and_unjudged_checks_apart(self):
+        self.settled()
+        self.boot("boot-2", uptime=700)
+        self.host.psql_rc = 2
+        self.host.units["ollama"] = "failed"
+
+        self.once()
+
+        body = FakeSMTP.sent[0][1].get_content()
+        self.assertIn("parts: 11 of 12 parts up, 0 not judged", body)
+        self.assertIn("codes: unit.down:ollama\n", body)
+        self.assertIn("unjudged: jobs.failing\n", body)
+
+    def test_the_boot_report_does_not_count_unjudged_parts_as_up(self):
+        self.settled()
+        self.boot("boot-2", uptime=700)
+        run = self.host.run
+        self.host.run = lambda cmd, **kw: backups.Result(124) if cmd[:2] == ["docker", "inspect"] else run(cmd, **kw)
+
+        self.once()
+
+        body = FakeSMTP.sent[0][1].get_content()
+        self.assertIn("parts: 5 of 12 parts up, 7 not judged", body)
+        self.assertIn("unjudged: app.down", body)
+
+    def test_a_degraded_boot_report_keeps_a_problem_open_since_before_the_reboot(self):
+        self.settled()
+        self.host.units["ollama"] = "failed"
+        self.once()
+        self.later(5)
+        self.once()
+        opened = self.state()["problems"]["unit.down:ollama"]
+        self.boot("boot-2", uptime=700)
+        self.later(60)
+
+        self.once()
+
+        self.assertEqual(self.subjects()[-1], "GMshield server.started_degraded: roberto-server")
+        after = self.state()["problems"]["unit.down:ollama"]
+        self.assertEqual((after["since"], after["opened"]), (opened["since"], opened["opened"]))
+        self.assertEqual(after["mailed"], self.clock.now)
+
+    def test_a_check_not_judged_for_an_hour_becomes_a_problem_and_clears_when_judged_again(self):
+        self.settled()
+        self.host.psql_rc = 3
+        for _ in range(monitor.UNJUDGED_RUNS - 1):
+            lines = self.once()
+            self.later(5)
+        self.assertEqual([l["reason"] for l in lines if l["event"] == "jobs.unknown"], ["query failed"])
+        self.assertEqual(FakeSMTP.sent, [])
+
+        self.once()                                          # the 12th: the problem's first failing run
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield jobs.failing: unjudged"])
+        self.assertIn("runs: 13", FakeSMTP.sent[0][1].get_content())
+
+        self.host.psql_rc = 0
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects()[-1], "GMshield jobs.failing.cleared: unjudged")
+        self.assertNotIn("jobs.failing", self.state()["unjudged"])
+
+    def test_postgres_unreachable_is_named_apart_from_a_failed_query(self):
+        self.settled()
+        self.host.psql_rc = 2
+        self.assertEqual([l["reason"] for l in self.once() if l["event"] == "jobs.unknown"], ["postgres unreachable"])
+
+    def test_a_backup_line_without_a_time_is_skipped(self):
+        self.install_backup_timer()
+        d = self.home / "state" / "backups"
+        d.mkdir(parents=True)
+        (d / "history.jsonl").write_text('{"event": "backup.done"}\n')
+        self.settled()
+
+        lines = self.once()
+
+        self.assertEqual({l["part"] for l in lines if l["event"] == "backup.missing"},
+                         {"backup.done", "restore_test.passed"})
+
+    def test_an_unmounted_volume_does_not_clear_its_disk_full(self):
+        self.settled()
+        self.host.disks["/srv/gmshield"] = 90
+        self.once()
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield disk.full: /srv/gmshield"])
+
+        self.host.mounted = False
+        self.later(5)
+        self.once()
+
+        self.assertNotIn("GMshield disk.full.cleared: /srv/gmshield", self.subjects())
+        self.assertIn("disk.full:/srv/gmshield", self.state()["problems"])
+
+    def test_a_stacked_mount_is_mounted(self):
+        self.settled()
+        self.host.findmnt_out = b"/srv/gmshield\n/srv/gmshield"
+
+        self.assertFalse([l for l in self.once() if l["event"] == "unit.down"])
+
+    def test_a_cleared_mail_refused_is_sent_on_the_next_run_once(self):
+        class Refusing(FakeSMTP):
+            def login(self, user, password):
+                raise alerts.smtplib.SMTPAuthenticationError(535, b"no")
+
+        self.settled()
+        self.host.units["ollama"] = "failed"
+        self.once()
+        self.later(5)
+        self.once()
+        self.host.units["ollama"] = "active"
+        self.later(5)
+        self.once(smtp=Refusing)
+        self.assertEqual(self.subjects(), ["GMshield unit.down: ollama"])
+
+        for _ in range(3):
+            self.later(5)
+            self.once()
+        self.assertEqual(self.subjects(), ["GMshield unit.down: ollama", "GMshield unit.down.cleared: ollama"])
+
+    # ---------------------------------------------------------------- the real context, the CLI and run()
+
+    def test_a_default_context_writes_the_monitors_history_and_mails_from_the_monitor(self):
+        with mock.patch.object(alerts.smtplib, "SMTP", FakeSMTP):
+            def ctx():
+                return monitor.Context(self.s, shell=self.host, out=self.out, units_dir=self.units_dir,
+                                       proc=self.proc, clock=self.clock)
+            monitor.check_once(ctx())
+            self.host.units["ollama"] = "failed"
+            monitor.check_once(ctx())
+            self.later(5)
+            monitor.check_once(ctx())
+
+        self.assertTrue((self.home / "state" / "monitor" / "history.jsonl").exists())
+        self.assertFalse((self.home / "state" / "backups").exists())
+        body = FakeSMTP.sent[0][1].get_content()
+        self.assertIn("part: ollama", body)
+        self.assertIn("journalctl -u gmshield-monitor", body)
+
+    def test_a_default_dry_run_context_leaves_no_monitor_folder(self):
+        monitor.check_once(monitor.Context(self.s, shell=self.host, out=self.out, dry_run=True,
+                                           units_dir=self.units_dir, proc=self.proc, clock=self.clock))
+        self.assertFalse((self.home / "state" / "monitor").exists())
+
+    def test_the_cli_passes_the_dry_run_to_the_monitor(self):
+        from gmshield_ci import __main__ as cli
+        seen = []
+        with mock.patch.object(cli, "load_settings", return_value=self.s), \
+                mock.patch.object(monitor, "run", side_effect=lambda ctx: seen.append(ctx.dry_run) or 0):
+            self.assertEqual(cli.main(["monitor", "--dry-run"]), 0)
+            self.assertEqual(cli.main(["monitor"]), 0)
+            self.assertEqual(cli.main(["monitor", "--once"]), 0)
+        self.assertEqual(seen, [True, False, False])
+
+    def test_a_run_that_raises_is_one_monitor_failed_line_with_the_state_saved(self):
+        self.settled()
+        with mock.patch.object(monitor, "check_disks", side_effect=ValueError("detail that must not show")):
+            rc = monitor.run(self.ctx())
+
+        self.assertEqual(rc, 1)
+        lines = [json.loads(l) for l in self.out.getvalue().splitlines()]
+        self.assertEqual([l for l in lines if l["event"] == "monitor.failed"][0]["errorType"], "ValueError")
+        self.assertEqual(len([l for l in lines if l["event"] == "monitor.failed"]), 1)
+        self.assertNotIn("detail that must not show", self.out.getvalue())
+        self.assertTrue((self.home / "state" / "monitor" / "state.json").exists())
+
+    def test_a_run_past_the_hard_limit_stops_with_monitor_timeout(self):
+        self.settled()
+        run = self.host.run
+
+        def slow(cmd, **kw):
+            if cmd[0] == "df":
+                time.sleep(5)
+            return run(cmd, **kw)
+
+        self.host.run = slow
+        with mock.patch.object(monitor, "HARD_LIMIT", 1):
+            rc = monitor.run(self.ctx())
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["event"], "monitor.timeout")
+
+    def test_three_failed_runs_in_a_row_mail_monitor_failing_once_and_a_good_run_resets(self):
+        self.settled()
+        with mock.patch.object(monitor, "check_disks", side_effect=ValueError()):
+            for _ in range(2):
+                monitor.run(self.ctx())
+            self.assertEqual(FakeSMTP.sent, [])
+            monitor.run(self.ctx())
+            self.assertEqual(self.subjects(), ["GMshield monitor.failing: monitor"])
+            body = FakeSMTP.sent[0][1].get_content()
+            self.assertIn("runs: 3", body)
+            self.assertIn("errorType: ValueError", body)
+            monitor.run(self.ctx())
+            self.assertEqual(len(FakeSMTP.sent), 1)
+
+        self.assertEqual(monitor.run(self.ctx()), 0)
+        self.assertFalse((self.home / "state" / "monitor" / "failures.json").exists())
+        with mock.patch.object(monitor, "check_disks", side_effect=ValueError()):
+            for _ in range(3):
+                monitor.run(self.ctx())
+        self.assertEqual(len(FakeSMTP.sent), 2)
 
     # ---------------------------------------------------------------- shared pieces
 

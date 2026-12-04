@@ -20,19 +20,22 @@ Run as roberto in ~/gmshield-ci/runner by the unit gmshield-monitor (deploy/inst
 
 **Alerts.** A problem opens on its second failing run in a row (a single miss is a line only), and is mailed then,
 again every 24 h while it stays open, and once when it clears (`<code>.cleared`). A mail that cannot be sent (the line
-`alert.not_sent`) is tried again on the next run. At most 20 monitor mails a day (UTC): past that, one
-`monitor.mail_cap` line and no more mails that day. Mails go through the sender of `gmshield_ci/alerts.py`, the one the
-backups use: the Resenha Gmail sender, to the address in backup.env.
+`alert.not_sent`) is tried again on the next run. At most 20 monitor mails sent a day (UTC; one refused does not
+count): past that, one `monitor.mail_cap` line and no more mails that day. A check not judged for 12 runs in a row
+is the problem `<code>:unjudged`. Three runs in a row that fail mail `monitor.failing` once
+(state/monitor/failures.json). Mails go through the sender of `gmshield_ci/alerts.py`, the one the backups use: the
+Resenha Gmail sender, to the address in backup.env.
 
 **Boot report.** The first run of a new boot id waits, run after run, for every check to pass, up to 10 minutes after
 the boot (the line `server.starting`; no problem mail meanwhile). It then mails `server.started` with the boot time and
 "N of N parts up", or `server.started_degraded` with the failing codes; that mail counts as the opening mail of every
 problem it names. The very first run after the install records the boot id and reports nothing.
 
-**State** in state/monitor/: `state.json` (open problems, the day's mail count, the boot id) and `history.jsonl`
-(every line, trimmed to its last 5,000 lines). The monitor only reads: it restarts nothing. One run at a time
-(`state/monitor.lock`); no check starts after `CHECKS_BUDGET` seconds and no mail after `MAIL_BUDGET`, and the run
-stops itself at `HARD_LIMIT` (the unit's TimeoutStartSec is just above it, below the timer's 5 minutes).
+**State** in state/monitor/: `state.json` (open problems, the day's mail count, the unjudged runs, the boot id) and
+`history.jsonl` (every line, cut back to its last 5,000 lines once it passes about 2 MB). The monitor only reads: it
+restarts nothing. One run at a time (`state/monitor.lock`); no check starts after `CHECKS_BUDGET` seconds and no
+mail after `MAIL_BUDGET`, and the run stops itself at `HARD_LIMIT` (the unit's TimeoutStartSec is just above it, below
+the timer's 5 minutes).
 """
 from __future__ import annotations
 
@@ -80,16 +83,20 @@ REMIND_SECONDS = 24 * 3600
 MAIL_CAP = 20                              # monitor mails per UTC day
 BOOT_WAIT = 600                            # seconds after the boot for every check to pass
 HISTORY_LINES = 5000
+UNJUDGED_RUNS = 12                         # runs in a row a check is not judged (an hour) before it is a problem
+FAILING_RUNS = 3                           # monitor runs in a row that fail before monitor.failing is mailed
+DOCKER_ERRORS = (125, 126, 127)            # docker run could not start the probe: the app is not judged
 
 # Time limits (seconds): each step's own, then the run's. tests/test_deploy_monitor.py checks the unit against them.
 INSPECT_TIMEOUT = 30
 PROBE_TIMEOUT = 30                         # one docker run of curl -m 10
+PROBE_RM_TIMEOUT = 20                      # the docker rm -f after a probe that timed out
 SYSTEMCTL_TIMEOUT = 20
 DF_TIMEOUT = 10                            # each mount
 OPENSSL_TIMEOUT = 5
 PSQL_TIMEOUT = 30
 MAX_CERTS = 12
-CHECKS_BUDGET = 120                        # no check starts later
+CHECKS_BUDGET = 100                        # no check starts later
 MAIL_BUDGET = 190                          # no mail starts later
 HARD_LIMIT = 250                           # the run stops itself (SIGALRM)
 TIMER_SECONDS = 300
@@ -116,11 +123,22 @@ class Survey:
     findings: list[Finding] = field(default_factory=list)
     unknown: set[str] = field(default_factory=set)      # codes not judged this run
     skipped: dict[str, str] = field(default_factory=dict)   # code -> why
-    parts: int = 0                                       # containers, units and the mount: the boot report's N
+    parts: int = 0                                       # containers, units and the mount: the boot report's M
+    unjudged_parts: set[str] = field(default_factory=set)   # parts whose state this run could not read
+
+    @property
+    def down(self) -> dict[str, int]:
+        """The parts found down: part -> how many parts it stands for (`docker` stands for every container)."""
+        return {f.part: int(f.fields.get("containers", 1)) for f in self.findings
+                if f.code in ("app.down", "unit.down") and f.part != "unjudged"}
 
     @property
     def parts_down(self) -> int:
-        return len({f.part for f in self.findings if f.code in ("app.down", "unit.down")})
+        return sum(self.down.values())
+
+    @property
+    def parts_unjudged(self) -> int:
+        return len(self.unjudged_parts - set(self.down))
 
 
 class RunTimeout(Exception):
@@ -165,10 +183,10 @@ class Context:
 # ------------------------------------------------------------------ checks
 
 def check_containers(ctx: Context, survey: Survey) -> None:
-    survey.parts += len(CONTAINERS)
     r = ctx.run(["docker", "inspect", "--format", "{{.Name}}|{{json .State}}", *CONTAINERS], INSPECT_TIMEOUT)
     if r.rc == 124:                                       # a slow Docker: not judged (a dead one answers 1: missing)
         survey.unknown.add("app.down")
+        survey.unjudged_parts.update(CONTAINERS)
         ctx.journal.line("app.unknown", exit=r.rc, reason="docker inspect timed out")
         return
     states: dict[str, dict] = {}
@@ -178,6 +196,10 @@ def check_containers(ctx: Context, survey: Survey) -> None:
             value = json.loads(state)
             if isinstance(value, dict):
                 states[name.strip().lstrip("/")] = value
+    if r.rc != 0 and not states:                          # no container state at all: Docker itself, one problem
+        survey.findings.append(Finding("app.down", "docker", {"reason": "docker_unanswered",
+                                                              "containers": len(CONTAINERS)}))
+        return
     up = set()
     for name in CONTAINERS:
         st = states.get(name)
@@ -197,7 +219,11 @@ def check_containers(ctx: Context, survey: Survey) -> None:
         if name not in up:
             continue                                     # already down: its probe would say nothing more
         rc = probe(ctx, name, network, url)
-        if rc != 0:
+        if rc in DOCKER_ERRORS:                           # the probe did not start (image or network gone)
+            survey.unknown.add("app.down")
+            survey.unjudged_parts.add(name)
+            ctx.journal.line("app.unknown", part=name, exit=rc, reason="the probe could not start")
+        elif rc != 0:
             survey.findings.append(Finding("app.down", name, {"reason": "health_failed", "probeExit": rc}))
 
 
@@ -210,28 +236,34 @@ def probe(ctx: Context, name: str, network: str, url: str) -> int:
                  "--entrypoint", "curl", ctx.s.images["zap"], "-fsS", "-m", "10", "-o", "/dev/null", url],
                 PROBE_TIMEOUT)
     if r.rc == 124:                                       # the client was killed: the container may still run
-        ctx.run(["docker", "rm", "-f", probe_name], 20)
+        ctx.run(["docker", "rm", "-f", probe_name], PROBE_RM_TIMEOUT)
     return r.rc
 
 
 def check_units(ctx: Context, survey: Survey, backup_installed: bool) -> None:
-    units = [*UNITS, *([BACKUP_TIMER] if backup_installed else [])]
-    survey.parts += len(units) + 1
+    units = _units(backup_installed)
     r = ctx.run(["systemctl", "is-active", *units], SYSTEMCTL_TIMEOUT)
     states = r.text.splitlines()
     if len(states) != len(units):
         survey.unknown.add("unit.down")
+        survey.unjudged_parts.update(units)
         ctx.journal.line("unit.unknown", exit=r.rc, reason="systemctl gave no state per unit")
     else:
         for unit, st in zip(units, states):
             if st.strip() not in ("active", "reloading"):
                 survey.findings.append(Finding("unit.down", unit, {"state": _part(st.strip()) or "unknown"}))
     m = ctx.run(["findmnt", "-n", "-o", "TARGET", "--mountpoint", MOUNT], SYSTEMCTL_TIMEOUT)
-    if m.rc == 1 or (m.rc == 0 and m.text != MOUNT):
+    mounted = MOUNT in [line.strip() for line in m.text.splitlines()]    # a stacked mount prints it twice
+    if m.rc == 1 or (m.rc == 0 and not mounted):
         survey.findings.append(Finding("unit.down", MOUNT, {"state": "not_mounted"}))
     elif m.rc != 0:
         survey.unknown.add("unit.down")
+        survey.unjudged_parts.add(MOUNT)
         ctx.journal.line("unit.unknown", exit=m.rc, reason="findmnt failed")
+
+
+def _units(backup_installed: bool) -> list[str]:
+    return [*UNITS, *([BACKUP_TIMER] if backup_installed else [])]
 
 
 def check_disks(ctx: Context, survey: Survey) -> None:
@@ -244,8 +276,9 @@ def check_disks(ctx: Context, survey: Survey) -> None:
             survey.unknown.add("disk.full")
             ctx.journal.line("disk.unknown", mount=mount, exit=r.rc)
             continue
-        if target.strip() != mount:
-            continue                                      # not mounted: it is the root's figure (unit.down says so)
+        if target.strip() != mount:                       # not mounted: it is the root's figure (unit.down says so)
+            survey.unknown.add("disk.full")
+            continue
         used = int(digits)
         if used > DISK_LIMIT:
             survey.findings.append(Finding("disk.full", mount, {"usedPercent": used, "limitPercent": DISK_LIMIT}))
@@ -286,7 +319,7 @@ def check_backups(ctx: Context, survey: Survey, backup_installed: bool) -> None:
     last: dict[str, float] = {}
     with contextlib.suppress(OSError):
         for line in (ctx.s.state_dir / "backups" / "history.jsonl").read_text().splitlines():
-            with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError):
+            with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError, AttributeError, KeyError):
                 rec = json.loads(line)
                 if rec.get("event") in BACKUP_EVENTS:
                     t = datetime.strptime(rec["time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
@@ -310,7 +343,7 @@ def check_jobs(ctx: Context, survey: Survey) -> None:
                  "-U", "rpg", "-d", "gmshield", "-c", JOBS_SQL], PSQL_TIMEOUT)
     if r.rc != 0:
         survey.unknown.add("jobs.failing")
-        ctx.journal.line("jobs.unknown", exit=r.rc, reason="postgres unreachable")
+        ctx.journal.line("jobs.unknown", exit=r.rc, reason="query failed" if r.rc == 3 else "postgres unreachable")
         return
     kinds: dict[str, int] = {}
     ids: list[str] = []
@@ -336,6 +369,9 @@ def _part(value: str) -> str:
 def survey_all(ctx: Context) -> Survey:
     survey = Survey()
     backup_installed = (ctx.units_dir / BACKUP_TIMER).exists()
+    units = _units(backup_installed)
+    survey.parts = len(CONTAINERS) + len(units) + 1
+    parts = {"app.down": CONTAINERS, "unit.down": (*units, MOUNT)}
     steps = (("app.down", lambda: check_containers(ctx, survey)),
              ("unit.down", lambda: check_units(ctx, survey, backup_installed)),
              ("disk.full", lambda: check_disks(ctx, survey)),
@@ -345,6 +381,7 @@ def survey_all(ctx: Context) -> Survey:
     for code, step in steps:
         if ctx.elapsed > CHECKS_BUDGET:
             survey.unknown.add(code)
+            survey.unjudged_parts.update(parts.get(code, ()))
             ctx.journal.line("monitor.out_of_time", check=code)
             continue
         step()
@@ -419,9 +456,9 @@ def _mail(ctx: Context, state: dict, event: str, part: str, fields: dict) -> boo
             mails["capped"] = True
             ctx.journal.line("monitor.mail_cap", cap=MAIL_CAP, day=day)
         return False
-    mails["count"] += 1
     sent = ctx.alerts.send(event, part, **fields)
-    if sent:
+    if sent:                                              # only mails that went count: a refused one is retried
+        mails["count"] += 1
         ctx.journal.line("alert.sent", alert=event, part=part)
     return sent
 
@@ -434,12 +471,14 @@ def check_once(ctx: Context) -> int:
     try:
         return _check_once(ctx, state)
     finally:
+        signal.alarm(0)                                   # the hard limit never lands in the save
         _save(ctx, state)                                 # also when the hard limit stops the run mid-way
 
 
 def _check_once(ctx: Context, state: dict) -> int:
     survey = survey_all(ctx)
     now = ctx.clock()
+    _unjudged(state, survey)
     for f in survey.findings:
         ctx.journal.line(f.code, part=f.part, **f.fields)
     if ctx.dry_run:
@@ -450,7 +489,8 @@ def _check_once(ctx: Context, state: dict) -> int:
             ctx.journal.line("check", check=code, status=status,
                              **({"reason": survey.skipped[code]} if code in survey.skipped else {}))
     hold = _boot(ctx, state, survey, now)
-    _problems(ctx, state, survey, now, hold)
+    if not ctx.dry_run:                                   # a dry run is the checks only
+        _problems(ctx, state, survey, now, hold)
     extra = {**({"unknown": sorted(survey.unknown)} if survey.unknown else {}),
              **({"skipped": dict(survey.skipped)} if survey.skipped else {})}
     if survey.findings:
@@ -461,6 +501,18 @@ def _check_once(ctx: Context, state: dict) -> int:
     if not ctx.dry_run:
         _trim_history(ctx)
     return 0
+
+
+def _unjudged(state: dict, survey: Survey) -> None:
+    """A check not judged for UNJUDGED_RUNS runs in a row becomes the problem `<code>:unjudged`."""
+    runs = state.setdefault("unjudged", {})
+    for code in CODES:
+        if code not in survey.unknown:
+            runs.pop(code, None)
+            continue
+        runs[code] = runs.get(code, 0) + 1
+        if runs[code] >= UNJUDGED_RUNS:
+            survey.findings.append(Finding(code, "unjudged", {"runs": runs[code]}))
 
 
 def _boot(ctx: Context, state: dict, survey: Survey, now: float) -> bool:
@@ -483,24 +535,30 @@ def _boot(ctx: Context, state: dict, survey: Survey, now: float) -> bool:
     except (ValueError, IndexError):
         uptime = BOOT_WAIT
     boot_time = _iso(now - uptime)
-    up = f"{survey.parts - survey.parts_down} of {survey.parts} parts up"
+    unjudged = survey.parts_unjudged
+    up = f"{survey.parts - survey.parts_down - unjudged} of {survey.parts} parts up"
+    if survey.unknown:
+        up += f", {unjudged} not judged"
+    codes = sorted({f.key for f in survey.findings})
+    unknown = sorted(survey.unknown)
     if not survey.findings and not survey.unknown:
         if _mail(ctx, state, "server.started", "roberto-server", {"bootTime": boot_time, "parts": up}):
             boot["reported"] = True
             ctx.journal.line("server.started", bootTime=boot_time, parts=up)
         return False
     if uptime < BOOT_WAIT:
-        ctx.journal.line("server.starting", bootTime=boot_time, parts=up,
-                         codes=sorted({f.key for f in survey.findings} | survey.unknown))
+        ctx.journal.line("server.starting", bootTime=boot_time, parts=up, codes=codes, unjudged=unknown)
         return True
-    codes = sorted({f.key for f in survey.findings} | survey.unknown)
     if _mail(ctx, state, "server.started_degraded", "roberto-server",
-             {"bootTime": boot_time, "parts": up, "codes": ",".join(codes)}):
+             {"bootTime": boot_time, "parts": up, "codes": ",".join(codes), "unjudged": ",".join(unknown)}):
         boot["reported"] = True
-        ctx.journal.line("server.started_degraded", bootTime=boot_time, parts=up, codes=codes)
+        ctx.journal.line("server.started_degraded", bootTime=boot_time, parts=up, codes=codes, unjudged=unknown)
         for f in survey.findings:                         # the report was their opening mail
-            state["problems"][f.key] = {"code": f.code, "part": f.part, "since": now, "streak": CONFIRM_RUNS - 1,
-                                        "open": True, "opened": now, "mailed": now}
+            p = state["problems"].setdefault(f.key, {"code": f.code, "part": f.part, "since": now,
+                                                     "streak": CONFIRM_RUNS - 1, "opened": now})
+            p["open"], p["mailed"] = True, now
+            if p.get("opened") is None:
+                p["opened"] = now
     return False
 
 
@@ -558,14 +616,39 @@ def run(ctx: Context) -> int:
 
         previous = signal.signal(signal.SIGALRM, expire)
         signal.alarm(HARD_LIMIT)
+        error, rc = None, 0
         try:
-            return check_once(ctx)
+            rc = check_once(ctx)
         except RunTimeout:
+            error = "RunTimeout"
             ctx.journal.line("monitor.timeout", seconds=HARD_LIMIT)
-            return 1
         except Exception as e:                            # noqa: BLE001 - one line, never a traceback with details
-            ctx.journal.line("monitor.failed", errorType=type(e).__name__)
-            return 1
+            error = type(e).__name__
+            ctx.journal.line("monitor.failed", errorType=error)
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)
+        _failures(ctx, error)
+        return 1 if error else rc
+
+
+def _failures(ctx: Context, error: str | None) -> None:
+    """Runs that fail in a row, in their own file (state.json may be what fails): the third mails monitor.failing
+    once; a run that ends normally resets the count. Never raises."""
+    path = ctx.dir / "failures.json"
+    try:
+        if error is None:
+            path.unlink(missing_ok=True)
+            return
+        try:
+            book = json.loads(path.read_text())
+            book = book if isinstance(book, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            book = {}
+        book["runs"] = int(book.get("runs", 0)) + 1
+        if book["runs"] >= FAILING_RUNS and not book.get("mailed"):
+            book["mailed"] = ctx.alerts.send("monitor.failing", "monitor", runs=book["runs"], errorType=error)
+        ctx.dir.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(book) + "\n")
+    except Exception as e:                                # noqa: BLE001 - the count is best effort
+        ctx.journal.line("monitor.failures_unsaved", errorType=type(e).__name__)

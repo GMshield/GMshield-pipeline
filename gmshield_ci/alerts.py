@@ -74,11 +74,11 @@ class Alerts:
     pipeline README's section. `label` names the second line's value ("code: dump_failed", "part: postgres").
     """
 
-    def __init__(self, secrets_dir: Path, journal: Journal, smtp_factory=smtplib.SMTP, *,
+    def __init__(self, secrets_dir: Path, journal: Journal, smtp_factory=None, *,
                  unit: str = "gmshield-backup", doc: str = "Backups and the restore test", label: str = "code"):
         self.secrets_dir = secrets_dir
         self.journal = journal
-        self.smtp_factory = smtp_factory
+        self.smtp_factory = smtp_factory or smtplib.SMTP
         self.unit = unit
         self.doc = doc
         self.label = label
