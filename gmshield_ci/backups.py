@@ -33,7 +33,8 @@ dummy Google, public URL and credentials, no worker and no Qdrant, starts in its
 manifest, and the accounts the ledger confirms found `deleting` or gone; its exit status names the failing check.
 
 **Alerts.** `backup.failed`, `backup.offsite_failed` and `restore_test.failed` are mailed to the address in
-`backup.env` through the Gmail sender of the backend's account mails (its app password in `backend.env`). Every
+`backup.env` through the Gmail sender of the backend's account mails (its app password in `backend.env`), by the
+sender and journal shared with the monitor (`gmshield_ci/alerts.py`). Every
 outcome is one JSON line on standard output (the journal) and in `state/backups/history.jsonl`. Lines and mails carry
 ids, sizes, counts and codes only: never a key, a password, a name, an address or any library content.
 
@@ -50,32 +51,22 @@ import os
 import re
 import secrets
 import signal
-import smtplib
-import socket
-import ssl
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from email.message import EmailMessage
 from pathlib import Path
 
+from .alerts import ALERT_TO, BACKEND_ENV, BACKUP_ENV, Alerts, Journal, now_iso, read_env
 from .config import Settings
 
-BACKUP_ENV = "backup.env"
-BACKEND_ENV = "backend.env"
 PASSWORD = "GMSHIELD_BACKUP_PASSWORD"
 OFFSITE_REPOSITORY = "GMSHIELD_BACKUP_OFFSITE_REPOSITORY"
 OFFSITE_KEY_ID = "GMSHIELD_BACKUP_OFFSITE_ACCESS_KEY_ID"
 OFFSITE_SECRET = "GMSHIELD_BACKUP_OFFSITE_SECRET_ACCESS_KEY"
-ALERT_TO = "GMSHIELD_BACKUP_ALERT_TO"
 REQUIRED = (PASSWORD, OFFSITE_REPOSITORY, OFFSITE_KEY_ID, OFFSITE_SECRET, ALERT_TO)
 VAULT_KEYS = ("GMSHIELD_VAULT_MASTER_KEY", "GMSHIELD_VAULT_INDEX_KEY")
-MAIL_PASSWORD = "GMSHIELD_MAIL_APP_PASSWORD"
-
-# The sender of the backend's account mails (GMshield-backend application.yaml, gmshield.mail).
-MAIL_HOST, MAIL_PORT, MAIL_FROM, MAIL_FROM_NAME = "smtp.gmail.com", 587, "resenhasecretarpg@gmail.com", "GMshield"
 
 REPO_VOLUME = "gmshield-backup-repo"
 CACHE_VOLUME = "gmshield-backup-cache"
@@ -250,78 +241,7 @@ class Shell:
         return Relayed(prod_rc, cons_rc, out[0] if out else b"", total, complete)
 
 
-# ------------------------------------------------------------------ secrets, lines, alerts
-
-def read_env(path: Path) -> dict[str, str]:
-    """KEY=VALUE lines; nothing is ever printed from them."""
-    values: dict[str, str] = {}
-    try:
-        text = path.read_text()
-    except OSError:
-        return values
-    for line in text.splitlines():
-        if "=" in line and not line.lstrip().startswith("#"):
-            key, value = line.split("=", 1)
-            values[key.strip()] = value.strip()
-    return values
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-class Journal:
-    """One JSON line per outcome: standard output (the journal) and state/backups/history.jsonl."""
-
-    def __init__(self, state_dir: Path, out=None):
-        self.dir = state_dir / "backups"
-        self.out = out
-
-    def line(self, event: str, **fields) -> dict:
-        record = {"time": now_iso(), "event": event, **fields}
-        text = json.dumps(record, sort_keys=False)
-        print(text, file=self.out, flush=True)
-        with contextlib.suppress(OSError):
-            self.dir.mkdir(parents=True, exist_ok=True)
-            with open(self.dir / "history.jsonl", "a") as fh:
-                fh.write(text + "\n")
-        return record
-
-
-class Alerts:
-    """Mails an alert through the backend's Gmail sender to the address in backup.env. Never raises."""
-
-    def __init__(self, secrets_dir: Path, journal: Journal, smtp_factory=smtplib.SMTP):
-        self.secrets_dir = secrets_dir
-        self.journal = journal
-        self.smtp_factory = smtp_factory
-
-    def send(self, event: str, code: str, **fields) -> bool:
-        to = read_env(self.secrets_dir / BACKUP_ENV).get(ALERT_TO, "")
-        password = read_env(self.secrets_dir / BACKEND_ENV).get(MAIL_PASSWORD, "").replace(" ", "")
-        if "@" not in to or not password:
-            self.journal.line("alert.not_sent", alert=event, code=code,
-                              reason="no alert address" if "@" not in to else "no mail app password")
-            return False
-        msg = EmailMessage()
-        msg["From"] = f"{MAIL_FROM_NAME} <{MAIL_FROM}>"
-        msg["To"] = to
-        msg["Subject"] = f"GMshield {event}: {code}"
-        lines = [f"{event} on {socket.gethostname()} at {now_iso()}", f"code: {code}", ""]
-        lines += [f"{k}: {v}" for k, v in fields.items()]
-        lines += ["", "Details: journalctl -u gmshield-backup on roberto-server (docs: GMshield-pipeline README, "
-                      "\"Backups and the restore test\")."]
-        msg.set_content("\n".join(lines) + "\n")
-        try:
-            with self.smtp_factory(MAIL_HOST, MAIL_PORT, timeout=30) as smtp:
-                smtp.starttls(context=ssl.create_default_context())
-                smtp.login(MAIL_FROM, password)
-                smtp.send_message(msg)
-            return True
-        except (OSError, smtplib.SMTPException) as e:
-            self.journal.line("alert.not_sent", alert=event, code=code, reason=type(e).__name__)
-            return False
-
+# ------------------------------------------------------------------ locks
 
 @contextlib.contextmanager
 def file_lock(path: Path):

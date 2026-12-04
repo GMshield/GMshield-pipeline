@@ -8,6 +8,7 @@ volume in a backup, a throwaway left behind. Run: python3 -m unittest tests.test
 import contextlib
 import io
 import json
+import smtplib
 import sys
 import tempfile
 import time
@@ -583,7 +584,7 @@ class BackupsTest(unittest.TestCase):
     def test_an_alert_that_cannot_be_sent_is_a_line_not_a_crash(self):
         class Refusing(FakeSMTP):
             def login(self, user, password):
-                raise backups.smtplib.SMTPAuthenticationError(535, b"no")
+                raise smtplib.SMTPAuthenticationError(535, b"no")
 
         alerts = backups.Alerts(self.s.secrets_dir, self.ctx.journal, smtp_factory=Refusing)
         self.assertFalse(alerts.send("backup.failed", "dump_failed"))
