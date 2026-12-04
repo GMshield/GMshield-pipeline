@@ -210,6 +210,9 @@ Detailed reports are in each run's folder under `~/gmshield-ci/artifacts/`.
 | SM-1 leak test of the latest develop images (below) | `python3 -m gmshield_ci leak` |
 | SM-1 with the real model, against production (below) | `python3 -m gmshield_ci sm1 --session-file ~/.config/gmshield/sm1-session` |
 | Set the sample library up with the SRD (below) | `python3 -m gmshield_ci sample-library --file ~/SRD_CC_v5.2.1.pdf` |
+| Back up now (below) | `sudo systemctl start --no-block gmshield-backup` (backup, then restore test) |
+| Past backups and restore tests | `tail ~/gmshield-ci/state/backups/history.jsonl` |
+| Follow tonight's backup | `journalctl -u gmshield-backup -f` |
 
 ### SM-2: sourced answers on the SRD (Story 2.9)
 
@@ -286,6 +289,72 @@ delete the file afterwards. Options: `--session-file`, `--backend-container` and
 was set up already, 1 when the backend refused it (not an administrator's session: `request.not_found`;
 not a PDF or too big: `request.invalid`), 2 when the run cannot start. Standard output carries ids, the
 state and the size only; never the credential, the token or the file's content.
+
+### Backups and the restore test (Story 10.6 part B)
+
+Every night (03:30 America/Sao_Paulo, `gmshield-backup.timer`; a missed night runs at the next boot) the
+service `gmshield-backup` runs two commands, each holding `state/backup.lock`:
+
+1. `python3 -m gmshield_ci backup` ([`gmshield_ci/backups.py`](gmshield_ci/backups.py)) writes one run,
+   tagged `run-<UTC time>`, into the restic repository (Docker volume `gmshield-backup-repo` on the
+   encrypted volume, AES-256 under `GMSHIELD_BACKUP_PASSWORD`): a `pg_dump` of the database `gmshield`
+   (run in the `postgres` container as the superuser `rpg` over the socket, streamed into
+   `restic backup --stdin` and never written to disk; a dump that fails or ends without PostgreSQL's
+   closing line kills restic before the end, so no snapshot is made), then the `gmshield-backend-files`
+   volume with a manifest (backup time, the backend's image, the sample library's owner, passage and
+   file-piece counts), both mounted read-only. Redis, Qdrant, the worker's scratch volume and
+   `gmshield-backend-ledger` are never backed up. 30 days are kept (`forget --keep-within 30d --prune`).
+   The run is then copied to Cloudflare R2 (`restic copy`; the off-site repository is created once with
+   `init --from-repo --copy-chunker-params`) and pruned there the same way. restic is 0.20.0 from its
+   official image, pinned in [`tools.toml`](tools.toml); only the off-site steps have a network.
+2. `python3 -m gmshield_ci restore-test` restores the newest complete run into a throwaway: an internal
+   Docker network (no outbound, no production network), a new Postgres and Redis, the database through
+   `psql -v ON_ERROR_STOP=1`, the files into a new volume, and a copy of the current ledger. It then starts
+   the backend from the backup's image with production's vault keys, dummy Google and mail settings, no
+   worker and no Qdrant, in its restore-check mode (`GMSHIELD_RESTORE_CHECK`, see the backend's README):
+   Flyway and the ledger's replay run as at any start, then every passage and file piece of the sample
+   library is decrypted as its reserved owner, the counts compared with the manifest, and every account
+   the ledger confirms must be `deleting` or gone. Everything it creates carries `gmshield.scratch=1` and
+   `gmshield.restore-test=<id>` and is removed at the end, passed or failed. It waits up to an hour for a
+   pipeline run to end (the poll lock), so it never competes with CI for the 4 CPUs.
+
+Exit status: 0 done; 1 failed (alerted); 2 busy (`backup` only: another backup or restore test runs);
+3 the local backup was made but the off-site copy or a prune failed (alerted; the next run copies again).
+Each step writes one JSON line to standard output (the journal) and to `state/backups/history.jsonl`
+with ids, sizes, counts and codes only: `backup.done`, `backup.failed`, `backup.prune_failed`,
+`backup.offsite_done`, `backup.offsite_failed`, `restore_test.passed`, `restore_test.failed`. A failed restore test keeps the
+backend's last 300 log lines in `artifacts/backups/restore-tests/<id>/backend.log`.
+
+| Case | What happens |
+|---|---|
+| Dump fails (`dump_failed`, `postgres_unavailable`) | No snapshot, nothing pruned, alert `backup.failed` |
+| Files snapshot fails (`files_failed`) | The run's database snapshot is forgotten, alert `backup.failed` |
+| R2 unreachable | The local backup stays, alert `backup.offsite_failed`; the next run copies every missing snapshot |
+| Restore test fails | Throwaway removed, alert `restore_test.failed` with the check's code |
+| No sample library | The backup is kept; the restore test fails `sample_missing` |
+| Older than 30 days | Pruned locally and off-site |
+
+Backup codes: `secrets_missing`, `repository_unreadable`, `init_failed`, `snapshots_unreadable`,
+`postgres_unavailable`, `manifest_unreadable`, `dump_failed`, `files_failed`, `copy_failed`,
+`prune_failed`. Restore-test codes: the backend's `start_failed`, `manifest_invalid`, `sample_missing`,
+`decrypt_failed`, `count_mismatch`, `replay_missing`, and before it `no_backup`, `manifest_unreadable`,
+`image_missing`, `ledger_missing`, `secrets_missing`, `network_failed`, `volume_failed`,
+`postgres_failed`, `redis_failed`, `postgres_not_ready`, `redis_not_ready`, `database_restore_failed`,
+`files_restore_failed`, `ledger_copy_failed`, then `no_verdict`, `cleanup_failed` and `busy`.
+
+**Alerts** go by mail from the Resenha Gmail sender (`resenhasecretarpg@gmail.com`, the app password
+`GMSHIELD_MAIL_APP_PASSWORD` of `backend.env`) to `GMSHIELD_BACKUP_ALERT_TO`: the event, the code and the
+ids and counts of its line, never a key, a password, a username, an email address or library content. A
+mail that cannot be sent is the line `alert.not_sent`.
+
+**Install** (once, after this repo is on the server): create an R2 bucket and an API token with Object
+Read & Write on that bucket only; `bash deploy/backup-secrets.sh` (as roberto, no sudo) writes
+`~/gmshield-ci/secrets/backup.env` (mode 600: a generated `GMSHIELD_BACKUP_PASSWORD`, never replaced, the
+R2 repository, key id and secret, and the alert address; `--offsite` asks the R2 values again); then
+`sudo bash deploy/install-backups.sh` (the service, the timer, the pinned restic image;
+`--remove` takes the units away and keeps the repository). Copy the vault keys, `GMSHIELD_BACKUP_PASSWORD`
+and the R2 token off the server as `INFRASTRUCTURE.md` ("Key copy") says: without them no backup can be
+read. How to restore: `INFRASTRUCTURE.md`, "Restore from a backup".
 
 ### End-to-end test with the fake model (Story 2.9)
 
@@ -603,7 +672,8 @@ host port.
 mode 600, never printed; a rerun says `already done`): the stack's own in `~/stack/.env`, the clients'
 in `~/gmshield-ci/secrets/<service>.env` (the backend's include `GMSHIELD_VAULT_MASTER_KEY` and
 `GMSHIELD_VAULT_INDEX_KEY`, Base64, Story 1.7: an existing vault key is never replaced, since data
-encrypted under it would be lost; no off-server copy exists until Epic 10; Story 1.9 adds empty
+encrypted under it would be lost; Story 10.6 part B: copy them off the server once, as `INFRASTRUCTURE.md`
+("Key copy") says; Story 1.9 adds empty
 placeholders `GMSHIELD_GOOGLE_CLIENT_ID=` and `GMSHIELD_GOOGLE_CLIENT_SECRET=`, which Dalton fills by
 hand and the script never overwrites; Story 8.1 adds the empty placeholder `GMSHIELD_MAIL_APP_PASSWORD=`
 the same way, for the Gmail app password of `resenhasecretarpg@gmail.com`, the one sender of every account
@@ -672,8 +742,9 @@ gmshield-backend):8080/actuator/health`), or from the workstation forward to tha
 2. Clone this repo to `~/gmshield-ci/runner`; copy `sonarqube/compose.yaml` to
    `~/gmshield-ci/sonarqube/` with a `.env` holding `SONAR_DB_PASSWORD`; run
    `python3 -m gmshield_ci sonar-setup`, then `python3 -m gmshield_ci selftest`.
-3. Tests: `python3 -m unittest -v` (gates, parsers, `encrypt-volume.sh` and `secure-ollama.sh` against
-   stubs, `certs.sh` and `data-credentials.sh` with the real openssl), `bash tests/e2e.sh` (full pipeline against a
+3. Tests: `python3 -m unittest -v` (gates, parsers, `encrypt-volume.sh`, `secure-ollama.sh` and
+   `install-backups.sh` against stubs, `certs.sh`, `data-credentials.sh` and `backup-secrets.sh` with the
+   real openssl, the backup and restore test against fakes of docker, restic and SMTP), `bash tests/e2e.sh` (full pipeline against a
    throwaway local repo, about 30 minutes).
 
 Pinned tool versions and digests: [`tools.toml`](tools.toml). Watched repositories: [`repos.toml`](repos.toml).
