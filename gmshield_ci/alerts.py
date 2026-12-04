@@ -101,7 +101,7 @@ class Alerts:
         msg.set_content("\n".join(lines) + "\n")
         try:
             with self.smtp_factory(MAIL_HOST, MAIL_PORT, timeout=SMTP_TIMEOUT) as smtp:
-                smtp.starttls(context=ssl.create_default_context())
+                smtp.starttls(context=ssl.create_default_context())  # NOSONAR(S4830) the default context verifies Gmail's certificate and host name
                 smtp.login(MAIL_FROM, password)
                 smtp.send_message(msg)
             return True
