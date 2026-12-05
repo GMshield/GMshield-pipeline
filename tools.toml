@@ -19,6 +19,9 @@ redis    = "redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff
 # and the browser that drives the test is Playwright's Python image (1.64.1, released 2026-10-22, pinned 2026-11-20).
 qdrant   = "qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2"
 playwright = "mcr.microsoft.com/playwright/python:v1.64.1-noble@sha256:330d401ae23c905896a0c26c66c36fc971b621519e7b11b435a8328d7bf6e031"
+# The backups (Story 10.6 part B, gmshield_ci/backups.py): restic 0.20.0, released 2026-11-19, pinned 2026-12-04 (the
+# multi-architecture index's digest). It runs from this image only, so nothing is installed on the host.
+restic   = "restic/restic:0.20.0@sha256:93999df80d4ac6cb148e82d2ef1fe6a81996f17ff535e772723538211b31555a"
 # The SonarQube server itself (26.10 Community Build + PostgreSQL 17) is pinned in sonarqube/compose.yaml.
 
 [semgrep]

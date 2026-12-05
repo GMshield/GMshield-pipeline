@@ -210,6 +210,11 @@ Detailed reports are in each run's folder under `~/gmshield-ci/artifacts/`.
 | SM-1 leak test of the latest develop images (below) | `python3 -m gmshield_ci leak` |
 | SM-1 with the real model, against production (below) | `python3 -m gmshield_ci sm1 --session-file ~/.config/gmshield/sm1-session` |
 | Set the sample library up with the SRD (below) | `python3 -m gmshield_ci sample-library --file ~/SRD_CC_v5.2.1.pdf` |
+| Back up now (below) | `sudo systemctl start --no-block gmshield-backup` (backup, then restore test) |
+| Past backups and restore tests | `tail ~/gmshield-ci/state/backups/history.jsonl` |
+| Follow tonight's backup | `journalctl -u gmshield-backup -f` |
+| Run every monitor check now, no mail (below) | `python3 -m gmshield_ci monitor --dry-run` |
+| Past monitor runs and alerts | `tail ~/gmshield-ci/state/monitor/history.jsonl` or `journalctl -u gmshield-monitor` |
 
 ### SM-2: sourced answers on the SRD (Story 2.9)
 
@@ -286,6 +291,142 @@ delete the file afterwards. Options: `--session-file`, `--backend-container` and
 was set up already, 1 when the backend refused it (not an administrator's session: `request.not_found`;
 not a PDF or too big: `request.invalid`), 2 when the run cannot start. Standard output carries ids, the
 state and the size only; never the credential, the token or the file's content.
+
+### Backups and the restore test (Story 10.6 part B)
+
+Every night (03:30 America/Sao_Paulo, `gmshield-backup.timer`; a missed night runs at the next boot) the
+service `gmshield-backup` runs two commands, each holding `state/backup.lock`:
+
+1. `python3 -m gmshield_ci backup` ([`gmshield_ci/backups.py`](gmshield_ci/backups.py)) writes one run,
+   tagged `run-<UTC time>`, into the restic repository (Docker volume `gmshield-backup-repo` on the
+   encrypted volume, AES-256 under `GMSHIELD_BACKUP_PASSWORD`): a `pg_dump` of the database `gmshield`
+   (run in the `postgres` container as the superuser `rpg` over the socket, streamed into
+   `restic backup --stdin` and never written to disk; a dump that fails or ends without PostgreSQL's
+   closing line kills restic before the end, so no snapshot is made), then the `gmshield-backend-files`
+   volume with a manifest (backup time, the backend's image, the sample library's owner, passage and
+   file-piece counts), both mounted read-only. Redis, Qdrant, the worker's scratch volume and
+   `gmshield-backend-ledger` are never backed up. 30 days are kept (`forget --keep-within 30d --prune`).
+   The run is then copied to Cloudflare R2 (`restic copy`; the off-site repository is created once with
+   `init --from-repo --copy-chunker-params`) and pruned there the same way. restic is 0.20.0 from its
+   official image, pinned in [`tools.toml`](tools.toml); only the off-site steps have a network.
+2. `python3 -m gmshield_ci restore-test` restores the newest complete run into a throwaway: an internal
+   Docker network (no outbound, no production network), a new Postgres and Redis, the database through
+   `psql -v ON_ERROR_STOP=1`, the files into a new volume, and a copy of the current ledger. It then starts
+   the backend from the backup's image (its id from the manifest; the tag only when that id is gone) with
+   production's vault keys, dummy Google and mail settings, no
+   worker and no Qdrant, in its restore-check mode (`GMSHIELD_RESTORE_CHECK`, see the backend's README):
+   Flyway and the ledger's replay run as at any start, then every passage and file piece of the sample
+   library is decrypted as its reserved owner, the counts compared with the manifest, and every account
+   the ledger confirms must be `deleting` or gone. Everything it creates carries `gmshield.scratch=1` and
+   `gmshield.restore-test=<id>` and is removed at the end, passed or failed. It waits up to an hour for a
+   pipeline run to end (the poll lock), so it never competes with CI for the 4 CPUs.
+
+Exit status: 0 done; 1 failed (alerted); 2 busy, either command, when another backup or restore test
+holds `state/backup.lock` (the line `backup.busy` or `restore_test.busy`, no alert); 3 (`backup` only) the
+local backup was made but the off-site copy or a prune failed (alerted; the next run copies again). A
+restore test that waits an hour for a pipeline run in vain exits 1 with the code `busy` and an alert.
+Each step writes one JSON line to standard output (the journal) and to `state/backups/history.jsonl`
+with ids, sizes, counts and codes only: `backup.done`, `backup.failed`, `backup.prune_failed`,
+`backup.offsite_done`, `backup.offsite_failed`, `backup.busy`, `restore_test.passed`,
+`restore_test.failed`, `restore_test.busy`, and `alert.not_sent`. A failed restore test keeps the backend's
+last 300 log lines in `artifacts/backups/restore-tests/<id>/backend.log` (after a timeout, read from the
+container before it is killed).
+
+Time limits: every step has its own (`gmshield_ci/backups.py`: the dump 1 h, bounded inside the `postgres`
+container too, the files 1 h, the copy to R2 2 h, each prune 30 min, the restore test's database and files
+1 h each, the restore check 15 min); at worst they add up to about 5.7 h for `backup` and 4.6 h for
+`restore-test` (one hour of it waiting for a pipeline run). The service's `TimeoutStartSec` is 11 h. A
+night missed while the server was off runs at boot: the backup waits up to 5 minutes for `postgres` and
+`gmshield-backend` before it fails `postgres_unavailable`.
+
+| Case | What happens |
+|---|---|
+| Dump fails (`dump_failed`, `postgres_unavailable`) | No snapshot, nothing pruned, alert `backup.failed` |
+| Files snapshot fails (`files_failed`) | The run's database snapshot is forgotten, alert `backup.failed` |
+| R2 unreachable | The local backup stays, alert `backup.offsite_failed`; the next run copies every missing snapshot |
+| Restore test fails | Throwaway removed, alert `restore_test.failed` with the check's code |
+| No sample library | The backup is kept; the restore test fails `sample_missing` |
+| Older than 30 days | Pruned locally and off-site |
+
+Backup codes: `secrets_missing`, `repository_unreadable`, `init_failed`, `snapshots_unreadable`,
+`postgres_unavailable`, `manifest_unreadable`, `dump_failed`, `files_failed`, `copy_failed`,
+`prune_failed`, `unexpected` (any other error: its class name in `errorType`). Restore-test codes: the
+backend's `start_failed`, `manifest_invalid`, `sample_missing`, `decrypt_failed`, `count_mismatch`,
+`replay_missing`, `settings_refused` (exit 78), `timed_out` (no verdict within 15 minutes) and
+`backend_exit_<n>` (any other exit status), and before it `no_backup`, `manifest_unreadable`,
+`image_missing`, `ledger_missing`, `secrets_missing`, `network_failed`, `volume_failed`,
+`postgres_failed`, `redis_failed`, `postgres_not_ready`, `redis_not_ready`, `database_restore_failed`,
+`files_restore_failed`, `ledger_copy_failed`, then `no_verdict`, `cleanup_failed`, `busy` and
+`unexpected`.
+
+**Alerts** go by mail from the Resenha Gmail sender (`resenhasecretarpg@gmail.com`, the app password
+`GMSHIELD_MAIL_APP_PASSWORD` of `backend.env`) to `GMSHIELD_BACKUP_ALERT_TO`: the event, the code and the
+ids and counts of its line, never a key, a password, a username, an email address or library content. A
+mail that cannot be sent is the line `alert.not_sent`.
+
+**Install** (once, after this repo is on the server): create an R2 bucket and an API token with Object
+Read & Write on that bucket only; `bash deploy/backup-secrets.sh` (as roberto, no sudo) writes
+`~/gmshield-ci/secrets/backup.env` (mode 600: a generated `GMSHIELD_BACKUP_PASSWORD`, never replaced, the
+R2 repository, key id and secret, and the alert address; `--offsite` asks the R2 values again); then
+`sudo bash deploy/install-backups.sh` (the service, the timer, the pinned restic image;
+`--remove` takes the units away and keeps the repository). Copy the vault keys, `GMSHIELD_BACKUP_PASSWORD`
+and the R2 token off the server as `INFRASTRUCTURE.md` ("Key copy") says: without them no backup can be
+read. How to restore: `INFRASTRUCTURE.md`, "Restore from a backup".
+
+### Monitoring and alerts (Story 10.7)
+
+Every 5 minutes, and 2 minutes after each boot (`gmshield-monitor.timer`), the service `gmshield-monitor` runs
+`python3 -m gmshield_ci monitor --once` ([`gmshield_ci/monitor.py`](gmshield_ci/monitor.py)) as roberto in
+`ci.slice`, also while CI is `PAUSED`. It only reads: restarts stay with `ai-healthcheck` and Docker's restart
+policies. No new container runs for it but one short probe per app.
+
+| Code | Fails when | Part |
+|---|---|---|
+| `app.down` | `postgres`, `redis`, `qdrant`, `registry`, `gmshield-backend`, `gmshield-frontend` or `gmshield-worker` is missing, stopped, restarting or Docker-unhealthy; or the health URL of the backend (`/actuator/health` on `gmshield-app`) or the frontend (`/api/health` on `gmshield-edge`) fails, probed once with `curl -m 10` from the ZAP image inside the app's network, as the deploy probes it (a probe Docker cannot start, exit 125 to 127, is the line `app.unknown`: not judged); a Docker that gives no container state at all is one problem | the container, or `docker` (`reason: docker_unanswered`) |
+| `unit.down` | `ollama`, `gmshield-ci.timer`, `gmshield-dashboard`, `ai-healthcheck.timer` (and `gmshield-backup.timer` once installed) is not active, or `/srv/gmshield` is not mounted | the unit, or `/srv/gmshield` |
+| `disk.full` | `/` or `/srv/gmshield` above 85% used (`/srv/gmshield` not mounted: not judged) | the mount, with `usedPercent` |
+| `cert.expiring` | the authority or a leaf under `~/gmshield-ci/{ca,certs}` expires within 30 days, or cannot be read (`reason: unreadable`) | `authority` or the service, with `daysLeft` |
+| `backup.missing` | `gmshield-backup.timer` is installed and `state/backups/history.jsonl` has no `backup.done` or no `restore_test.passed` in the last 26 hours (a timer installed less than 26 hours ago is not late yet); without the timer the check is skipped and the run's line says so | the missing event |
+| `jobs.failing` | 3 or more jobs (all kinds together) reached `failed` in the last 60 minutes, read with `psql` in the `postgres` container (`JOBS_SQL`); Postgres unreachable or the query failed (psql exit 3): the line `jobs.unknown` with that reason, and the check is not judged (`app.down` covers postgres) | `jobs`, with the counts by kind and up to 10 job ids per kind |
+
+A problem (one code and part) opens on its second failing run in a row, so within 10 minutes; a single miss is a
+line only. It is mailed when it opens, again every 24 h while it lasts (`note: still open`), and once when it
+clears (`<code>.cleared`). A mail that cannot be sent is the line `alert.not_sent` and is tried again on the next
+run. At most 20 monitor mails sent a UTC day (a mail refused or not sent does not count): past that, one
+`monitor.mail_cap` line and no more mails until midnight UTC. A check not judged for 12 runs in a row (an hour) is
+itself a problem, `<code>:unjudged` (with `runs`), mailed and cleared like any other. Three monitor runs in a row
+that fail (`monitor.failed`, `monitor.timeout`) mail `monitor.failing` once (part `monitor`, with `runs` and
+`errorType`); the next run that ends normally resets the count (`state/monitor/failures.json`). The mails go
+through the backups' alert channel ([`gmshield_ci/alerts.py`](gmshield_ci/alerts.py), one sender and one address
+for both): the Resenha Gmail sender to `GMSHIELD_BACKUP_ALERT_TO` in `backup.env`. The backups' own mails
+(`backup.failed`, `backup.offsite_failed`, `restore_test.failed`) are unchanged.
+
+**After a reboot** (a new boot id) the runs wait, up to 10 minutes after the boot, for every check to pass (the
+line `server.starting`, no problem mail meanwhile), then mail `server.started` with the boot time and "N of N parts
+up" (N: the 7 containers, the units and the mount), or `server.started_degraded` with the failing codes in `codes`,
+the checks not judged in `unjudged`, and "N of M parts up, K not judged" when some are; that mail counts as the
+opening mail of each problem it names (one already open keeps its start), whose `.cleared` mail follows. The first
+run after the install only records the boot id.
+
+Every outcome is one JSON line on standard output (the journal) and in `state/monitor/history.jsonl` (cut back to
+its last 5,000 lines once it passes about 2 MB): `monitor.ok` (with `skipped` and `unknown` when there are), each
+failing check's code, `monitor.problems`, `<code>.cleared`, `server.starting`, `server.started`,
+`server.started_degraded`, `server.boot_recorded`, `alert.sent`, `alert.not_sent`, `alert.deferred`,
+`monitor.mail_cap`, `app.unknown`, `jobs.unknown`, `unit.unknown`, `disk.unknown`, `monitor.busy`,
+`monitor.out_of_time`, `monitor.timeout`, `monitor.failed`, `monitor.failures_unsaved`, `monitor.state_reset` and
+`monitor.state_unsaved`. Lines and mails carry ids, codes and counts only: no library content, username, email
+address, secret or material name. Open problems, the day's mail count, the runs each check went unjudged and the
+boot id are in `state/monitor/state.json`.
+
+Time limits: one run at a time (`state/monitor.lock`; systemd starts no second one either); no check starts after
+100 s and no mail after 190 s (what is left goes on the next run); the run stops itself at 250 s, and the unit's
+`TimeoutStartSec` is 280 s, under the timer's 5 minutes.
+
+**Install** (once, after this repo is on the server and `backup.env` holds the alert address, see the backups
+above): `sudo bash deploy/install-monitor.sh` (the service, the timer, the pinned ZAP image; `--remove` takes the
+units away and keeps `state/monitor`). Then `python3 -m gmshield_ci monitor --dry-run` prints one `check` line per
+code (`ok`, `failing`, `unknown` or `skipped`) and mails nothing. A server that is fully down (power, Wi-Fi) or
+whose encrypted volume did not open is not detected: the external uptime check comes with the public address.
 
 ### End-to-end test with the fake model (Story 2.9)
 
@@ -603,7 +744,8 @@ host port.
 mode 600, never printed; a rerun says `already done`): the stack's own in `~/stack/.env`, the clients'
 in `~/gmshield-ci/secrets/<service>.env` (the backend's include `GMSHIELD_VAULT_MASTER_KEY` and
 `GMSHIELD_VAULT_INDEX_KEY`, Base64, Story 1.7: an existing vault key is never replaced, since data
-encrypted under it would be lost; no off-server copy exists until Epic 10; Story 1.9 adds empty
+encrypted under it would be lost; Story 10.6 part B: copy them off the server once, as `INFRASTRUCTURE.md`
+("Key copy") says; Story 1.9 adds empty
 placeholders `GMSHIELD_GOOGLE_CLIENT_ID=` and `GMSHIELD_GOOGLE_CLIENT_SECRET=`, which Dalton fills by
 hand and the script never overwrites; Story 8.1 adds the empty placeholder `GMSHIELD_MAIL_APP_PASSWORD=`
 the same way, for the Gmail app password of `resenhasecretarpg@gmail.com`, the one sender of every account
@@ -672,8 +814,10 @@ gmshield-backend):8080/actuator/health`), or from the workstation forward to tha
 2. Clone this repo to `~/gmshield-ci/runner`; copy `sonarqube/compose.yaml` to
    `~/gmshield-ci/sonarqube/` with a `.env` holding `SONAR_DB_PASSWORD`; run
    `python3 -m gmshield_ci sonar-setup`, then `python3 -m gmshield_ci selftest`.
-3. Tests: `python3 -m unittest -v` (gates, parsers, `encrypt-volume.sh` and `secure-ollama.sh` against
-   stubs, `certs.sh` and `data-credentials.sh` with the real openssl), `bash tests/e2e.sh` (full pipeline against a
+3. Tests: `python3 -m unittest -v` (gates, parsers, `encrypt-volume.sh`, `secure-ollama.sh` and
+   `install-backups.sh` and `install-monitor.sh` against stubs, `certs.sh`, `data-credentials.sh` and
+   `backup-secrets.sh` with the real openssl, the backup and restore test against fakes of docker, restic and SMTP,
+   the monitor against fakes of docker, systemctl, df, openssl, psql and SMTP), `bash tests/e2e.sh` (full pipeline against a
    throwaway local repo, about 30 minutes).
 
 Pinned tool versions and digests: [`tools.toml`](tools.toml). Watched repositories: [`repos.toml`](repos.toml).
