@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests import parallel
+
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "deploy" / "secure-ollama.sh"
 STUB = Path(__file__).resolve().parent / "fixtures" / "secure-ollama" / "stub.py"
@@ -177,6 +179,11 @@ class SecureOllamaTest(unittest.TestCase):
                 sorted((REPO / "tests").glob("*.sh")):
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"{script}: {res.stderr}")
+
+
+def load_tests(loader, tests, pattern):
+    """Side by side: each test has its own folder and spends its time in child processes."""
+    return parallel.Suite(tests)
 
 
 if __name__ == "__main__":
