@@ -128,6 +128,7 @@ these options existed. The template documents each option and its default; in sh
 | | `certs` | Production: the service's own folder `~/gmshield-ci/certs/<service>/` (`tls.crt`, `tls.key`, `ca.crt`; never another service's key or the CA key) read-only at `/run/gmshield/certs`; a missing folder (or, with `"https"`, a missing `ca.crt` in it) fails the deploy before production is touched. Staging: a throwaway CA and leaf (`ca.crt`, `tls.crt`, `tls.key`, for `app` and `<service>`) made with `openssl` for that run; the private authority never enters `ci.slice`. |
 | `[dast]` | `path`, `openapi` | Where ZAP starts crawling; or, with `openapi` (e.g. `/v3/api-docs`), an API scan of that description on develop. |
 | | `auth_header` | One header line `"Name: value"` (an HTTP token as the name, printable ASCII as the value, no line break) that ZAP adds to every scan request, passed to the ZAP container as `ZAP_AUTH_HEADER=<name>` and `ZAP_AUTH_HEADER_VALUE=<value>`. The value goes through the docker CLI's environment and is never printed (not in errors, command lines or the stage summary). Only a public test-mode value belongs here, e.g. the backend's test-mode frontend credential, so that the API scan reaches the controllers instead of meeting 401s. `""` or absent: no header. |
+| `[dast.sign_in]` | `kind`, `header`, `check_path`, `keep_out` | Develop's active staging scan signs in (see "Authenticated scans" below); never production. `kind`: `"google-stand-in"` (a new account through the backend's test-mode Google stand-in; its session goes as `X-Session-Token`) or `"header"` (the fixed line `header`, `"Name: value"` as `auth_header`, e.g. a stand-in's session cookie; required with `"header"`, refused with `"google-stand-in"`, never printed). `check_path` (required): a URL path that answers 200 only when signed in. `keep_out`: URL paths without a query that ZAP requests without the session (sign-out, renewal, account deletion); default `[]`. A `Cookie` header replaces the whole Cookie header, so the app's other cookies are not sent. `keep_out` ignores the HTTP method (a kept-out path is left out for GET as for DELETE), and the kept-out paths are scanned signed out. An unknown key or a wrong value is refused, naming the key, never the value. Absent: the scan runs signed out. |
 | `[staging]` | `env` | Added over `[deploy].env` in staging only |
 | | `services` | `postgres` and/or `redis`, started on the run's internal network under those names and ready (`pg_isready`, `redis-cli ping`) before the app starts |
 | | `companions` | `[[staging.companions]] target, alias`: that Dockerfile stage (it must exist) is built and run beside the app as a stand-in, with `GMSHIELD_MODE=test` but without the contract's limits and hardening |
@@ -135,6 +136,27 @@ these options existed. The template documents each option and its default; in sh
 | `[test]` | `target`, `services` | Integration tests on develop (full run, after the image): the stage (it must exist) runs on an internal network beside its services, exit 0 passes, limit `limits.integration_tests` (1800 s). No target: skipped. |
 
 Env keys (`[deploy].env`, `[staging].env`) must be variable names (`[A-Za-z_][A-Za-z0-9_]*`).
+
+**Authenticated scans.** With `[dast.sign_in]`, develop's DAST stage signs the staging copy in after its
+health probe. `"google-stand-in"`: from inside the run's network, with the ZAP image's curl and the
+`[dast].auth_header`, `POST /api/v1/sign-in/google`, then `POST /api/v1/sign-in/google/callback` with the
+state of its `authorizationUrl` and the code `stand-in.dast.dast-scan@example.test`, then, unless the callback
+already answered `signed_in` with its session, `POST /api/v1/sign-in/complete` (terms accepted, username
+`dast_scan`, `pt-BR`). Every call must answer 200 and the last must hold a session token. `"header"`: the
+contract's line is the session. Then `GET check_path` with the session must answer 200 (redirects are not
+followed): otherwise the stage is an error ("could not sign in") and ZAP does not run. ZAP loads
+`gmshield_ci/zap_hooks/sign_in.py` (mounted read-only, `--hook`), which adds one replacer rule: the session
+header on every URL except the `keep_out` paths (with or without a query, any host and scheme, and in the spellings
+the backend normalises: each character also `%XX`-encoded, repeated slashes, `;...` parameters, a trailing slash);
+the stage is an error when the hook's line is missing from `zap.log`. Before the scan, `GET check_path` with only
+the `[dast].auth_header` must not answer 200 ("check_path answers 200 without the session"). Before ZAP shuts down,
+the hook counts the messages in ZAP's history that carried the session and were answered other than 401 or 403, and
+prints `GMshield sign-in hook: N signed-in answers`: a missing line or 0 is an error ("the scan sent no signed-in
+request that was answered"). After the scan the check runs again: a failure is an
+error ("the scan lost its session"), with the ZAP reports kept. Passed, the summary says "signed in" and the
+metrics `signed_in: true`. The session (token or header value) reaches the curl calls through a header file and
+ZAP through the docker CLI's environment (`GMSHIELD_SIGN_IN_VALUE`); its files stay in the run's owner-only work
+folder `dast-sign-in/`, removed when the stage ends: never a command line, a log, an artifact or the summary. The post-deploy passive scan never signs in.
 
 **Deploy and rollback.** Before production is touched, the pipeline checks every network and the
 certificates folder, and runs `deploy/certs.sh check`: a certificate of the private authority that

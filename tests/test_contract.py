@@ -546,7 +546,7 @@ class RuntimeTest(unittest.TestCase):
             mock.patch.object(stages, "capture", self.fake_capture),
             mock.patch.object(stages, "container_logs", lambda name, dest: Path(dest).write_text("log")),
             mock.patch.object(stages, "inspect", lambda obj, fmt: self.inspected.get((obj, fmt))),
-            mock.patch.object(stages, "_zap", lambda run, net, base, outdir, active:
+            mock.patch.object(stages, "_zap", lambda run, net, base, outdir, active, session=None:
                               ("ok", {"base": base, "net": net}, [], "zap")),
         ]
         for p in self.patches:
