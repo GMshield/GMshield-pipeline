@@ -9,8 +9,14 @@
 # Layout (GMSHIELD_HOME, default ~/gmshield-ci):
 #   ca/ca.key, ca/ca.crt                  the authority (folder 700, key 600); mounted into no container
 #   certs/<service>/tls.crt, tls.key      the leaf of postgres, redis and qdrant (365 days, key 600)
+#   certs/backend/tls.crt, tls.key        the backend's leaf, named gmshield-backend, for its HTTPS listener
+#                                         (L9 part A; 365 days). Its key is mode 644: the backend runs as
+#                                         uid 10001 with no capability and reads the file as it is mounted,
+#                                         where the data services copy theirs as root first. On the host the
+#                                         folder certs/ is 700, so only roberto and root reach it.
 #   certs/<service>/ca.crt                the authority's certificate, in every service's folder,
-#                                         including the clients' (backend, worker), which get no leaf
+#                                         including the clients' (backend, worker, frontend); the worker and
+#                                         the frontend get no leaf
 # Each folder is mounted read-only into its own container only. Nothing secret is ever printed.
 set -euo pipefail
 umask 077
@@ -22,7 +28,8 @@ CA_DAYS=3650
 LEAF_DAYS=365
 WARN_DAYS=30
 SERVERS=(postgres redis qdrant)      # a leaf each; host names: the service, localhost, 127.0.0.1
-CLIENTS=(backend worker)             # the authority's certificate only
+APPS=(backend)                       # a leaf each, named gmshield-<app> (the container), key readable by its user
+CLIENTS=(worker frontend)            # the authority's certificate only
 
 usage() { echo "Usage: $0 {issue [--renew]|check}" >&2; exit 2; }
 CMD=${1:-}; RENEW=0
@@ -53,20 +60,22 @@ leaf_ok() {
   openssl verify -CAfile "$CA_DIR/ca.crt" "$d/tls.crt" >/dev/null 2>&1 || return 1
   [ "$(openssl x509 -in "$d/tls.crt" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$d/tls.key" -pubout 2>/dev/null)" ]
 }
-make_leaf() {
-  local svc=$1 d=$CERTS/$1 tmp
+make_leaf() {   # make_leaf <folder> <subjectAltName> <common name> <key mode>
+  local svc=$1 d=$CERTS/$1 san=$2 cn=$3 mode=$4 tmp
   tmp=$(mktemp -d "$CERTS/.issue-$svc.XXXXXX")
-  printf '%s\n' "subjectAltName=DNS:$svc,DNS:localhost,IP:127.0.0.1" "basicConstraints=critical,CA:FALSE" \
+  printf '%s\n' "subjectAltName=$san" "basicConstraints=critical,CA:FALSE" \
     "keyUsage=critical,digitalSignature" "extendedKeyUsage=serverAuth" \
     "subjectKeyIdentifier=hash" "authorityKeyIdentifier=keyid" > "$tmp/leaf.ext"
-  openssl req "${EC[@]}" -keyout "$tmp/tls.key" -out "$tmp/tls.csr" -subj "/CN=$svc" 2>/dev/null &&
+  openssl req "${EC[@]}" -keyout "$tmp/tls.key" -out "$tmp/tls.csr" -subj "/CN=$cn" 2>/dev/null &&
     openssl x509 -req -in "$tmp/tls.csr" -CA "$CA_DIR/ca.crt" -CAkey "$CA_DIR/ca.key" -set_serial "0x$(openssl rand -hex 16)" \
       -days "$LEAF_DAYS" -extfile "$tmp/leaf.ext" -out "$tmp/tls.crt" 2>/dev/null ||
     { rm -rf "$tmp"; die "openssl could not issue the $svc certificate"; }
-  chmod 600 "$tmp/tls.key"; chmod 644 "$tmp/tls.crt"
+  chmod "$mode" "$tmp/tls.key"; chmod 644 "$tmp/tls.crt"
   mv "$tmp/tls.key" "$d/tls.key"; mv "$tmp/tls.crt" "$d/tls.crt"
   rm -rf "$tmp"
 }
+# A leaf must also carry the name its clients ask for (an older leaf of the folder under another name is replaced).
+named() { openssl x509 -in "$CERTS/$1/tls.crt" -noout -checkhost "$2" 2>/dev/null | grep -q "does match"; }
 # The folder, readable by the container user of a client (the files decide what is secret).
 service_dir() { install -d -m 700 "$CERTS"; install -d -m 755 "$CERTS/$1"; }
 copy_ca() {   # prints whether the folder's ca.crt changed
@@ -76,7 +85,7 @@ copy_ca() {   # prints whether the folder's ca.crt changed
 }
 
 cmd_issue() {
-  local svc n=0 total=$((1 + ${#SERVERS[@]} + ${#CLIENTS[@]}))
+  local svc n=0 total=$((1 + ${#SERVERS[@]} + ${#APPS[@]} + ${#CLIENTS[@]}))
   command -v openssl >/dev/null || die "openssl is missing"
   n=$((n + 1)); echo "==> $n/$total The authority ($CA_DIR, $CA_DAYS days)"
   if ca_ok; then echo "    already done"
@@ -87,7 +96,17 @@ cmd_issue() {
     n=$((n + 1)); echo "==> $n/$total The $svc certificate ($CERTS/$svc, $LEAF_DAYS days)"
     service_dir "$svc"
     if [ "$RENEW" = 0 ] && leaf_ok "$svc"; then echo "    already done"
-    else make_leaf "$svc"; echo "    issued, valid until $(openssl x509 -in "$CERTS/$svc/tls.crt" -noout -enddate | cut -d= -f2)"; fi
+    else make_leaf "$svc" "DNS:$svc,DNS:localhost,IP:127.0.0.1" "$svc" 600
+      echo "    issued, valid until $(openssl x509 -in "$CERTS/$svc/tls.crt" -noout -enddate | cut -d= -f2)"; fi
+    if copy_ca "$svc"; then echo "    ca.crt updated"; fi
+  done
+  for svc in "${APPS[@]}"; do
+    n=$((n + 1)); echo "==> $n/$total The $svc certificate ($CERTS/$svc, $LEAF_DAYS days, named gmshield-$svc)"
+    service_dir "$svc"
+    if [ "$RENEW" = 0 ] && leaf_ok "$svc" && named "$svc" "gmshield-$svc"; then echo "    already done"
+    else make_leaf "$svc" "DNS:gmshield-$svc" "gmshield-$svc" 644
+      echo "    issued, valid until $(openssl x509 -in "$CERTS/$svc/tls.crt" -noout -enddate | cut -d= -f2)"; fi
+    chmod 644 "$CERTS/$svc/tls.key"      # the container's user (not roberto) reads it
     if copy_ca "$svc"; then echo "    ca.crt updated"; fi
   done
   for svc in "${CLIENTS[@]}"; do
@@ -95,7 +114,7 @@ cmd_issue() {
     service_dir "$svc"
     if copy_ca "$svc"; then echo "    ca.crt written"; else echo "    already done"; fi
   done
-  [ "$RENEW" = 0 ] || echo "Restart the data services so they load the new leaves: bash deploy/stack.sh up"
+  [ "$RENEW" = 0 ] || echo "Restart the data services so they load the new leaves: bash deploy/stack.sh up; and the backend, which reads its own at start: docker restart gmshield-backend"
 }
 
 cmd_check() {

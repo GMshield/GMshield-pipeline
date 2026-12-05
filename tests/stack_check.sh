@@ -224,6 +224,48 @@ for n in "${INTERNAL[@]}"; do
 done
 expect ok "internet on ${NET}outbound" docker run --rm --network "${NET}outbound" --entrypoint curl "$CURL_IMAGE" -sS -m 15 -o /dev/null https://example.com
 
+section "Capabilities, users and process limits (security report F7)"
+# What a start script may hold as root before the server runs as its own user (infra/compose.yaml).
+START_ONLY=" CHOWN DAC_READ_SEARCH SETGID SETUID "
+# NET_ADMIN (bit 12), NET_RAW (13) and SYS_ADMIN (21): what nothing started in a data container may ever hold.
+FORBIDDEN=$(( (1 << 12) | (1 << 13) | (1 << 21) ))
+hostconfig() { docker inspect -f "$2" "$1" 2>/dev/null | sed 's/CAP_//g' | xargs; }
+field() { sed -n "s/^$1:[[:space:]]*\([^[:space:]]*\).*/\1/p" | head -n 1; }   # one field of /proc/<pid>/status
+for svc in postgres redis qdrant registry; do
+  c=$PFX$svc
+  [ "$(hostconfig "$c" '{{range .HostConfig.CapDrop}}{{.}} {{end}}')" = ALL ] && pass "$c drops every capability" ||
+    fail "$c does not drop every capability"
+  added=$(hostconfig "$c" '{{range .HostConfig.CapAdd}}{{.}} {{end}}'); extra=""
+  for cap in $added; do case $START_ONLY in *" $cap "*) ;; *) extra="$extra $cap" ;; esac; done
+  if [ "$svc" = registry ]; then
+    [ -z "$added" ] && pass "$c gets no capability back" || fail "$c gets back: $added"
+  elif [ -n "$added" ] && [ -z "$extra" ]; then pass "$c gets back only what its start script needs: $added"
+  else fail "$c capabilities added: ${added:-none} (allowed:$START_ONLY)"; fi
+  # A process started in the container now, as root: the most anything in it can hold.
+  bnd=$(docker exec -u 0 "$c" cat /proc/self/status 2>/dev/null | field CapBnd)
+  if [ -z "$bnd" ]; then fail "$c: cannot read the capabilities of a process in it"
+  elif [ $(( 0x$bnd & FORBIDDEN )) = 0 ]; then pass "$c: no raw sockets, no network or system administration (bounding set $bnd)"
+  else fail "$c: bounding set $bnd holds NET_RAW, NET_ADMIN or SYS_ADMIN"; fi
+  limit=$(hostconfig "$c" '{{.HostConfig.PidsLimit}}')
+  case $limit in ''|*[!0-9]*|0) fail "$c has no process limit (${limit:-none})" ;; *) pass "$c holds at most $limit processes" ;; esac
+done
+for svc in postgres redis qdrant; do
+  c=$PFX$svc
+  status=$(docker exec -u 0 "$c" cat /proc/1/status 2>/dev/null)
+  uid=$(field Uid <<<"$status"); eff=$(field CapEff <<<"$status")
+  if [ -n "$uid" ] && [ "$uid" != 0 ] && [ -n "$eff" ] && [ $(( 0x$eff )) = 0 ]; then
+    pass "$c: the server runs as user $uid with no capability"
+  else fail "$c: the server runs as user ${uid:-?} with capabilities ${eff:-?}"; fi
+done
+for c in gmshield-backend gmshield-frontend gmshield-worker; do
+  docker inspect "$c" >/dev/null 2>&1 || continue
+  limit=$(hostconfig "$c" '{{.HostConfig.PidsLimit}}')
+  case $limit in
+    ''|*[!0-9]*|0) skip "$c has no process limit: it was deployed before the pipeline set one; its next release gets it" ;;
+    *) pass "$c holds at most $limit processes" ;;
+  esac
+done
+
 section "Images, ports and membership"
 bad=$(grep -E '^ *image:' "$COMPOSE" | grep -vE 'image: *[^ :@]+:[^ @]+@sha256:[0-9a-f]{64} *$' || true)
 [ -z "$bad" ] && pass "every image is pinned version@sha256" || fail "unpinned: $bad"
@@ -239,6 +281,40 @@ for c in gmshield-backend gmshield-frontend gmshield-worker; do
     [ -z "$(docker port "$c" 2>/dev/null)" ] && pass "$c publishes no host port" || fail "$c publishes a host port"
   fi
 done
+
+section "The backend's HTTPS listener (L9 part A): verified from its two callers' networks"
+# Only once the deployed backend was created with the port (its release after deploy/certs.sh issued the leaf).
+# The container's settings are searched, never printed.
+if docker inspect gmshield-backend --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+     grep -qx "GMSHIELD_HTTPS_PORT=8443"; then
+  HEALTH=https://gmshield-backend:8443/actuator/health
+  for pair in "app:frontend" "work:worker"; do
+    n=${pair%%:*}; client=${pair##*:}
+    [ "$(curl_on "$n" "$CERTS/$client/ca.crt" "$HEALTH")" = 200 ] &&
+      pass "backend: HTTPS health with the $client's authority file, from gmshield-$n" ||
+      fail "backend: HTTPS health with the $client's authority file, from gmshield-$n"
+    [ "$(curl_on "$n" "$TMP/other.crt" "$HEALTH")" = 000 ] &&
+      pass "backend: another authority is refused, from gmshield-$n" ||
+      fail "backend: another authority was not refused, from gmshield-$n"
+  done
+  # TLS 1.3 only, and the same filters as on 8080: no credential, no /api/v1 or /internal/v1.
+  rc=$(docker run --rm --network "${NET}app" -v "$CA:/ca.crt:ro" --entrypoint curl "$CURL_IMAGE" \
+         -sS -o /dev/null -m 8 --cacert /ca.crt --tls-max 1.2 "$HEALTH" >/dev/null 2>&1; echo $?)
+  [ "$rc" != 0 ] && pass "backend: TLS 1.2 is refused" || fail "backend: TLS 1.2 was accepted"
+  [ "$(curl_on app "$CA" https://gmshield-backend:8443/api/v1/version)" = 401 ] &&
+    pass "backend: /api/v1 over HTTPS needs the frontend's credential" ||
+    fail "backend: /api/v1 over HTTPS without a credential was not a 401"
+  [ "$(curl_on work "$CA" https://gmshield-backend:8443/internal/v1/version)" = 401 ] &&
+    pass "backend: /internal/v1 over HTTPS needs the worker's credential" ||
+    fail "backend: /internal/v1 over HTTPS without a credential was not a 401"
+  for client in frontend worker; do
+    url=$(value "$CI_HOME/secrets/$client.env" GMSHIELD_BACKEND_URL)
+    [ "$url" = https://gmshield-backend:8443 ] && pass "$client.env: the backend's address is HTTPS" ||
+      fail "$client.env: the backend's address is not HTTPS yet (rerun deploy/data-credentials.sh)"
+  done
+else
+  skip "the deployed backend does not serve HTTPS yet (no GMSHIELD_HTTPS_PORT=8443): its HTTPS rows"
+fi
 
 echo
 echo "$PASSES passed, $FAILS failed, $SKIPS skipped"

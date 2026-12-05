@@ -2,11 +2,15 @@
 # Runs as root before the image's own entrypoint (which then drops to the redis user).
 # The read-only folders belong to roberto on the host and hold mode-600 files: the key and the
 # account list are copied into a tmpfs, owned by redis, readable by redis alone.
+# Root here holds four capabilities only (compose.yaml, security report F7): read the key, hand files over,
+# change user. Mode first, owner last: once a file is someone else's, root may no longer change its mode.
 set -eu
 dir=/run/gmshield-redis
-install -d -o redis -m 700 "$dir"
-install -o redis -m 600 /certs/tls.key "$dir/tls.key"
-install -o redis -m 600 /gmshield/users.acl "$dir/users.acl"
+chmod 700 "$dir"
+cp /certs/tls.key "$dir/tls.key"
+cp /gmshield/users.acl "$dir/users.acl"
+chmod 600 "$dir/tls.key" "$dir/users.acl"
+chown redis "$dir/tls.key" "$dir/users.acl" "$dir"
 # TLS only (--port 0); clients authenticate with their account, not with a certificate.
 exec docker-entrypoint.sh redis-server \
   --port 0 \
