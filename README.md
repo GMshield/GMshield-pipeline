@@ -950,5 +950,9 @@ gmshield-backend):8080/actuator/health`), or from the workstation forward to tha
    `backup-secrets.sh` with the real openssl, the backup and restore test against fakes of docker, restic and SMTP,
    the monitor against fakes of docker, systemctl, df, openssl, psql and SMTP), `bash tests/e2e.sh` (full pipeline against a
    throwaway local repo, about 30 minutes).
+   The runner runs the unit tests of a new `main` before it updates itself, within `SELF_TEST_SECONDS`
+   (`gmshield_ci/pipeline.py`); past that the runner keeps its old version and the run fails with
+   "timed out" at the end of `self-update.log`. The modules that drive a script through stub tools run
+   their tests side by side (`tests/parallel.py`): a new module of that kind opts in the same way.
 
 Pinned tool versions and digests: [`tools.toml`](tools.toml). Watched repositories: [`repos.toml`](repos.toml).

@@ -18,6 +18,10 @@ from .config import RUNNER_DIR, Contract, ContractError, Repo, Settings, load_co
 from .dockerops import Docker, capture, cleanup_label, prune_images, sh
 
 TITLES = {"sca": "SCA & SBOM (Trivy)", "iac": "IaC misconfiguration (Trivy)"}
+# The new version's unit tests, before the runner updates itself. On 2026-12-05 the suite passed 300 s on
+# roberto-server (4 CPUs) and the runner kept its old version; the slow modules now run their tests side by
+# side (tests/parallel.py) and take about half of this.
+SELF_TEST_SECONDS = 600
 
 
 def now() -> datetime:
@@ -220,7 +224,8 @@ def _self_update(run: Run):
     if norm(url) != norm(run.repo.url):
         return "skipped", {}, [], "runner is not a checkout of this repository"
     log = run.dir / "self-update.log"
-    if sh([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."], log, 300, cwd=run.src) != 0:
+    if sh([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."], log, SELF_TEST_SECONDS,
+          cwd=run.src) != 0:
         return "error", {"error": "new pipeline version failed its unit tests; runner not updated"}, \
             ["self-update.log"], "unit tests failed; runner kept"
     _, old = capture(["git", "-C", str(RUNNER_DIR), "rev-parse", "HEAD"])

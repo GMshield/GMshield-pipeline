@@ -15,6 +15,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests import parallel
+
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "deploy" / "secure-network.sh"
 STUB = Path(__file__).resolve().parent / "fixtures" / "secure-network" / "stub.py"
@@ -680,6 +682,11 @@ class SecureNetworkTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("not root: the firewall checks need root", res.stdout)
         self.assertNotIn("GMSHIELD-EGRESS:", res.stdout)
+
+
+def load_tests(loader, tests, pattern):
+    """Side by side: each test has its own folder and spends its time in child processes."""
+    return parallel.Suite(tests)
 
 
 if __name__ == "__main__":
