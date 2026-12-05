@@ -30,6 +30,22 @@ auth_header = ""            # e.g. "Authorization: Bearer <test-mode value>": on
                             # An HTTP token as the name, printable ASCII as the value, no line break; the
                             # value is never printed. Put only a public test-mode value here, never a secret.
 
+# Optional, develop's active staging scan only (never production): how the staging copy is signed in, so
+# ZAP reaches signed-in routes. The pipeline checks GET check_path with the session (200, no redirect)
+# before the scan and after it; ZAP sends the session on every request except the keep_out paths.
+# A new account through the backend's test-mode Google stand-in; its session goes as X-Session-Token:
+# [dast.sign_in]
+# kind = "google-stand-in"
+# check_path = "/api/v1/account"   # required: a URL path (no query) that answers 200 only when signed in
+# keep_out = ["/api/v1/session"]   # paths sent without the session (sign-out, renewal, account deletion); [] default
+#
+# Or a fixed header line (a stand-in's session), never printed:
+# [dast.sign_in]
+# kind = "header"
+# header = "Cookie: name=value"    # required with "header" (refused with "google-stand-in"); a Cookie line replaces
+#                                  # the whole Cookie header, so the app's other cookies are not sent
+# check_path = "/account"
+
 [deploy]
 host_port = 0               # publish on 127.0.0.1:<host_port> in production (0-65535); 0 = not published.
                             # GMshield's apps publish none (Story 1.6); it needs a non-internal first network.
