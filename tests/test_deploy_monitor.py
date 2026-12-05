@@ -77,10 +77,14 @@ class InstallMonitorTest(unittest.TestCase):
         self.assertLess(monitor.CHECKS_BUDGET, monitor.MAIL_BUDGET)
         self.assertLess(monitor.MAIL_BUDGET, monitor.HARD_LIMIT)
         # The longest check family started at the budget still ends in time: the containers (docker inspect, then two
-        # probes, each timing out and followed by its docker rm -f), or every certificate.
+        # probes, each timing out and followed by its docker rm -f), every certificate, or the backend's log.
         containers = monitor.INSPECT_TIMEOUT + 2 * (monitor.PROBE_TIMEOUT + monitor.PROBE_RM_TIMEOUT)
-        longest = max(containers, monitor.MAX_CERTS * monitor.OPENSSL_TIMEOUT)
+        longest = max(containers, monitor.MAX_CERTS * monitor.OPENSSL_TIMEOUT, monitor.LOGS_TIMEOUT)
         self.assertLess(monitor.CHECKS_BUDGET + longest, monitor.HARD_LIMIT)
+        # The log is the last check: started at the budget and read to its limit, the mails of what it found
+        # (the at-once events) still go in that run.
+        self.assertEqual(monitor.CODES[-1], "security.events")
+        self.assertLess(monitor.CHECKS_BUDGET + monitor.LOGS_TIMEOUT, monitor.MAIL_BUDGET)
 
     def test_it_pulls_the_pinned_zap_image_when_missing_and_is_quiet_about_present_secrets(self):
         secrets = self.root / "home/roberto/gmshield-ci/secrets"
