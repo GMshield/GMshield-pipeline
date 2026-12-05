@@ -12,7 +12,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "deploy" / "certs.sh"
 SERVERS = ("postgres", "redis", "qdrant")
-CLIENTS = ("backend", "worker")
+APPS = ("backend",)                 # a leaf named gmshield-<app>, its key readable by the container's user
+CLIENTS = ("worker", "frontend")
 
 
 def openssl(*args: str) -> subprocess.CompletedProcess:
@@ -63,6 +64,18 @@ class CertsTest(unittest.TestCase):
             self.assertEqual(days.returncode, 0)
             days = openssl("x509", "-in", str(d / "tls.crt"), "-noout", "-checkend", str(366 * 86400))
             self.assertNotEqual(days.returncode, 0)                       # valid 365 days
+        for svc in APPS:
+            d = self.certs / svc
+            self.assertEqual(sorted(f.name for f in d.iterdir()), ["ca.crt", "tls.crt", "tls.key"])
+            # uid 10001 reads the key as it is mounted; on the host the folder above is roberto's alone
+            self.assertEqual(self.mode(d / "tls.key"), 0o644)
+            self.assertEqual(self.mode(self.certs), 0o700)
+            for name, verifies in ((f"gmshield-{svc}", True), (svc, False), ("localhost", False)):
+                res = openssl("verify", "-CAfile", str(self.ca / "ca.crt"), "-verify_hostname", name, str(d / "tls.crt"))
+                self.assertEqual(res.returncode == 0, verifies, name + res.stdout + res.stderr)
+            usage = openssl("x509", "-in", str(d / "tls.crt"), "-noout", "-ext", "extendedKeyUsage").stdout
+            self.assertIn("TLS Web Server Authentication", usage)
+            self.assertNotIn("Client", usage)
         for svc in CLIENTS:
             self.assertEqual(sorted(f.name for f in (self.certs / svc).iterdir()), ["ca.crt"])
             self.assertEqual(self.mode(self.certs / svc), 0o755)
@@ -76,7 +89,7 @@ class CertsTest(unittest.TestCase):
         self.issue()
         before = self.digests()
         res = self.issue()
-        self.assertEqual(res.stdout.count("already done"), 1 + len(SERVERS) + len(CLIENTS))
+        self.assertEqual(res.stdout.count("already done"), 1 + len(SERVERS) + len(APPS) + len(CLIENTS))
         self.assertEqual(self.digests(), before)
 
     def test_renew_replaces_the_leaves_only(self):
@@ -86,7 +99,7 @@ class CertsTest(unittest.TestCase):
         after = self.digests()
         self.assertEqual(after["ca/ca.key"], before["ca/ca.key"])
         self.assertEqual(after["ca/ca.crt"], before["ca/ca.crt"])
-        for svc in SERVERS:
+        for svc in SERVERS + APPS:
             self.assertNotEqual(after[f"certs/{svc}/tls.key"], before[f"certs/{svc}/tls.key"])
             self.assertNotEqual(after[f"certs/{svc}/tls.crt"], before[f"certs/{svc}/tls.crt"])
         for svc in CLIENTS:
@@ -99,12 +112,37 @@ class CertsTest(unittest.TestCase):
         self.assertIn("issued", res.stdout)
         self.assertTrue((self.certs / "redis" / "tls.key").exists())
 
+    def test_a_backend_folder_that_held_the_authority_alone_gets_its_leaf(self):
+        # roberto-server before L9 part A: certs/backend/ with ca.crt only
+        self.issue()
+        for name in ("tls.crt", "tls.key"):
+            (self.certs / "backend" / name).unlink()
+        before = self.digests()
+        res = self.issue()
+        self.assertIn("named gmshield-backend", res.stdout)
+        after = self.digests()
+        self.assertEqual({k for k in after if k not in before}, {"certs/backend/tls.crt", "certs/backend/tls.key"})
+        self.assertEqual({k: v for k, v in after.items() if k in before}, before)
+
+    def test_a_backend_leaf_under_another_name_or_with_a_closed_key_is_put_right(self):
+        self.issue()
+        d = self.certs / "backend"
+        (d / "tls.key").chmod(0o600)
+        self.issue()
+        self.assertEqual(self.mode(d / "tls.key"), 0o644)
+        for name in ("tls.crt", "tls.key"):                                # a valid leaf of the authority, wrong name
+            (d / name).write_bytes((self.certs / "redis" / name).read_bytes())
+        self.assertIn("issued", self.issue().stdout)
+        res = openssl("verify", "-CAfile", str(self.ca / "ca.crt"), "-verify_hostname", "gmshield-backend",
+                      str(d / "tls.crt"))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
     def test_check_is_quiet_when_every_certificate_is_far_from_expiry(self):
         self.issue()
         res = self.run_script("check")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn("WARNING", res.stdout)
-        self.assertIn("ok: 4 certificates", res.stdout)
+        self.assertIn("ok: 5 certificates", res.stdout)
 
     def test_check_warns_about_a_leaf_with_20_days_left_and_still_exits_0(self):
         self.issue()
