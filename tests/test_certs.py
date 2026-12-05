@@ -4,6 +4,7 @@ Run: python3 -m unittest tests.test_certs -v
 """
 import hashlib
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -44,6 +45,31 @@ class CertsTest(unittest.TestCase):
 
     def mode(self, p: Path) -> int:
         return p.stat().st_mode & 0o777
+
+    def tree(self) -> dict:
+        """Every folder and file under the home, with its mode and, for a file, its digest."""
+        files = self.digests()
+        return {name: (self.mode(self.home / name), files.get(name))
+                for name in sorted(str(f.relative_to(self.home)) for f in self.home.rglob("*"))}
+
+    def pending(self, code: int) -> list[str]:
+        """The lines of `pending`, which must leave the home as it found it."""
+        before = self.tree()
+        res = self.run_script("pending")
+        self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+        self.assertEqual(self.tree(), before)
+        return res.stdout.splitlines()
+
+    def named_by(self, lines: list[str]) -> set:
+        """The files the lines of `pending` name, relative to the home."""
+        files = set()
+        for line in lines:
+            first, _, second = line.split(": ")[-1].removeprefix("would write ").partition(" and ")
+            first = Path(first).relative_to(self.home)
+            files.add(str(first))
+            if second:
+                files.add(str(first.with_name(second)))
+        return files
 
     def test_issue_creates_the_authority_and_one_folder_per_service(self):
         self.issue()
@@ -137,6 +163,53 @@ class CertsTest(unittest.TestCase):
                       str(d / "tls.crt"))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
+    def test_pending_on_an_empty_home_names_everything_and_creates_nothing(self):
+        lines = self.pending(1)
+        self.assertEqual(len(lines), 1 + 2 * len(SERVERS) + 2 * len(APPS) + len(CLIENTS))
+        self.assertEqual(lines[0], f"would create the authority: {self.ca}/ca.key and ca.crt")
+        self.assertFalse(self.home.exists())
+
+    def test_pending_after_issue_says_nothing_is_pending(self):
+        self.issue()
+        (self.certs / "backend" / "tls.key").chmod(0o600)                  # a mode is not its business
+        self.assertEqual(self.pending(0), ["nothing is pending: issue would change nothing"])
+
+    def test_pending_names_exactly_what_issue_then_writes(self):
+        def no_backend_leaf():             # roberto-server on 2026-12-05: the check itself issued these
+            for name in ("backend/tls.crt", "backend/tls.key", "frontend/ca.crt"):
+                (self.certs / name).unlink()
+
+        def backend_leaf_under_another_name():
+            for name in ("tls.crt", "tls.key"):
+                (self.certs / "backend" / name).write_bytes((self.certs / "redis" / name).read_bytes())
+
+        cases = {
+            "no backend leaf, no frontend ca.crt": no_backend_leaf,
+            "backend leaf under another name": backend_leaf_under_another_name,
+            "a key is gone": lambda: (self.certs / "redis" / "tls.key").unlink(),
+            "another authority's ca.crt": lambda: (self.certs / "worker" / "ca.crt").write_text("another\n"),
+            "no service folder": lambda: shutil.rmtree(self.certs / "qdrant"),
+        }
+        self.issue()
+        for name, breaks in cases.items():
+            with self.subTest(name):
+                breaks()
+                before = self.digests()
+                lines = self.pending(1)
+                self.issue()
+                after = self.digests()
+                self.assertEqual({k for k, v in after.items() if before.get(k) != v}, self.named_by(lines), lines)
+                self.assertEqual(self.pending(0), ["nothing is pending: issue would change nothing"])
+
+    def test_pending_refuses_half_an_authority_as_issue_does(self):
+        self.ca.mkdir(parents=True)
+        (self.ca / "ca.crt").write_text("left over\n")
+        before = self.tree()
+        res = self.run_script("pending")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("half an authority", res.stderr)
+        self.assertEqual(self.tree(), before)
+
     def test_check_is_quiet_when_every_certificate_is_far_from_expiry(self):
         self.issue()
         res = self.run_script("check")
@@ -174,7 +247,7 @@ class CertsTest(unittest.TestCase):
         self.assertIn("half an authority", res.stderr)
 
     def test_usage(self):
-        for args in ([], ["renew"], ["issue", "--now"], ["check", "x"]):
+        for args in ([], ["renew"], ["issue", "--now"], ["check", "x"], ["pending", "--renew"]):
             self.assertEqual(self.run_script(*args).returncode, 2, args)
 
 

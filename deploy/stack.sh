@@ -2,7 +2,10 @@
 # GMshield on roberto-server: deploy the data stack from this repository (Story 1.6). Run as roberto.
 #
 #   bash deploy/stack.sh up       copies infra/ to ~/stack, starts or updates the stack, waits until it
-#                                 is healthy, then creates the backend's role and database when absent
+#                                 is healthy, then creates the backend's role and database when absent.
+#                                 When it replaced the container of postgres, redis or qdrant, it restarts
+#                                 the running apps named in GMSHIELD_STACK_RESTART (default gmshield-backend;
+#                                 space separated; empty: none)
 #   bash deploy/stack.sh status   the containers, their health and the networks
 #
 # Before the first `up`: bash deploy/certs.sh issue && bash deploy/data-credentials.sh
@@ -17,6 +20,9 @@ CI_HOME=${GMSHIELD_HOME:-$HOME/gmshield-ci}
 STACK=${GMSHIELD_STACK:-$HOME/stack}
 export GMSHIELD_CERTS=${GMSHIELD_CERTS:-$CI_HOME/certs}
 WAIT=${GMSHIELD_STACK_WAIT:-240}
+# The apps that keep connections to the data services open. Set but empty means none (no colon below):
+# tests/stack_trial.sh sets it so, and a trial never restarts production's backend.
+RESTART=${GMSHIELD_STACK_RESTART-gmshield-backend}
 OLD_NETWORK=rpg_default                        # the shared network before Story 1.6
 
 usage() { echo "Usage: $0 {up|status}" >&2; exit 2; }
@@ -125,11 +131,42 @@ wait_healthy() {
   return 1
 }
 
+# The id of a service's container, empty when it has none (stopped ones count).
+container_id() { compose ps -a -q "$1" 2>/dev/null | head -n 1 || true; }
+
+# A replaced container may come back at another address, and an app that holds connections to the old one
+# is slow to find the new one: on 2026-12-05 Redis came back at the address Qdrant had, and the backend
+# retried the old one for ten minutes, its health check failing meanwhile. A service that had no container before this run (a first
+# deploy) is not counted as replaced.
+restart_apps() {   # restart_apps <container id before this run, one per STAMPED service, empty for none>
+  local id svc app i=0 replaced=() fresh=() named=0
+  for id in "$@"; do
+    svc=${STAMPED[$i]}; i=$((i + 1))
+    if [ -z "$id" ]; then fresh+=("$svc")
+    elif [ "$(container_id "$svc")" != "$id" ]; then replaced+=("$svc"); fi
+  done
+  if [ "${#replaced[@]}" = 0 ]; then
+    if [ "${#fresh[@]}" -gt 0 ]; then echo "    ${fresh[*]} had no container before this run (a first deploy)"; fi
+    echo "    no container was replaced: nothing to restart"
+    return 0
+  fi
+  echo "    replaced: ${replaced[*]}"
+  for app in $RESTART; do
+    named=1
+    if [ "$(docker inspect -f '{{.State.Running}}' "$app" 2>/dev/null)" = true ]; then
+      docker restart "$app" >/dev/null || die "could not restart $app: run docker restart $app"
+      echo "    restarted $app, which may hold connections to the old ones; give it time to start before the check"
+    else echo "    $app is not running: not restarted"; fi
+  done
+  [ "$named" = 1 ] || echo "    GMSHIELD_STACK_RESTART is empty: nothing restarted"
+}
+
 cmd_up() {
-  echo "==> 1/5 Preconditions"; preconditions; echo "    ok"
-  echo "==> 2/5 Copy infra/ to $STACK"; copy_infra; echo "    done"
-  echo "==> 3/5 Start or update the stack"
-  local svc changed=()
+  echo "==> 1/6 Preconditions"; preconditions; echo "    ok"
+  echo "==> 2/6 Copy infra/ to $STACK"; copy_infra; echo "    done"
+  echo "==> 3/6 Start or update the stack"
+  local svc changed=() before=()
+  for svc in "${STAMPED[@]}"; do before+=("$(container_id "$svc")"); done
   for svc in "${STAMPED[@]}"; do [ "$(inputs_digest "$svc")" = "$(cat "$STACK/.stamp-$svc" 2>/dev/null)" ] || changed+=("$svc"); done
   compose up -d --quiet-pull 2>&1 | sed 's/^/    /'
   # Compose does not see a changed certificate, account list or start script behind a bind mount.
@@ -137,16 +174,18 @@ cmd_up() {
     echo "    recreating, their certificates, accounts or start scripts changed: ${changed[*]}"
     compose up -d --no-deps --force-recreate "${changed[@]}" 2>&1 | sed 's/^/    /'
   fi
-  echo "==> 4/5 Wait until postgres, redis and qdrant are healthy"
+  echo "==> 4/6 Wait until postgres, redis and qdrant are healthy"
   wait_healthy || die "the data stack is not healthy"
   echo "    healthy"
-  echo "==> 5/5 The backend's role and database"
+  echo "==> 5/6 The backend's role and database"
   init_postgres; echo "    gmshield_backend owns gmshield"
   for svc in "${STAMPED[@]}"; do inputs_digest "$svc" > "$STACK/.stamp-$svc"; done
   if docker network inspect "$OLD_NETWORK" >/dev/null 2>&1 &&
      [ -z "$(docker ps -a -q --filter "network=$OLD_NETWORK")" ]; then   # stopped containers count too
     docker network rm "$OLD_NETWORK" >/dev/null && echo "    removed the empty network $OLD_NETWORK"
   fi
+  echo "==> 6/6 Restart the apps that held connections to a replaced data service"
+  restart_apps "${before[@]}"
   echo "DONE: check it with: bash tests/stack_check.sh"
 }
 

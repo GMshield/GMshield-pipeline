@@ -3,8 +3,13 @@
 #   bash tests/stack_check.sh
 # Each check prints PASS, FAIL or SKIP; the exit status is 1 when any check fails. Nothing secret is
 # printed or put on a command line: passwords reach the check containers through the environment.
-# Side effects, all harmless: the backend's consumer group `workers` exists on both work streams
-# afterwards (the backend creates it anyway), and certs.sh/data-credentials.sh rerun (they change nothing).
+# Side effects: the backend's consumer group `workers` exists on both work streams afterwards (the backend
+# creates it anyway). certs.sh issue reruns only when `certs.sh pending` says it has nothing to create or
+# replace; otherwise the row fails with what is pending and nothing is issued (on 2026-12-05 this check
+# itself issued the backend's leaf, which a merge had added). data-credentials.sh is still rerun for real:
+# it generates a secret a merge added, and by its own design a rerun after a backend release moves the
+# backend's address in frontend.env and worker.env to HTTPS; that section then reports a FAIL, once.
+# The rows of the apps' health run against the production stack only, never against a trial copy.
 # The rows of security report F2 and F8 (what gmshield-outbound and gmshield-tunnel may send, SSH from the
 # LAN only) run once `sudo bash deploy/secure-network.sh apply` has run on this machine; until then: SKIP.
 #
@@ -216,8 +221,14 @@ section "Rerun scripts: kept, reported already done"
 sums() { find "$CI_HOME/ca" "$CI_HOME/certs" "$CI_HOME/secrets" "$STACK/.env" "$STACK/redis-users.acl" -type f -print0 2>/dev/null |
          sort -z | xargs -0 sha256sum; }
 before=$(sums)
-out=$(GMSHIELD_HOME=$CI_HOME bash "$REPO/deploy/certs.sh" issue 2>&1)
-grep -q issued <<<"$out" && fail "certs.sh issue issued something on a rerun" || pass "certs.sh issue: already done"
+# A check must not change the server: `pending` asks what `issue` asks and writes nothing.
+if out=$(GMSHIELD_HOME=$CI_HOME bash "$REPO/deploy/certs.sh" pending 2>&1); then
+  out=$(GMSHIELD_HOME=$CI_HOME bash "$REPO/deploy/certs.sh" issue 2>&1)
+  grep -q issued <<<"$out" && fail "certs.sh issue issued something on a rerun" || pass "certs.sh issue: already done"
+else
+  fail "certs.sh issue has work to do, so it was not rerun here; run: bash deploy/certs.sh issue. Pending:"
+  sed 's/^/        /' <<<"$out"
+fi
 out=$(GMSHIELD_HOME=$CI_HOME GMSHIELD_STACK=$STACK bash "$REPO/deploy/data-credentials.sh" 2>&1)
 grep -qE "generated|written" <<<"$out" && fail "data-credentials.sh wrote something on a rerun" || pass "data-credentials.sh: already done"
 [ "$before" = "$(sums)" ] && pass "no secret or certificate changed" || fail "a secret or certificate changed on a rerun"
@@ -374,6 +385,26 @@ done
 others=$(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' "${NET}tunnel" 2>/dev/null | tr ' ' '\n' |
          grep -vxE -e "${PFX}cloudflared" -e "stack-check-tunnel-[0-9]+" -e "" | xargs)
 [ -z "$others" ] && pass "${NET}tunnel holds no container but cloudflared" || fail "${NET}tunnel also holds: $others"
+
+section "The apps answer their health check, from inside their networks"
+# Every row above can pass while an app is down: on 2026-12-05 `stack.sh up` replaced Redis's container, the
+# backend kept the address the old one had, and its health timed out. The names, networks and addresses are
+# the monitor's (gmshield_ci/monitor.py, HEALTH). Production's apps are no business of a trial copy.
+if [ -n "$PFX" ] || [ "$NET" != gmshield- ]; then
+  skip "the apps' health: this run checks a copy of the stack (containers '$PFX*', networks '$NET*'), not production"
+else
+  rows=$(cd "$REPO" && python3 -c "
+from gmshield_ci.monitor import HEALTH
+for row in HEALTH: print(*row)" 2>/dev/null)
+  [ -n "$rows" ] || fail "cannot read the apps' health addresses from gmshield_ci/monitor.py"
+  while read -r name network url; do
+    [ -n "$name" ] || continue
+    if ! docker inspect "$name" >/dev/null 2>&1; then skip "$name: its health ($name is not deployed here)"
+    elif docker run --rm --network "$network" --entrypoint curl "$CURL_IMAGE" -fsS -m 10 -o /dev/null "$url" >/dev/null 2>&1; then
+      pass "$name answers its health check from $network ($url)"
+    else fail "$name does not answer its health check from $network ($url)"; fi
+  done <<<"$rows"
+fi
 
 section "The backend's HTTPS listener (L9 part A): verified from its two callers' networks"
 # Only once the deployed backend was created with the port (its release after deploy/certs.sh issued the leaf).

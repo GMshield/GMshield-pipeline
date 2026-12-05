@@ -9,6 +9,7 @@
 # removed at the end, including the trial's own volumes.
 # The rules of deploy/secure-network.sh name the production subnets, so they never apply to the trial's
 # networks: here those rows of stack_check.sh SKIP, or probe the production networks when the rules are in place.
+# Production's apps are no part of a trial: the rows of their health SKIP, and stack.sh restarts none of them.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(dirname "$HERE")
@@ -16,6 +17,8 @@ BACKEND_IMAGE=${1:-}
 T=$(mktemp -d "${TMPDIR:-/tmp}/gmshield-trial.XXXXXX")
 export GMSHIELD_HOME=$T/ci GMSHIELD_STACK=$T/stack GMSHIELD_INFRA=$T/infra
 export STACK_CHECK_PREFIX=trial- STACK_CHECK_NETS=gmtrial-
+# Empty: deploy/stack.sh restarts no app. Its default names production's backend, which is no part of a trial.
+export GMSHIELD_STACK_RESTART=
 compose() { docker compose --project-directory "$GMSHIELD_STACK" -f "$GMSHIELD_STACK/compose.yaml" "$@"; }
 cleanup() {
   set +e
