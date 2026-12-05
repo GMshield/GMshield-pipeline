@@ -93,6 +93,7 @@ class ContractError(ValueError):
 
 
 SLICES = ("containers.slice", "ai.slice")      # [deploy].slice; staging always runs in the CI slice
+TUNNEL_NETWORK = "gmshield-tunnel"             # cloudflared's alone (security report F2): refused in [deploy].networks
 SERVICES = ("postgres", "redis")               # throwaway services for staging and integration tests
 MODE_VAR = "GMSHIELD_MODE"                     # set by the pipeline only (test and staging runs)
 CERTS_TARGET = "/run/gmshield/certs"           # where the certificates folder appears in the app
@@ -436,6 +437,9 @@ def _parse(c: Contract, data: dict) -> None:
     for n in c.networks:
         if n in ("host", "none"):
             raise ContractError(f"[deploy].networks: {n!r} is not allowed")
+        if n == TUNNEL_NETWORK:
+            raise ContractError(f"[deploy].networks: {n!r} is cloudflared's alone (a Compose service of "
+                                "infra/compose.yaml): no app joins it")
     if len(set(c.networks)) != len(c.networks):
         raise ContractError("[deploy].networks: a network is listed twice")
     c.tmpfs = _strings(deploy, "deploy", "tmpfs", _TMPFS)

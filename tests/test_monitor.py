@@ -40,7 +40,7 @@ class FakeHost(backups.Shell):
         self.containers = {n: {"Status": "running", "Running": True, "Restarting": False,
                                "Health": {"Status": "healthy"}} for n in monitor.CONTAINERS}
         self.health_rc = {"gmshield-backend": 0, "gmshield-frontend": 0}
-        self.units = {u: "active" for u in (*monitor.UNITS, monitor.BACKUP_TIMER)}
+        self.units = {u: "active" for u in (*monitor.UNITS, monitor.BACKUP_TIMER, monitor.EGRESS_UNIT)}
         self.mounted = True
         self.findmnt_out = b"/srv/gmshield"
         self.disks = {"/": 40, "/srv/gmshield": 55}
@@ -382,6 +382,26 @@ class MonitorTest(unittest.TestCase):
 
         self.assertFalse([l for l in lines if l["event"] == "backup.missing"])
         self.assertEqual([l["part"] for l in lines if l["event"] == "unit.down"], [monitor.BACKUP_TIMER])
+
+    def test_the_outbound_filter_unit_is_checked_once_installed(self):
+        (self.units_dir / monitor.EGRESS_UNIT).write_text("[Unit]\n")
+        self.settled()
+        self.host.units[monitor.EGRESS_UNIT] = "failed"      # its rule script failed at boot: Docker started anyway
+
+        lines = self.once()
+
+        self.assertEqual([(l["part"], l["state"]) for l in lines if l["event"] == "unit.down"],
+                         [(monitor.EGRESS_UNIT, "failed")])
+
+    def test_the_outbound_filter_unit_is_not_asked_about_before_it_is_installed(self):
+        self.settled()
+        self.host.units[monitor.EGRESS_UNIT] = "inactive"
+        self.host.calls.clear()
+
+        lines = self.once()
+
+        self.assertEqual([l["event"] for l in lines], ["monitor.ok"])
+        self.assertNotIn(monitor.EGRESS_UNIT, sum(self.host.calls, []))
 
     def test_without_the_backup_timer_the_backup_check_is_skipped_and_the_line_says_so(self):
         self.settled()

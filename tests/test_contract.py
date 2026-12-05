@@ -230,9 +230,11 @@ class OptionTest(unittest.TestCase):
         self.assertNotIn("-d", args)
         self.assertEqual(args[args.index("--network") + 1], "gmshield-app")
         self.assertEqual(staging_args(c)[staging_args(c).index("--network") + 1], f"gmshield-ci-{RUN_ID}")
-        for bad in ('["host"]', '["none"]', '["a", "a"]', '["a b"]', '[1]', '"net"'):
+        for bad in ('["host"]', '["none"]', '["a", "a"]', '["a b"]', '[1]', '"net"', '["gmshield-app", "gmshield-tunnel"]'):
             with self.assertRaisesRegex(ContractError, r"\[deploy\].networks"):
                 self.opt(f"networks = {bad}")
+        with self.assertRaisesRegex(ContractError, r"'gmshield-tunnel' is cloudflared's alone"):
+            self.opt('networks = ["gmshield-tunnel"]')
 
     def test_mounts(self):
         c = self.opt('mounts = [{ name = "uploads", target = "/data" }, { name = "seed", target = "/s", read_only = true }]')

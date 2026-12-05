@@ -61,11 +61,14 @@ pids_limit = 1024           # processes and threads the container may hold (dock
                             # 32768. There is always one: without the key it is 1024.
 slice = ""                  # production cgroup slice: "containers.slice" or "ai.slice"; "" = Docker's default
 networks = []               # production networks, e.g. ["gmshield-app", "gmshield-data"]; [] = the
-                            # pipeline's prod network (gmshield-app). The six networks come from
+                            # pipeline's prod network (gmshield-app). The networks come from
                             # infra/compose.yaml: gmshield-edge, -app, -data, -work, -model are internal,
-                            # gmshield-outbound alone reaches the internet. Created on the first, then connected to the others;
+                            # gmshield-outbound reaches the internet (TCP 443 and 587, and DNS, once
+                            # deploy/secure-network.sh has run). gmshield-tunnel is cloudflared's alone: no
+                            # app joins it. Created on the first, then connected to the others;
                             # probes and ZAP join the first one only. A missing network fails the deploy
-                            # before production is touched. "host" and "none" are refused.
+                            # before production is touched. "host", "none" and "gmshield-tunnel"
+                            # are refused.
 # Hardening. Any of read_only, user, cap_drop also adds --security-opt no-new-privileges.
 read_only = false           # --read-only root filesystem (add tmpfs for the paths the app writes)
 user = ""                   # e.g. "10001:10001"; "" = the image's USER

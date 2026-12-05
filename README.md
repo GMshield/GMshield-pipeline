@@ -413,7 +413,7 @@ policies. No new container runs for it but one short probe per app.
 | Code | Fails when | Part |
 |---|---|---|
 | `app.down` | `postgres`, `redis`, `qdrant`, `registry`, `gmshield-backend`, `gmshield-frontend` or `gmshield-worker` is missing, stopped, restarting or Docker-unhealthy; or the health URL of the backend (`/actuator/health` on `gmshield-app`) or the frontend (`/api/health` on `gmshield-edge`) fails, probed once with `curl -m 10` from the ZAP image inside the app's network, as the deploy probes it (a probe Docker cannot start, exit 125 to 127, is the line `app.unknown`: not judged); a Docker that gives no container state at all is one problem | the container, or `docker` (`reason: docker_unanswered`) |
-| `unit.down` | `ollama`, `gmshield-ci.timer`, `gmshield-dashboard`, `ai-healthcheck.timer` (and `gmshield-backup.timer` once installed) is not active, or `/srv/gmshield` is not mounted | the unit, or `/srv/gmshield` |
+| `unit.down` | `ollama`, `gmshield-ci.timer`, `gmshield-dashboard`, `ai-healthcheck.timer` (and, once each is installed, `gmshield-backup.timer` and `gmshield-egress.service`, which loads the outbound filter before Docker) is not active, or `/srv/gmshield` is not mounted | the unit, or `/srv/gmshield` |
 | `disk.full` | `/` or `/srv/gmshield` above 85% used (`/srv/gmshield` not mounted: not judged) | the mount, with `usedPercent` |
 | `cert.expiring` | the authority or a leaf under `~/gmshield-ci/{ca,certs}` expires within 30 days, or cannot be read (`reason: unreadable`) | `authority` or the service, with `daysLeft` |
 | `backup.missing` | `gmshield-backup.timer` is installed and `state/backups/history.jsonl` has no `backup.done` or no `restore_test.passed` in the last 26 hours (a timer installed less than 26 hours ago is not late yet); without the timer the check is skipped and the run's line says so | the missing event |
@@ -763,12 +763,77 @@ healthy and creates the backend's role and database when absent. Never edit `~/s
 | `gmshield-data` | 172.30.3.0/24 | no | backend, postgres |
 | `gmshield-work` | 172.30.4.0/24 | no | backend, worker, redis, qdrant |
 | `gmshield-model` | 172.30.5.0/24 | no | worker; Ollama on the host at the gateway 172.30.5.1:11434 |
-| `gmshield-outbound` | 172.30.6.0/24 | yes | backend, worker |
+| `gmshield-outbound` | 172.30.6.0/24 | TCP 443 and 587, DNS | backend, worker |
+| `gmshield-tunnel` | 172.30.8.0/24 | port 7844 (Cloudflare), DNS | `cloudflared` alone (launch step D3; empty until then) |
 | `gmshield-registry` | 172.30.7.0/24 | yes | registry (127.0.0.1:5000) |
 
 Compose creates every network (a `gmshield-networks` container that only runs `true` holds the ones no
 data service joins); the apps join theirs through their contracts. No data service or app publishes a
-host port.
+host port. The limits in the "Internet" column of `gmshield-outbound` and `gmshield-tunnel` hold once
+`deploy/secure-network.sh` has run (below); before that both networks send anything. No app joins
+`gmshield-tunnel`: whatever is on it shares `cloudflared`'s route out, so a contract that lists it in
+`[deploy].networks` is refused.
+
+**Outbound filter and SSH (security report F2, F8).** `sudo bash deploy/secure-network.sh
+plan|apply|status|remove` (after `stack.sh up`, since it needs `gmshield-tunnel`; `plan` works without
+sudo and says which checks need root). Every step checks first, a rerun changes nothing, and a failed
+step names itself. `apply` refuses before its first step when a tool or one of the two networks is missing,
+Docker does not use its iptables driver, ufw is not active, or ufw's default for incoming is not deny or
+reject (`ufw status verbose`): with a default of allow, removing rules would close nothing. Run
+`sudo bash deploy/secure-network.sh plan` first: as root it also lists the ufw rules step 5 would remove
+and the ones it would stop at.
+
+- *What a container may send.* A chain of its own, `GMSHIELD-EGRESS`, reached first from Docker's
+  `DOCKER-USER` chain for the two subnets. In order: traffic between two containers of the same network
+  passes on to Docker's rules; DNS (port 53, UDP and TCP) passes to any address, because Docker's resolver
+  forwards from the container's network to the router, whose address comes from DHCP; anything else to a
+  private range (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10) is refused; then `gmshield-outbound`
+  may send TCP 443 and 587, and `gmshield-tunnel` port 7844, TCP and UDP, which is all Cloudflare's
+  ["Tunnel with firewall"](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-with-firewall/)
+  page requires (read 2026-12-05; its optional update checks on 443 stay closed, so step D3 must start
+  `cloudflared` with `--no-autoupdate`; without those destinations it only logs an error, as that page
+  says); everything else is refused. Refused means rejected at once, so an app that tries a
+  closed port gets an error instead of waiting. No destination address is listed: cloud services change
+  theirs.
+- *At boot and when Docker restarts.* `apply` installs `/usr/local/sbin/gmshield-egress-rules` and
+  `gmshield-egress.service`, which runs it before `docker.service` at every boot: the chain and
+  `DOCKER-USER` exist, with the jumps, before Docker starts a container, and Docker keeps a `DOCKER-USER`
+  chain it finds. A Docker restart leaves both alone. If the unit ever fails, Docker still starts and the
+  two networks are not filtered: `status`, `tests/stack_check.sh` and the monitor (`unit.down`, part
+  `gmshield-egress.service`, mailed within 10 minutes) then show it (`journalctl -u gmshield-egress.service`).
+- *SSH.* What a container sends to the server itself (a network's gateway, the LAN address) is decided by
+  ufw, not by that chain. `apply` allows 22/tcp from the LAN `192.168.15.0/24`, as the first rule of ufw's
+  list (`ufw prepend`), so that no deny further down comes before it, and removes every other rule
+  that lets SSH in (any address, IPv6, the `OpenSSH` profile, a `limit` rule), so no Docker subnet and no
+  IPv6 address reaches port 22. It keeps the removed rules, as `ufw show added` wrote them, in
+  `/var/lib/gmshield/secure-network/`. A rule it cannot remove whole (a port list or range that includes
+  22, an allow for every port or for every TCP port) stops the step and is named, to be removed by hand.
+  The LAN range is a constant of the script (`LAN=192.168.15.0/24`): **before the router's range changes,
+  change it there and run `apply`**, or SSH stops answering once the server has its new address.
+- *No lockout.* The two SSH steps refuse to run when this session's SSH client (read from the processes
+  above the script, since sudo does not pass `SSH_CONNECTION` on) is outside the LAN, when any established
+  connection to port 22 comes from outside it (`ss`: this also covers a session under tmux or screen, a
+  detached job and the other open sessions; `status` lists them), when those connections cannot be listed,
+  or when the server has no address in the LAN; the message names the address and the subnet, and the
+  steps already done stay done. **Before closing the session that ran `apply`, open a second one.** If it
+  does not open: `sudo bash deploy/secure-network.sh remove` from the session still open, or
+  `sudo ufw allow 22/tcp` at the server's console. From then on the server answers SSH on IPv4 from the
+  LAN only.
+- *`remove`* puts back the SSH rules `apply` removed, at the end of ufw's list (not where they were), takes
+  out the LAN rule if `apply` added it and a rule that allows SSH from anywhere is there again (a narrower
+  rule does not replace it: the LAN rule then stays, and `remove` says so), and removes the unit, the chain
+  with its jumps and the rule script.
+
+Rehearsed on 2026-12-05 in a throwaway container with the server's versions (Ubuntu 26.10, systemd,
+Docker 29.7.2, iptables 1.8.11, ufw 0.36.2, sshd, sudo-rs): the rows below held after `apply`, after a
+Docker restart and after a reboot (the unit finished before `dockerd` started), and failed when the rules
+were taken out by hand. `tests/stack_check.sh` proves it on the server from two probe containers: on
+`gmshield-outbound`, 443, 587 and DNS answer, and port 80, Cloudflare's port, the router and the server's
+SSH (at the gateway and at the LAN address) do not; on `gmshield-tunnel` with `gmshield-edge`, the
+frontend, Cloudflare's port and DNS answer, and 443, the router, the server's SSH and every address of
+the backend do not. A router row is a SKIP when the router does not answer on that port from the server
+itself (the row would pass with or without the filter), and the backend rows are one SKIP when the backend
+is not running. Until `apply` has run on a machine all those rows are one SKIP.
 
 **Capabilities, users and process limits (security report F7).** Every service drops all capabilities and
 cannot gain any (`no-new-privileges`). Postgres, Redis and Qdrant start through a script
@@ -863,7 +928,9 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
 5. `sudo bash deploy/secure-ollama.sh apply`
 6. On the workstation: in `~/.ssh/config`, change the Ollama forward of `roberto-server` to
    `LocalForward 11434 172.30.5.1:11434` (Ollama no longer listens on 127.0.0.1).
-7. `bash tests/stack_check.sh`: every row of the story's I/O matrix against the live stack
+7. `sudo bash deploy/secure-network.sh plan`, then `apply`, from an SSH session on the LAN; open a second
+   session before closing that one.
+8. `bash tests/stack_check.sh`: every row of the story's I/O matrix against the live stack
    (`tests/stack_trial.sh [backend image]` runs the same checks against a throwaway copy of the stack,
    then `tests/qdrant_owner_trial.sh`: Qdrant on a volume the previous setup wrote, and back).
 
@@ -878,7 +945,7 @@ gmshield-backend):8080/actuator/health`), or from the workstation forward to tha
 2. Clone this repo to `~/gmshield-ci/runner`; copy `sonarqube/compose.yaml` to
    `~/gmshield-ci/sonarqube/` with a `.env` holding `SONAR_DB_PASSWORD`; run
    `python3 -m gmshield_ci sonar-setup`, then `python3 -m gmshield_ci selftest`.
-3. Tests: `python3 -m unittest -v` (gates, parsers, `encrypt-volume.sh`, `secure-ollama.sh` and
+3. Tests: `python3 -m unittest -v` (gates, parsers, `encrypt-volume.sh`, `secure-ollama.sh`, `secure-network.sh` and
    `install-backups.sh` and `install-monitor.sh` against stubs, `certs.sh`, `data-credentials.sh` and
    `backup-secrets.sh` with the real openssl, the backup and restore test against fakes of docker, restic and SMTP,
    the monitor against fakes of docker, systemctl, df, openssl, psql and SMTP), `bash tests/e2e.sh` (full pipeline against a
