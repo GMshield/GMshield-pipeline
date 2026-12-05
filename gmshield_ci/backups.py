@@ -698,7 +698,7 @@ def _restore_and_check(ctx: Context, restic: Restic, test: str, newest: dict) ->
                  "GMSHIELD_LEDGER_DIR": "/var/lib/gmshield/ledger",
                  "GMSHIELD_RESTORE_CHECK": "/var/lib/gmshield/restore" + MANIFEST_PATH}
     cmd = ["docker", "run", "--name", backend, *_hardened(ctx, test), "--network", net, "--read-only",
-           "--tmpfs", "/tmp", "--user", BACKEND_USER, "--cap-drop", "ALL", "--memory", "1536m", "--cpus", "2",
+           "--tmpfs", "/tmp", "--user", BACKEND_USER, "--cap-drop", "ALL", "--memory", "1536m", "--cpus", "2",  # NOSONAR(S5443) a private in-memory /tmp inside the throwaway container (read-only root), not a host directory
            "-v", f"{files_vol}:/var/lib/gmshield/restore", "-v", f"{ledger_vol}:/var/lib/gmshield/ledger"]
     for k, v in plain_env.items():
         cmd += ["-e", f"{k}={v}"]
