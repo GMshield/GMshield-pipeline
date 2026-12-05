@@ -135,7 +135,7 @@ class BackupSecretsTest(unittest.TestCase):
     def test_a_first_run_generates_the_password_writes_the_answers_mode_600_and_prints_names_only(self):
         if os.geteuid() == 0:
             self.skipTest("the script refuses root")
-        r = self.run_script(f"{ENDPOINT}\ngm-backups\n{KEY_ID}\n{SECRET}\ndalton@example.test\n")
+        r = self.run_script(f"{ENDPOINT}\ngm-backups\n{KEY_ID}\n{SECRET}\ndalton@example.test\n", "--offsite")
 
         self.assertEqual(r.returncode, 0, r.stderr)
         v = self.values()
@@ -152,8 +152,8 @@ class BackupSecretsTest(unittest.TestCase):
     def test_a_rerun_keeps_everything_and_offsite_replaces_the_r2_values_but_never_the_password(self):
         if os.geteuid() == 0:
             self.skipTest("the script refuses root")
-        self.assertEqual(self.run_script(f"{ENDPOINT}\ngm-backups\n{KEY_ID}\n{SECRET}\nd@example.test\n").returncode,
-                         0)
+        self.assertEqual(self.run_script(f"{ENDPOINT}\ngm-backups\n{KEY_ID}\n{SECRET}\nd@example.test\n",
+                                         "--offsite").returncode, 0)
         first = self.values()
 
         r = self.run_script("")
@@ -169,10 +169,25 @@ class BackupSecretsTest(unittest.TestCase):
         self.assertEqual(after["GMSHIELD_BACKUP_ALERT_TO"], "d@example.test")
         self.assertEqual(len(self.file.read_text().splitlines()), 5)
 
+    def test_without_offsite_a_first_run_asks_only_the_alert_address_and_keeps_the_backups_local(self):
+        if os.geteuid() == 0:
+            self.skipTest("the script refuses root")
+        r = self.run_script("dalton@example.test\n")
+
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(set(self.values()), {"GMSHIELD_BACKUP_PASSWORD", "GMSHIELD_BACKUP_ALERT_TO"})
+        self.assertIn("off-site copy: not set", r.stdout)
+        self.assertIn("DONE", r.stdout)
+
+        r = self.run_script(f"{ENDPOINT}\ngm-backups\n{KEY_ID}\n{SECRET}\n", "--offsite")   # the bucket, later
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.values()["GMSHIELD_BACKUP_OFFSITE_REPOSITORY"], f"s3:{ENDPOINT}/gm-backups/gmshield")
+        self.assertEqual(self.values()["GMSHIELD_BACKUP_ALERT_TO"], "dalton@example.test")
+
     def test_an_invalid_alert_address_fails_and_writes_no_address(self):
         if os.geteuid() == 0:
             self.skipTest("the script refuses root")
-        r = self.run_script(f"{ENDPOINT}\ngm-backups\n{KEY_ID}\n{SECRET}\nnot-an-address\n")
+        r = self.run_script("not-an-address\n")
 
         self.assertNotEqual(r.returncode, 0)
         self.assertNotIn("DONE", r.stdout)
@@ -181,7 +196,7 @@ class BackupSecretsTest(unittest.TestCase):
     def test_an_invalid_answer_fails_and_writes_nothing_for_it(self):
         if os.geteuid() == 0:
             self.skipTest("the script refuses root")
-        r = self.run_script(f"http://plain.example\ngm-backups\n{KEY_ID}\n{SECRET}\nd@example.test\n")
+        r = self.run_script(f"http://plain.example\ngm-backups\n{KEY_ID}\n{SECRET}\nd@example.test\n", "--offsite")
 
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("not valid", r.stderr)

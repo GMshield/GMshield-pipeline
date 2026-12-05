@@ -405,6 +405,47 @@ class BackupsTest(unittest.TestCase):
                                  [f"GMshield backup.offsite_failed: {code}"])
                 self.assertEqual(len(self.shell.repos["local"]), 2)
 
+    def write_backup_env(self, **values):
+        (self.home / "secrets" / "backup.env").write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+
+    def test_without_the_off_site_values_the_backup_stays_local_says_so_and_alerts_no_one(self):
+        self.write_backup_env(**{k: v for k, v in SECRETS.items() if k not in backups.OFFSITE})
+
+        self.assertEqual(backups.backup(self.ctx), backups.EXIT_OK)
+
+        self.assertEqual(len(self.shell.repos["local"]), 2)
+        self.assertIsNone(self.shell.repos["offsite"])
+        self.assertFalse([a for a, env, _ in self.shell.restic_calls() if self.shell._repo(env) == "offsite"])
+        self.assertFalse([cmd for cmd, _ in self.shell.calls if option(cmd, "--network") == ["bridge"]])
+        self.assertEqual(self.events(), ["backup.done", "backup.offsite_skipped"])
+        self.assertEqual(self.lines()[1]["reason"], "not_configured")
+        self.assertEqual(self.lines()[1]["run"], self.lines()[0]["run"])
+        self.assertEqual(FakeSMTP.sent, [])
+        self.assert_no_secret_anywhere()
+
+    def test_a_partial_off_site_set_fails_by_name_before_any_snapshot(self):
+        self.write_backup_env(**{k: v for k, v in SECRETS.items() if k != backups.OFFSITE_SECRET})
+
+        self.assertEqual(backups.backup(self.ctx), backups.EXIT_FAILED)
+
+        self.assertIsNone(self.shell.repos["local"])
+        self.assertEqual(self.events(), ["backup.failed"])
+        self.assertEqual(self.lines()[0]["code"], "secrets_missing")
+        self.assertIn(backups.OFFSITE_SECRET, self.lines()[0]["settings"])
+        self.assertNotIn(backups.OFFSITE_REPOSITORY, self.lines()[0]["settings"])
+        self.assertEqual(FakeSMTP.sent[0][1]["Subject"], "GMshield backup.failed: secrets_missing")
+        self.assert_no_secret_anywhere()
+
+    def test_the_restore_test_needs_no_off_site_values(self):
+        self.assertEqual(backups.backup(self.ctx), backups.EXIT_OK)
+        self.write_backup_env(**{k: v for k, v in SECRETS.items() if k not in backups.OFFSITE})
+        self.out.truncate(0)
+        self.out.seek(0)
+
+        self.assertEqual(backups.restore_test(self.ctx, poll_lock_wait=0), backups.EXIT_OK)
+
+        self.assertEqual(self.events()[-1], "restore_test.passed")
+
     def test_an_unexpected_error_in_the_backup_is_a_line_and_an_alert(self):
         self.shell.explode_on = "exec"
 

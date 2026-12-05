@@ -306,9 +306,11 @@ service `gmshield-backup` runs two commands, each holding `state/backup.lock`:
    volume with a manifest (backup time, the backend's image, the sample library's owner, passage and
    file-piece counts), both mounted read-only. Redis, Qdrant, the worker's scratch volume and
    `gmshield-backend-ledger` are never backed up. 30 days are kept (`forget --keep-within 30d --prune`).
-   The run is then copied to Cloudflare R2 (`restic copy`; the off-site repository is created once with
-   `init --from-repo --copy-chunker-params`) and pruned there the same way. restic is 0.20.0 from its
-   official image, pinned in [`tools.toml`](tools.toml); only the off-site steps have a network.
+   When the off-site values are set, the run is then copied to Cloudflare R2 (`restic copy`; the off-site
+   repository is created once with `init --from-repo --copy-chunker-params`) and pruned there the same way.
+   They are optional (2026-12-04: no bucket yet): without them the run ends with the line
+   `backup.offsite_skipped`, no alert and exit 0, and the backups stay on this server only. restic is 0.20.0
+   from its official image, pinned in [`tools.toml`](tools.toml); only the off-site steps have a network.
 2. `python3 -m gmshield_ci restore-test` restores the newest complete run into a throwaway: an internal
    Docker network (no outbound, no production network), a new Postgres and Redis, the database through
    `psql -v ON_ERROR_STOP=1`, the files into a new volume, and a copy of the current ledger. It then starts
@@ -327,7 +329,7 @@ local backup was made but the off-site copy or a prune failed (alerted; the next
 restore test that waits an hour for a pipeline run in vain exits 1 with the code `busy` and an alert.
 Each step writes one JSON line to standard output (the journal) and to `state/backups/history.jsonl`
 with ids, sizes, counts and codes only: `backup.done`, `backup.failed`, `backup.prune_failed`,
-`backup.offsite_done`, `backup.offsite_failed`, `backup.busy`, `restore_test.passed`,
+`backup.offsite_done`, `backup.offsite_failed`, `backup.offsite_skipped`, `backup.busy`, `restore_test.passed`,
 `restore_test.failed`, `restore_test.busy`, and `alert.not_sent`. A failed restore test keeps the backend's
 last 300 log lines in `artifacts/backups/restore-tests/<id>/backend.log` (after a timeout, read from the
 container before it is killed).
@@ -344,9 +346,11 @@ night missed while the server was off runs at boot: the backup waits up to 5 min
 | Dump fails (`dump_failed`, `postgres_unavailable`) | No snapshot, nothing pruned, alert `backup.failed` |
 | Files snapshot fails (`files_failed`) | The run's database snapshot is forgotten, alert `backup.failed` |
 | R2 unreachable | The local backup stays, alert `backup.offsite_failed`; the next run copies every missing snapshot |
+| No off-site values | The local backup stays, line `backup.offsite_skipped`, no alert, exit 0 |
+| Only some off-site values | Nothing is backed up, alert `backup.failed` (`secrets_missing` names the absent ones) |
 | Restore test fails | Throwaway removed, alert `restore_test.failed` with the check's code |
 | No sample library | The backup is kept; the restore test fails `sample_missing` |
-| Older than 30 days | Pruned locally and off-site |
+| Older than 30 days | Pruned locally (and off-site when set) |
 
 Backup codes: `secrets_missing`, `repository_unreadable`, `init_failed`, `snapshots_unreadable`,
 `postgres_unavailable`, `manifest_unreadable`, `dump_failed`, `files_failed`, `copy_failed`,
@@ -364,14 +368,17 @@ backend's `start_failed`, `manifest_invalid`, `sample_missing`, `decrypt_failed`
 ids and counts of its line, never a key, a password, a username, an email address or library content. A
 mail that cannot be sent is the line `alert.not_sent`.
 
-**Install** (once, after this repo is on the server): create an R2 bucket and an API token with Object
-Read & Write on that bucket only; `bash deploy/backup-secrets.sh` (as roberto, no sudo) writes
-`~/gmshield-ci/secrets/backup.env` (mode 600: a generated `GMSHIELD_BACKUP_PASSWORD`, never replaced, the
-R2 repository, key id and secret, and the alert address; `--offsite` asks the R2 values again); then
-`sudo bash deploy/install-backups.sh` (the service, the timer, the pinned restic image;
-`--remove` takes the units away and keeps the repository). Copy the vault keys, `GMSHIELD_BACKUP_PASSWORD`
-and the R2 token off the server as `INFRASTRUCTURE.md` ("Key copy") says: without them no backup can be
-read. How to restore: `INFRASTRUCTURE.md`, "Restore from a backup".
+**Install** (once, after this repo is on the server): `bash deploy/backup-secrets.sh` (as roberto, no
+sudo) writes `~/gmshield-ci/secrets/backup.env` (mode 600: a generated `GMSHIELD_BACKUP_PASSWORD`, never
+replaced, and the alert address); then `sudo bash deploy/install-backups.sh` (the service, the timer, the
+pinned restic image; `--remove` takes the units away and keeps the repository). Copy the vault keys and
+`GMSHIELD_BACKUP_PASSWORD` off the server as `INFRASTRUCTURE.md` ("Key copy") says: without them no backup
+can be read. How to restore: `INFRASTRUCTURE.md`, "Restore from a backup".
+
+**Off-site, later**: create an R2 bucket and an API token with Object Read & Write on that bucket only, then
+`bash deploy/backup-secrets.sh --offsite` (it asks the endpoint, the bucket, the key id and the secret; run it
+again for a new token or bucket). The next backup creates the off-site repository and copies every local
+snapshot into it. Copy the R2 token off the server too.
 
 ### Monitoring and alerts (Story 10.7)
 
