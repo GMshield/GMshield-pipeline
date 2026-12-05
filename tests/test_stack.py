@@ -2,6 +2,7 @@
 GMSHIELD_HOME and GMSHIELD_STACK, with the repository's own infra/. Run: python3 -m unittest tests.test_stack -v
 """
 import hashlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -14,7 +15,8 @@ DB_PW = "a" * 64
 ENV = "POSTGRES_PASSWORD=p1\nREDIS_PROBE_PASSWORD=p2\nQDRANT_API_KEY=p3\n"
 ACL = "user default off\nuser probe on #abc -@all +ping\n"
 OLD_COMPOSE = "name: rpg\nservices: {}\n"
-COPIED = ["compose.yaml", "postgres/start.sh", "postgres/pg_hba.conf", "postgres/pg_ident.conf", "redis/start.sh"]
+COPIED = ["compose.yaml", "postgres/start.sh", "postgres/pg_hba.conf", "postgres/pg_ident.conf", "redis/start.sh",
+          "qdrant/start.sh"]
 
 
 class StackTest(unittest.TestCase):
@@ -143,6 +145,23 @@ class StackTest(unittest.TestCase):
         (self.home / "certs" / "postgres" / "tls.key").write_text("renewed\n")
         self.up()
         self.assertTrue(self.recreated()[0].endswith("--force-recreate postgres redis"))
+
+    def test_a_changed_start_script_recreates_that_service_only(self):
+        """Security report F7: Qdrant has a start script too; Compose does not see it change behind its bind mount."""
+        infra = Path(self.tmp.name) / "infra"
+        shutil.copytree(REPO / "infra", infra)
+        self.up(GMSHIELD_INFRA=str(infra))
+        self.assertTrue((self.stack / "qdrant" / "start.sh").stat().st_mode & 0o111)
+        self.log.write_text("")
+        self.up(GMSHIELD_INFRA=str(infra))
+        self.assertEqual(self.recreated(), [])
+        for svc in ("qdrant", "redis", "postgres"):
+            with (infra / svc / "start.sh").open("a") as f:
+                f.write("# changed\n")
+            self.log.write_text("")
+            self.up(GMSHIELD_INFRA=str(infra))
+            self.assertEqual(len(self.recreated()), 1, svc)
+            self.assertTrue(self.recreated()[0].endswith(f"--force-recreate {svc}"), svc)
 
     def test_a_failed_up_writes_no_stamp(self):
         self.up()

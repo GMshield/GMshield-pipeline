@@ -61,7 +61,7 @@ preconditions() {
 }
 
 copy_infra() {   # infra/ -> ~/stack, keeping .env and redis-users.acl
-  install -d -m 755 "$STACK" "$STACK/postgres" "$STACK/redis"
+  install -d -m 755 "$STACK" "$STACK/postgres" "$STACK/redis" "$STACK/qdrant"
   if [ -f "$STACK/compose.yaml" ] && [ ! -e "$STACK/compose.yaml.before-1-6" ] &&
      ! grep -q 'Story 1.6' "$STACK/compose.yaml"; then
     cp -p "$STACK/compose.yaml" "$STACK/compose.yaml.before-1-6"
@@ -71,6 +71,7 @@ copy_infra() {   # infra/ -> ~/stack, keeping .env and redis-users.acl
   install -m 755 "$INFRA/postgres/start.sh" "$STACK/postgres/start.sh"
   install -m 644 "$INFRA/postgres/pg_hba.conf" "$INFRA/postgres/pg_ident.conf" "$STACK/postgres/"
   install -m 755 "$INFRA/redis/start.sh" "$STACK/redis/start.sh"
+  install -m 755 "$INFRA/qdrant/start.sh" "$STACK/qdrant/start.sh"
 }
 
 # The backend's role and database, created when absent; the password is set from backend.env each time
@@ -104,6 +105,7 @@ inputs_digest() {
   case $1 in
     postgres) files+=("$STACK/postgres/start.sh" "$STACK/postgres/pg_hba.conf" "$STACK/postgres/pg_ident.conf") ;;
     redis) files+=("$STACK/redis/start.sh" "$STACK/redis-users.acl") ;;
+    qdrant) files+=("$STACK/qdrant/start.sh") ;;
   esac
   cat "${files[@]}" 2>/dev/null | sha256sum | cut -d' ' -f1
 }

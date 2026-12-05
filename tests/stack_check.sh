@@ -224,6 +224,48 @@ for n in "${INTERNAL[@]}"; do
 done
 expect ok "internet on ${NET}outbound" docker run --rm --network "${NET}outbound" --entrypoint curl "$CURL_IMAGE" -sS -m 15 -o /dev/null https://example.com
 
+section "Capabilities, users and process limits (security report F7)"
+# What a start script may hold as root before the server runs as its own user (infra/compose.yaml).
+START_ONLY=" CHOWN DAC_READ_SEARCH SETGID SETUID "
+# NET_ADMIN (bit 12), NET_RAW (13) and SYS_ADMIN (21): what nothing started in a data container may ever hold.
+FORBIDDEN=$(( (1 << 12) | (1 << 13) | (1 << 21) ))
+hostconfig() { docker inspect -f "$2" "$1" 2>/dev/null | sed 's/CAP_//g' | xargs; }
+field() { sed -n "s/^$1:[[:space:]]*\([^[:space:]]*\).*/\1/p" | head -n 1; }   # one field of /proc/<pid>/status
+for svc in postgres redis qdrant registry; do
+  c=$PFX$svc
+  [ "$(hostconfig "$c" '{{range .HostConfig.CapDrop}}{{.}} {{end}}')" = ALL ] && pass "$c drops every capability" ||
+    fail "$c does not drop every capability"
+  added=$(hostconfig "$c" '{{range .HostConfig.CapAdd}}{{.}} {{end}}'); extra=""
+  for cap in $added; do case $START_ONLY in *" $cap "*) ;; *) extra="$extra $cap" ;; esac; done
+  if [ "$svc" = registry ]; then
+    [ -z "$added" ] && pass "$c gets no capability back" || fail "$c gets back: $added"
+  elif [ -n "$added" ] && [ -z "$extra" ]; then pass "$c gets back only what its start script needs: $added"
+  else fail "$c capabilities added: ${added:-none} (allowed:$START_ONLY)"; fi
+  # A process started in the container now, as root: the most anything in it can hold.
+  bnd=$(docker exec -u 0 "$c" cat /proc/self/status 2>/dev/null | field CapBnd)
+  if [ -z "$bnd" ]; then fail "$c: cannot read the capabilities of a process in it"
+  elif [ $(( 0x$bnd & FORBIDDEN )) = 0 ]; then pass "$c: no raw sockets, no network or system administration (bounding set $bnd)"
+  else fail "$c: bounding set $bnd holds NET_RAW, NET_ADMIN or SYS_ADMIN"; fi
+  limit=$(hostconfig "$c" '{{.HostConfig.PidsLimit}}')
+  case $limit in ''|*[!0-9]*|0) fail "$c has no process limit (${limit:-none})" ;; *) pass "$c holds at most $limit processes" ;; esac
+done
+for svc in postgres redis qdrant; do
+  c=$PFX$svc
+  status=$(docker exec -u 0 "$c" cat /proc/1/status 2>/dev/null)
+  uid=$(field Uid <<<"$status"); eff=$(field CapEff <<<"$status")
+  if [ -n "$uid" ] && [ "$uid" != 0 ] && [ -n "$eff" ] && [ $(( 0x$eff )) = 0 ]; then
+    pass "$c: the server runs as user $uid with no capability"
+  else fail "$c: the server runs as user ${uid:-?} with capabilities ${eff:-?}"; fi
+done
+for c in gmshield-backend gmshield-frontend gmshield-worker; do
+  docker inspect "$c" >/dev/null 2>&1 || continue
+  limit=$(hostconfig "$c" '{{.HostConfig.PidsLimit}}')
+  case $limit in
+    ''|*[!0-9]*|0) skip "$c has no process limit: it was deployed before the pipeline set one; its next release gets it" ;;
+    *) pass "$c holds at most $limit processes" ;;
+  esac
+done
+
 section "Images, ports and membership"
 bad=$(grep -E '^ *image:' "$COMPOSE" | grep -vE 'image: *[^ :@]+:[^ @]+@sha256:[0-9a-f]{64} *$' || true)
 [ -z "$bad" ] && pass "every image is pinned version@sha256" || fail "unpinned: $bad"
