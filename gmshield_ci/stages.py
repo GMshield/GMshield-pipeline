@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import shutil
 import tarfile
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from secrets import token_hex   # not `import secrets`: secrets() is the Gitleaks stage below
 from typing import TYPE_CHECKING
 
 from . import gates
-from .config import NFR1_ID, RUNNER_DIR, container_args, volume_name
+from .config import NFR1_ID, RUNNER_DIR, container_args, keep_out_regex, volume_name
 from .dockerops import UID, capture, capture_to, container_healthy, container_logs, inspect, sh
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -253,8 +256,160 @@ def _zap_ignore(run: "Run") -> set[str]:
     return {l.split("#")[0].strip() for l in f.read_text().splitlines() if l.split("#")[0].strip()}
 
 
-def _zap(run: "Run", network: str, base: str, outdir: Path, active: bool):
+# ------------------------------------------------------------------ DAST signed in (Story 10.8 part B)
+
+SIGN_IN_HOOK = RUNNER_DIR / "gmshield_ci" / "zap_hooks" / "sign_in.py"
+SIGN_IN_HOOK_TARGET = "/zap/hooks/sign_in.py"
+SIGN_IN_MARKER = "GMshield sign-in hook: session rule added"     # printed by the hook into zap.log
+SIGN_IN_COUNTED = re.compile(r"GMshield sign-in hook: (\d+) signed-in answers")   # the hook's count before shutdown
+SESSION_HEADER = "X-Session-Token"                               # the backend's session header
+STAND_IN_CODE = "stand-in.dast.dast-scan@example.test"           # the Google stand-in's identity of the scan's account
+STAND_IN_USERNAME = "dast_scan"
+SIGN_IN_START = "/api/v1/sign-in/google"
+SIGN_IN_CALLBACK = "/api/v1/sign-in/google/callback"
+SIGN_IN_COMPLETE = "/api/v1/sign-in/complete"
+_HEADER_VALUE = re.compile(r"[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?")
+_STATUS_LINE = re.compile(r"^HTTP/\S+\s+(\d{3})", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class ScanSession:
+    """The session the active scan sends: one header, on every URL that `url` (a Java regex) matches."""
+    header: str
+    value: str = field(repr=False)   # the session token or the contract's header value: never printed
+    url: str = ".*"
+
+
+def _private_file(path: Path, text: str) -> Path:
+    """Write a file only its owner may read (it may hold a credential or a session)."""
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as fh:
+        fh.write(text)
+    return path
+
+
+def _staging_http(run: "Run", net: str, name: str, url: str, work: Path, log: Path, *, headers: Path | None = None,
+                  ca: Path | None = None, body: dict | None = None) -> tuple[int, dict | None]:
+    """One request from inside the run's network, with the ZAP image's curl; redirects are not followed.
+
+    Returns (status, the answer when it is a JSON object); status 0 when nothing answered. The request headers come
+    from a file in `work` (curl -H @file) and a body is a file there too, so no credential, session or attempt
+    token reaches a command line or a log; the answer stays in `work` (owner-only), never in the artifacts.
+    """
+    out, head = work / f"{name}.json", work / f"{name}.headers"
+    for f in (out, head):
+        f.unlink(missing_ok=True)
+    args = ["curl", "-sS", "--max-time", "60", "-o", f"/work/{out.name}", "-D", f"/work/{head.name}"]
+    mounts: list = [(work, "/work", "rw")]
+    if ca is not None:
+        args += ["--cacert", "/certs/ca.crt"]
+        mounts.append((ca, "/certs/ca.crt", "ro"))
+    if headers is not None:
+        args += ["-H", f"@/work/{headers.name}"]
+    if body is not None:
+        req = _private_file(work / f"{name}-request.json", json.dumps(body))
+        args += ["-X", "POST", "-H", "Content-Type: application/json", "--data-binary", f"@/work/{req.name}"]
+    rc = run.docker.run(name, run.s.images["zap"], [*args, url], log=log, timeout=120, network=net,
+                        entrypoint="", mounts=mounts, extra=ZAP_NO_HEALTHCHECK)
+    statuses = _STATUS_LINE.findall(head.read_text(encoding="latin-1")) if head.is_file() else []
+    status = int(statuses[-1]) if rc == 0 and statuses else 0
+    try:
+        answer = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
+    except (ValueError, UnicodeDecodeError):
+        answer = None
+    return status, answer if isinstance(answer, dict) else None
+
+
+def _auth_line(c) -> str:
+    """The [dast].auth_header line for a curl header file, "" without one."""
+    return f"{c.dast_auth_name}: {c.dast_auth_value}\n" if c.dast_auth_name else ""
+
+
+def _sign_in_work(run: "Run") -> tuple[Path, Path]:
+    """The owner-only folder of the sign-in's requests and answers, and its file of the [dast].auth_header line."""
+    work = run.work / "dast-sign-in"
+    work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    work.chmod(0o700)
+    return work, _private_file(work / "auth-header", _auth_line(run.contract))
+
+
+def _answered(status: int, answer: dict | None = None) -> str:
+    """How a call went, with the answer's error code when it has one (never a token: codes are fixed words)."""
+    code = _word(answer.get("code")) if isinstance(answer, dict) else None
+    return (f"answered {status}" if status else "did not answer") + (f" ({code})" if code else "")
+
+
+_WORD = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _word(v) -> str | None:
+    return v if isinstance(v, str) and _WORD.fullmatch(v) else None
+
+
+def sign_in(run: "Run", net: str, base: str, ca: Path | None, log: Path) -> tuple[ScanSession | None, str]:
+    """[dast.sign_in]: the session the active scan sends, or (None, why not); `why` never holds a token.
+
+    "header": the contract's fixed header (the frontend's stand-in session). "google-stand-in": a new account signed
+    in through the backend's test-mode Google stand-in, as quality/sm1/runner.py does, each call with the
+    [dast].auth_header; its session token is sent as X-Session-Token.
+    """
+    si = run.contract.dast_sign_in
+    url = keep_out_regex(si.keep_out)
+    if si.kind == "header":
+        return ScanSession(si.header_name, si.header_value, url), ""
+    work, auth = _sign_in_work(run)
+    status, started = _staging_http(run, net, "sign-in-start", base + SIGN_IN_START, work, log, headers=auth, ca=ca,
+                                    body={})
+    if status != 200 or started is None:
+        return None, f"POST {SIGN_IN_START} {_answered(status, started)}"
+    attempt = started.get("attemptToken")
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(str(started.get("authorizationUrl") or "")).query)
+    state = (query.get("state") or [""])[0]
+    if not isinstance(attempt, str) or not attempt or not state:
+        return None, f"POST {SIGN_IN_START} gave no attempt or state"
+    status, outcome = _staging_http(run, net, "sign-in-callback", base + SIGN_IN_CALLBACK, work, log, headers=auth,
+                                    ca=ca, body={"attemptToken": attempt, "state": state, "code": STAND_IN_CODE})
+    if status != 200 or outcome is None:
+        return None, f"POST {SIGN_IN_CALLBACK} {_answered(status, outcome)}"
+    if outcome.get("outcome") == "signed_in":
+        grant = outcome.get("session")
+    else:
+        status, grant = _staging_http(run, net, "sign-in-complete", base + SIGN_IN_COMPLETE, work, log, headers=auth,
+                                      ca=ca, body={"attemptToken": attempt, "termsAccepted": True,
+                                                   "username": STAND_IN_USERNAME, "language": "pt-BR"})
+        if status != 200 or grant is None:
+            said = _word(outcome.get("outcome")) or "none"
+            return None, f"POST {SIGN_IN_COMPLETE} {_answered(status, grant)}, after the callback's outcome {said!r}"
+    token = grant.get("sessionToken") if isinstance(grant, dict) else None
+    if not isinstance(token, str) or not _HEADER_VALUE.fullmatch(token):
+        return None, "the sign-in gave no session token"
+    return ScanSession(SESSION_HEADER, token, url), ""
+
+
+def session_check(run: "Run", net: str, base: str, ca: Path | None, sess: ScanSession, log: Path, name: str) -> int:
+    """GET [dast.sign_in].check_path with the session (and the [dast].auth_header): its status, 0 for no answer."""
+    work, _ = _sign_in_work(run)
+    c = run.contract
+    headers = _private_file(work / f"{name}-header", _auth_line(c) + f"{sess.header}: {sess.value}\n")
+    try:
+        status, _ = _staging_http(run, net, name, base + c.dast_sign_in.check_path, work, log, headers=headers, ca=ca)
+    finally:
+        headers.unlink(missing_ok=True)
+    return status
+
+
+def signed_out_check(run: "Run", net: str, base: str, ca: Path | None, log: Path) -> int:
+    """GET [dast.sign_in].check_path with only the [dast].auth_header: its status, which must not be 200."""
+    work, auth = _sign_in_work(run)
+    status, _ = _staging_http(run, net, "check-signed-out", base + run.contract.dast_sign_in.check_path, work, log,
+                              headers=auth, ca=ca)
+    return status
+
+
+def _zap(run: "Run", network: str, base: str, outdir: Path, active: bool, session: ScanSession | None = None):
     c, lim = run.contract, run.s.limits
+    session = session if active else None      # never a signed-in production scan
     outdir.mkdir(parents=True, exist_ok=True)
     spider = str(lim.get("zap_spider_minutes", 2))
     if active and c.openapi:
@@ -270,20 +425,44 @@ def _zap(run: "Run", network: str, base: str, outdir: Path, active: bool):
     # docker CLI's environment, never a command line, a log or the summary.
     auth = {"env": {"ZAP_AUTH_HEADER": c.dast_auth_name},
             "secret_env": {"ZAP_AUTH_HEADER_VALUE": c.dast_auth_value}} if c.dast_auth_name else {}
+    mounts: list = [(outdir, "/zap/wrk", "rw")]
+    hook: list[str] = []
+    if session is not None:
+        # [dast.sign_in]: the hook adds the session to every request but the kept-out paths; its value, like the
+        # auth header's, reaches the container through the docker CLI's environment only.
+        auth = {"env": {**auth.get("env", {}), "GMSHIELD_SIGN_IN_HEADER": session.header,
+                        "GMSHIELD_SIGN_IN_URL": session.url},
+                "secret_env": {**auth.get("secret_env", {}), "GMSHIELD_SIGN_IN_VALUE": session.value}}
+        mounts.append((SIGN_IN_HOOK, SIGN_IN_HOOK_TARGET, "ro"))
+        hook = [f"--hook={SIGN_IN_HOOK_TARGET}"]
     rc = run.docker.run("zap", run.s.images["zap"],
                         [script, *extra, "-I", "-T", "10", "-J", "zap.json", "-r", "zap.html", "-w", "zap.md",
-                         "-x", "zap.xml", "-z", zopts],
+                         "-x", "zap.xml", "-z", zopts, *hook],
                         log=outdir / "zap.log",
                         timeout=run.s.limit("zap_active" if active else "zap_passive", 1800),
-                        mounts=[(outdir, "/zap/wrk", "rw")], network=network, user=None,
+                        mounts=mounts, network=network, user=None,
                         extra=ZAP_NO_HEALTHCHECK, **auth)
     rel = outdir.name
     files = [f"{rel}/{f}" for f in ("zap.html", "zap.json", "zap.md", "zap.xml", "zap.log") if (outdir / f).exists()]
     if rc in (3, 124) or not (outdir / "zap.json").exists():
         return _error(f"ZAP {script} exit {rc}", files)
+    if session is not None:
+        zap_log = _read_log(outdir / "zap.log")
+        if SIGN_IN_MARKER not in zap_log:
+            return _error("the scan ran without its session: the sign-in hook did not add its rule", files)
+        counts = SIGN_IN_COUNTED.findall(zap_log)
+        if not counts or int(counts[-1]) == 0:
+            return _error("the scan sent no signed-in request that was answered", files)
     m = gates.parse_zap(outdir / "zap.json", _zap_ignore(run))
     m["scan"] = script.removesuffix(".py")
     return "ok", m, files, f"{m['scan']}: high {m['high']}, medium {m['medium']}, low {m['low']}"
+
+
+def _read_log(log: Path) -> str:
+    try:
+        return log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 # ------------------------------------------------------------------ throwaway services and staging
@@ -472,7 +651,24 @@ def dast_staging(run: "Run"):
             container_logs(app, outdir / "app.log")
             return _error(f"app not healthy at {c.health_path} within {run.s.limit('startup', 180)}s",
                           files + ["dast/app.log"] + _service_logs(c.staging_services, containers, outdir))
-        result = _zap(run, net, f"{scheme}://app:{c.port}", outdir, active=True)
+        base = f"{scheme}://app:{c.port}"
+        scan_session = None
+        if c.dast_sign_in is not None:
+            scan_session, why = sign_in(run, net, base, ca, log)
+            if scan_session is None:
+                container_logs(app, outdir / "app.log")
+                return _error(f"could not sign in: {why}", files + ["dast/app.log"])
+            status = session_check(run, net, base, ca, scan_session, log, "check-before")
+            if status != 200:
+                container_logs(app, outdir / "app.log")
+                return _error(f"could not sign in: GET {c.dast_sign_in.check_path} with the session "
+                              f"{_answered(status)}, not 200", files + ["dast/app.log"])
+            if signed_out_check(run, net, base, ca, log) == 200:
+                return _error(f"check_path answers 200 without the session (GET {c.dast_sign_in.check_path}): "
+                              "it cannot show that the scan is signed in", files)
+        result = _zap(run, net, base, outdir, active=True, session=scan_session)
+        if scan_session is not None and result[0] == "ok":
+            result = _after_signed_in_scan(run, net, base, ca, scan_session, log, result)
         container_logs(app, outdir / "app.log")
         result[2].append("dast/app.log")
         if c.nfr1:   # inside the session, before the teardown below; recorded as its own stage
@@ -483,12 +679,25 @@ def dast_staging(run: "Run"):
             execute(run, "nfr1", NFR1_TITLE, "nfr1", nfr1_check, session)
         return result
     finally:
+        shutil.rmtree(run.work / "dast-sign-in", ignore_errors=True)   # the session's files go with the session
         _remove(app, *containers)
         if volumes:
             sh(["docker", "volume", "rm", "-f", *volumes], None, 120)
         sh(["docker", "network", "rm", net], None, 60)
         for tag in images:
             sh(["docker", "rmi", tag], None, 120)
+
+
+def _after_signed_in_scan(run: "Run", net: str, base: str, ca: Path | None, session: ScanSession, log: Path, result):
+    """The check again after the scan: the session must have lasted, else the scan's signed-in part proves nothing.
+    The ZAP report files are kept either way."""
+    outcome, m, files, detail = result
+    check = run.contract.dast_sign_in.check_path
+    status = session_check(run, net, base, ca, session, log, "check-after")
+    if status != 200:
+        why = f"the scan lost its session: GET {check} {_answered(status)} after the scan, not 200"
+        return "error", {**m, "signed_in": False, "error": why}, files, f"{why} ({detail})"
+    return outcome, {**m, "signed_in": True}, files, f"{detail}; signed in ({check} 200 before and after)"
 
 
 # ------------------------------------------------------------------ NFR-1: no readable content at rest

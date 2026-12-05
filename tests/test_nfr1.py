@@ -174,7 +174,7 @@ class StagingCheckTest(unittest.TestCase):
                   mock.patch.object(stages, "capture", self.fake_capture),
                   mock.patch.object(stages, "capture_to", self.fake_capture_to),
                   mock.patch.object(stages, "container_logs", self.fake_logs),
-                  mock.patch.object(stages, "_zap", lambda run, net, base, outdir, active: ("ok", {}, [], "zap")),
+                  mock.patch.object(stages, "_zap", lambda run, net, base, outdir, active, session=None: ("ok", {}, [], "zap")),
                   mock.patch.object(stages, "nfr1_text", lambda: TEXT)):
             p.start()
             self.addCleanup(p.stop)
