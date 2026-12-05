@@ -131,7 +131,7 @@ def oldest_line(log_text: str | None) -> datetime | None:
 
 def log_state(log_text: str | None, started: datetime) -> dict:
     """Whether the log was read and, when its oldest line is later than the run's start although it was read from
-    LOG_LOOKBACK before it, that it is possibly truncated (production rotates logs at 3 x 10 MB)."""
+    LOG_LOOKBACK before it, that it is possibly truncated (production's logs rotate: config.PROD_LOG_OPTS)."""
     oldest = oldest_line(log_text)
     return {"read": log_text is not None, "oldest": oldest.isoformat() if oldest else None,
             "possiblyTruncated": oldest is not None and oldest > started}
@@ -352,7 +352,7 @@ def summary_md(res: dict) -> str:
             lines.append(f"- The {app} log could not be read")
         elif state.get("possiblyTruncated"):
             lines.append(f"- The {app} log is possibly truncated: its oldest line ({state.get('oldest')}) is later "
-                         "than the run's start (logs rotate at 3 x 10 MB)")
+                         "than the run's start (the logs rotate)")
     c = r["checks"]
     livro = c["houseRuleInLivro"]["failures"]
     lines += ["", "| Check | Result | Measure |", "|---|---|---|",

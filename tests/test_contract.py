@@ -52,9 +52,13 @@ def staging_args(c, s=None, **kw):
                           network=f"gmshield-ci-{RUN_ID}", labels=labels, **kw)
 
 
+# Security report F12, production only: json-file named for the container, 5 files of 50 MB.
+LOG_ALLOWANCE = ["--log-driver", "json-file", "--log-opt", "max-size=50m", "--log-opt", "max-file=5"]
+
+
 def old_prod(service, port, host_port, env=(), env_file=None):
     """Production arguments exactly as the pipeline built them before the contract grew, plus the process limit
-    every container gets (security report F7)."""
+    every container gets (security report F7) and the log allowance of every production one (F12)."""
     cmd = ["docker", "run", "-d", "--name", f"gmshield-{service}", "--network", "gmshield-app",
            "--restart", "unless-stopped", "--stop-timeout", "60",   # 60 s to stop since the mail queue
            "--label", f"gmshield.service={service}", "--label", f"gmshield.sha={SHA}"]
@@ -64,7 +68,7 @@ def old_prod(service, port, host_port, env=(), env_file=None):
         cmd += ["-e", f"{k}={v}"]
     if env_file:
         cmd += ["--env-file", env_file]
-    return cmd + ["--pids-limit", "1024", f"localhost:5000/gmshield-{service}:{SHA}"]
+    return cmd + ["--pids-limit", "1024", *LOG_ALLOWANCE, f"localhost:5000/gmshield-{service}:{SHA}"]
 
 
 def old_staging(service, env=()):
@@ -210,6 +214,21 @@ class OptionTest(unittest.TestCase):
         for name in ("backend", "frontend", "worker"):            # today's contracts: no key, limited all the same
             self.assertEqual(self.limit(fixture_contract(name)), ["1024"], name)
 
+    def test_every_production_container_keeps_5_log_files_of_50_mb_and_staging_keeps_the_default(self):
+        """Security report F12: no contract key; today's contracts and an empty one get the same allowance, and
+        without it the arguments are the ones of before."""
+        for c in (self.opt(""), *(fixture_contract(name) for name in ("backend", "frontend", "worker"))):
+            for args in (prod_args(c), prod_args(c, create=True)):
+                self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == "--log-opt"],
+                                 ["max-size=50m", "max-file=5"], c.service)
+                i = args.index("--log-driver")                    # named, so the daemon's default cannot refuse them
+                self.assertEqual(args[i - 2:i], ["--pids-limit", "1024"])
+                self.assertEqual(args[i:i + 6], LOG_ALLOWANCE)
+                self.assertEqual(args.count("--log-driver"), 1)
+        for c in (self.opt(""), fixture_contract("backend")):
+            self.assertNotIn("--log-opt", staging_args(c))
+            self.assertNotIn("--log-driver", staging_args(c))
+
     def test_a_bad_pids_limit_is_refused(self):
         for bad in ("0", "-1", "15", "32769", '"300"', "300.0", "0.5", "true", "[300]", '""'):
             with self.assertRaisesRegex(ContractError, r"\[deploy\].pids_limit", msg=bad):
@@ -328,7 +347,8 @@ class OptionTest(unittest.TestCase):
         self.assertEqual(args, [
             "docker", "create", "--name", "gmshield-api", "--network", "gmshield-app", "--restart", "unless-stopped",
             "--stop-timeout", "60", "--label", "gmshield.service=api", "--label", f"gmshield.sha={SHA}",
-            "--pids-limit", "1024", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "1024", *LOG_ALLOWANCE,
+            "--read-only", "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--memory", "768m", "--cpus", "1.5", "--cgroup-parent", "containers.slice",
             "--tmpfs", "/tmp", "--tmpfs", "/run/app:size=16m",
             "-v", "gmshield-api-uploads:/data/uploads:rw", "-v", "gmshield-api-seed:/seed:ro",

@@ -17,10 +17,37 @@ Run as roberto in ~/gmshield-ci/runner by the unit gmshield-monitor (deploy/inst
 - `backup.missing`: the backup timer is installed and state/backups/history.jsonl holds no `backup.done` or no
   `restore_test.passed` in the last 26 hours (a timer installed less than 26 hours ago, with no run yet, is not late);
 - `jobs.failing`: 3 or more jobs reached `failed` in the last 60 minutes (`JOBS_SQL`, psql in the postgres
-  container). Postgres unreachable: the line `jobs.unknown`, the check is not judged (`app.down` covers postgres).
+  container). Postgres unreachable: the line `jobs.unknown`, the check is not judged (`app.down` covers postgres);
+- `security.events` (security report F12): the backend's container log of the last 60 minutes
+  (`docker logs --since 60m gmshield-backend`, read again each run: no cursor, no state) holds a watched event. One
+  problem per event, the part is the event's name. `SECURITY_AT_ONCE`: one is enough, and the problem opens and is
+  mailed by the first run that sees it. `SECURITY_LIMITS`: from that many in the window, by the usual rule; fewer is
+  the line `security.seen` only. An event is the parsed `event` field (and `reason`, where the watch names one) of a
+  line that is a JSON object: a name inside another field or in a line that is not JSON counts for nothing. A line or
+  a mail holds the event's name, `count`, `windowMinutes` and `newest` (the newest one's time, or the word `unknown`
+  when no counted line has a readable `timestamp`): never another field of the log, an id or a line of
+  it. The log is read as a stream, a chunk and a line at a time (a line above
+  `LOG_LINE_MAX` bytes is skipped), within `LOGS_TIMEOUT`. A read that fails or runs out of time (Docker slow or
+  down, the container missing) is the line `security.unknown`: the check is not judged and nothing clears, though what
+  was read before still counts. The problem is held: it clears `SECURITY_HOLD` (24 hours) after a run last saw the
+  event in the window, at or above its limit (the time is `seen` in the problem's entry of state.json), with no
+  `.cleared` line meanwhile: an event an outsider can repeat gives its opening mail and the daily reminder at most,
+  never a mail an hour. After the opening mail further occurrences give no mail but that reminder: every 24 h while
+  the event is found, and, when it is not, 24 h after the last mail if it came again since (a later `newest` or a
+  larger `count` than the last mail told), with the last count. The `.cleared` mail holds the last `count` and
+  `newest` too, and means "none seen for 24 hours", not "resolved". Limit: a release replaces the container, so the
+  events its old container logged within the window are no longer seen.
 
-**Alerts.** A problem opens on its second failing run in a row (a single miss is a line only), and is mailed then,
-again every 24 h while it stays open, and once when it clears (`<code>.cleared`). A mail that cannot be sent (the line
+**Alerts.** A problem opens on its second failing run in a row (a single miss is a line only; the `SECURITY_AT_ONCE`
+events open on the first, also while the boot report waits), and is mailed then,
+again every 24 h while its finding is current, and once when it clears (`<code>.cleared`): on the first run without
+its finding, but a held security event 24 hours after it was last seen. A security event's opening mail that could not
+go (the day's cap, a mail refused) is tried on every run, also once the event is no longer found, while the log cannot
+be read and while the boot report waits (then with the last count and
+`note: no longer found at or above its threshold: the last count is shown`), and the problem never clears before it
+went.
+An at-once event seen while the `.cleared` mail of an earlier one is still unsent is a new incident (mailed in that
+run). A mail that cannot be sent (the line
 `alert.not_sent`) is tried again on the next run. At most 20 monitor mails sent a day (UTC; one refused does not
 count): past that, one `monitor.mail_cap` line and no more mails that day. A check not judged for 12 runs in a row
 is the problem `<code>:unjudged`. Three runs in a row that fail mail `monitor.failing` once
@@ -28,12 +55,17 @@ is the problem `<code>:unjudged`. Three runs in a row that fail mail `monitor.fa
 Resenha Gmail sender, to the address in backup.env.
 
 **Boot report.** The first run of a new boot id waits, run after run, for every check to pass, up to 10 minutes after
-the boot (the line `server.starting`; no problem mail meanwhile). It then mails `server.started` with the boot time and
+the boot (the line `server.starting`; no problem mail meanwhile, but the at-once security events and a security
+event's opening mail still owed). It then mails `server.started` with the boot time and
 "N of N parts up", or `server.started_degraded` with the failing codes; that mail counts as the opening mail of every
-problem it names. The very first run after the install records the boot id and reports nothing.
+problem it names. It tells what the checks find at boot: a held security problem whose event is no longer found does
+not make it degraded. The very first run after the install records the boot id and reports nothing.
 
-**State** in state/monitor/: `state.json` (open problems, the day's mail count, the unjudged runs, the boot id) and
-`history.jsonl` (every line, cut back to its last 5,000 lines once it passes about 2 MB). The monitor only reads: it
+**State** in state/monitor/: `state.json` (open problems, the day's mail count, the unjudged runs, the boot id; with a
+security event's problem also `seen`, when a run last found it, `fields`, its last count, window and newest time, and
+`told`, those of its last mail) and
+`history.jsonl` (every line, cut back to its last 5,000 lines once it passes about 2 MB). The run's last line
+(`monitor.ok` or `monitor.problems`) names in `held` the open problems the run did not find. The monitor only reads: it
 restarts nothing. One run at a time (`state/monitor.lock`); no check starts after `CHECKS_BUDGET` seconds and no
 mail after `MAIL_BUDGET`, and the run stops itself at `HARD_LIMIT` (the unit's TimeoutStartSec is just above it, below
 the timer's 5 minutes).
@@ -44,7 +76,9 @@ import contextlib
 import json
 import os
 import re
+import select
 import signal
+import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -80,7 +114,28 @@ JOBS_SQL = (
     " from job where state = 'failed' and updated_at > now() - interval '60 minutes'"
     " group by kind order by kind")
 
-CODES = ("app.down", "unit.down", "disk.full", "cert.expiring", "backup.missing", "jobs.failing")
+
+# security.events (security report F12): what is watched in the backend's log. Each entry: the `event` field, the
+# `reason` field it must carry (None: any), and for SECURITY_LIMITS the count in the window from which it is a
+# finding. One watch per event name: the name is the problem's part.
+SECURITY_CONTAINER = "gmshield-backend"
+SECURITY_WINDOW = 60                       # minutes of log, read again each run
+SECURITY_HOLD = 24 * 3600                  # seconds a security event's problem stays open after a run last saw it
+NOT_FOUND_NOTE = "no longer found at or above its threshold: the last count is shown"   # a held problem's late mail
+SECURITY_AT_ONCE = (                       # facts, not states: one is a finding, opened by the run that sees it
+    ("vault.seal_failed", None),
+    ("vault.integrity_failed", None),
+    ("vault.data_key_failed", None),
+    ("session.ended", "token_reused"),
+    ("audit.append_failed", None))
+SECURITY_LIMITS = (                        # a finding from this many in the window, by the two-run rule
+    ("request.refused", "service.unauthenticated", 3),   # 3, not 1: one or two alone are a line only
+    ("guard.refused", None, 20))
+_WATCHED = {event: reason for event, reason, *_ in (*SECURITY_AT_ONCE, *SECURITY_LIMITS)}
+LOG_CHUNK = 64 * 1024                      # bytes read from docker logs at a time
+LOG_LINE_MAX = 64 * 1024                   # a longer line is skipped (a backend line is a few hundred bytes)
+
+CODES = ("app.down", "unit.down", "disk.full", "cert.expiring", "backup.missing", "jobs.failing", "security.events")
 CONFIRM_RUNS = 2                           # failing runs in a row before a problem opens
 REMIND_SECONDS = 24 * 3600
 MAIL_CAP = 20                              # monitor mails per UTC day
@@ -98,6 +153,7 @@ SYSTEMCTL_TIMEOUT = 20
 DF_TIMEOUT = 10                            # each mount
 OPENSSL_TIMEOUT = 5
 PSQL_TIMEOUT = 30
+LOGS_TIMEOUT = 60                          # the whole read of docker logs --since
 MAX_CERTS = 12
 CHECKS_BUDGET = 100                        # no check starts later
 MAIL_BUDGET = 190                          # no mail starts later
@@ -107,6 +163,8 @@ TIMER_SECONDS = 300
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _KIND = re.compile(r"[a-z][a-z0-9._-]{0,63}")
 _PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+# The backend's `timestamp`: ISO-8601 UTC with 0 to 9 fraction digits (java.time.Instant).
+_STAMP = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?Z")
 
 
 @dataclass
@@ -115,10 +173,21 @@ class Finding:
     code: str
     part: str
     fields: dict = field(default_factory=dict)
+    at_once: bool = False                   # opens on its first run: an event that happened, not a state that may flap
 
     @property
     def key(self) -> str:
         return f"{self.code}:{self.part}"
+
+    @property
+    def held(self) -> bool:
+        return _held(self.code, self.part)
+
+
+def _held(code: str, part: str) -> bool:
+    """A security event's problem (not `unjudged`, and no other check) clears only SECURITY_HOLD after a run last
+    saw the event: one an outsider can repeat must not cost a mail an hour."""
+    return code == "security.events" and part != "unjudged"
 
 
 @dataclass
@@ -148,10 +217,77 @@ class RunTimeout(Exception):
     pass
 
 
+class _Lines:
+    """Cuts chunks into lines for `each`, holding one unfinished line of at most LOG_LINE_MAX bytes."""
+
+    def __init__(self, each: Callable[[bytes], None]):
+        self.each = each
+        self.held = b""                                   # the unfinished line
+        self.dropping = False                             # inside a line that is too long: nothing of it is kept
+
+    def feed(self, chunk: bytes) -> None:
+        pieces = chunk.split(b"\n")
+        if not self.dropping:
+            pieces[0] = self.held + pieces[0]
+        elif len(pieces) > 1:                             # the long line ends in this chunk
+            pieces[0], self.dropping = b"", False
+        else:
+            return
+        self.held = pieces.pop()
+        for piece in pieces:
+            if piece and len(piece) <= LOG_LINE_MAX:
+                self.each(piece)
+        if len(self.held) > LOG_LINE_MAX:
+            self.held, self.dropping = b"", True
+
+    def end(self) -> None:
+        if self.held:                                     # a last line without its line end
+            self.each(self.held)
+        self.held = b""
+
+
+def read_lines(cmd: list[str], each: Callable[[bytes], None], timeout: float) -> int:
+    """Runs `cmd` and hands `each` its output (standard error included) one line at a time; answers its exit status.
+
+    Memory stays bounded whatever the output's size: one chunk of LOG_CHUNK bytes and one unfinished line are held,
+    and a line above LOG_LINE_MAX bytes is dropped unseen. 124: `timeout` passed (the command is killed; the lines
+    before it were handed over). 127: the command could not start.
+    """
+    try:
+        # Both streams: docker logs writes the container's standard error on its own, so a line the backend logged
+        # there would otherwise be missed. Docker's own error text is not JSON and counts for nothing.
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError:
+        return 127
+    deadline = time.monotonic() + timeout
+    fd = p.stdout.fileno()
+    lines = _Lines(each)
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                return 124
+            chunk = os.read(fd, LOG_CHUNK)
+            if not chunk:
+                break
+            lines.feed(chunk)
+        lines.end()
+        return p.wait(timeout=max(1.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return 124
+    finally:                                              # also when the run's hard limit lands here
+        if p.poll() is None:
+            p.kill()
+        p.stdout.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(timeout=5)
+
+
 @dataclass
 class Context:
     s: Settings
     shell: Shell = field(default_factory=Shell)
+    read: Callable[[list[str], Callable[[bytes], None], float], int] = read_lines   # a command's output by the line
     journal: Journal | None = None
     alerts: Alerts | None = None
     out: object = None
@@ -366,6 +502,68 @@ def check_jobs(ctx: Context, survey: Survey) -> None:
             "kinds": ",".join(f"{k}={n}" for k, n in sorted(kinds.items())), "jobIds": ",".join(ids)}))
 
 
+def check_security(ctx: Context, survey: Survey) -> None:
+    """The watched events in the backend's log of the last SECURITY_WINDOW minutes: names, counts and times only."""
+    counts: dict[str, int] = {}
+    newest: dict[str, float] = {}
+
+    def each(line: bytes) -> None:
+        found = watched_event(line)
+        if found is not None:
+            event, at = found
+            counts[event] = counts.get(event, 0) + 1
+            if at is not None:
+                newest[event] = max(at, newest.get(event, at))
+
+    rc = ctx.read(["docker", "logs", "--since", f"{SECURITY_WINDOW}m", SECURITY_CONTAINER], each, LOGS_TIMEOUT)
+    if rc != 0:                                           # not judged: never "no event", and nothing clears
+        survey.unknown.add("security.events")
+        ctx.journal.line("security.unknown", exit=rc,
+                         reason="the log read ran out of time" if rc == 124 else "docker logs failed")
+    limits = [(event, 1, True) for event, _ in SECURITY_AT_ONCE] + [(e, n, False) for e, _, n in SECURITY_LIMITS]
+    for event, limit, at_once in limits:
+        if event not in counts:
+            continue
+        fields = {"count": counts[event], "windowMinutes": SECURITY_WINDOW,
+                  "newest": _iso(newest[event]) if event in newest else "unknown"}
+        if counts[event] >= limit:
+            survey.findings.append(Finding("security.events", event, fields, at_once=at_once))
+        else:
+            ctx.journal.line("security.seen", part=event, **fields)
+
+
+def watched_event(line: bytes) -> tuple[str, float | None] | None:
+    """The watched event a log line is, with its time when it has one; None for any other line.
+
+    Only a line that is one JSON object counts, by its parsed `event` field and, where the watch names one, its
+    `reason`: never by text found somewhere in the line.
+    """
+    line = line.strip()
+    if not line.startswith(b"{"):
+        return None
+    try:
+        record = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):                  # not UTF-8, not JSON, or nested without end
+        return None
+    event = record.get("event") if isinstance(record, dict) else None
+    if not isinstance(event, str) or event not in _WATCHED:
+        return None
+    if _WATCHED[event] is not None and record.get("reason") != _WATCHED[event]:
+        return None
+    return event, _stamp(record.get("timestamp"))
+
+
+def _stamp(value: object) -> float | None:
+    """A log line's `timestamp` as epoch seconds; None when it is not one (nothing of it is ever printed)."""
+    m = _STAMP.fullmatch(value) if isinstance(value, str) else None
+    if m is None:
+        return None
+    try:
+        return datetime(*(int(g) for g in m.groups()), tzinfo=timezone.utc).timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
 def _part(value: str) -> str:
     """A unit state or a folder name as it may appear in a line: plain characters only."""
     return value if _PART.fullmatch(value) else ""
@@ -382,7 +580,8 @@ def survey_all(ctx: Context) -> Survey:
              ("disk.full", lambda: check_disks(ctx, survey)),
              ("cert.expiring", lambda: check_certs(ctx, survey)),
              ("backup.missing", lambda: check_backups(ctx, survey, backup_installed)),
-             ("jobs.failing", lambda: check_jobs(ctx, survey)))
+             ("jobs.failing", lambda: check_jobs(ctx, survey)),
+             ("security.events", lambda: check_security(ctx, survey)))
     for code, step in steps:
         if ctx.elapsed > CHECKS_BUDGET:
             survey.unknown.add(code)
@@ -496,7 +695,10 @@ def _check_once(ctx: Context, state: dict) -> int:
     hold = _boot(ctx, state, survey, now)
     if not ctx.dry_run:                                   # a dry run is the checks only
         _problems(ctx, state, survey, now, hold)
-    extra = {**({"unknown": sorted(survey.unknown)} if survey.unknown else {}),
+    found = {f.key for f in survey.findings}
+    held = sorted(k for k, p in state["problems"].items() if p.get("open") and k not in found)
+    extra = {**({"held": held} if held else {}),          # open, and not found by this run: names only
+             **({"unknown": sorted(survey.unknown)} if survey.unknown else {}),
              **({"skipped": dict(survey.skipped)} if survey.skipped else {})}
     if survey.findings:
         ctx.journal.line("monitor.problems", codes=sorted({f.key for f in survey.findings}),
@@ -521,7 +723,8 @@ def _unjudged(state: dict, survey: Survey) -> None:
 
 
 def _boot(ctx: Context, state: dict, survey: Survey, now: float) -> bool:
-    """The boot report. True while it waits (no problem opens or mails meanwhile). Not part of a dry run."""
+    """The boot report. True while it waits: no problem opens or mails meanwhile, but the at-once security events,
+    which are mailed by the run that sees them. Not part of a dry run."""
     boot_id = _read(ctx.proc / "sys" / "kernel" / "random" / "boot_id")
     uptime_text = _read(ctx.proc / "uptime")
     if ctx.dry_run or not boot_id or not uptime_text:
@@ -562,6 +765,7 @@ def _boot(ctx: Context, state: dict, survey: Survey, now: float) -> bool:
             p = state["problems"].setdefault(f.key, {"code": f.code, "part": f.part, "since": now,
                                                      "streak": CONFIRM_RUNS - 1, "opened": now})
             p["open"], p["mailed"] = True, now
+            p.pop("cleared", None)                        # back, and named by the report: the problem it was
             if p.get("opened") is None:
                 p["opened"] = now
     return False
@@ -570,14 +774,22 @@ def _boot(ctx: Context, state: dict, survey: Survey, now: float) -> bool:
 def _problems(ctx: Context, state: dict, survey: Survey, now: float, hold: bool) -> None:
     problems: dict = state["problems"]
     current = {f.key: f for f in survey.findings}
+
+    def new(f: Finding) -> dict:
+        return {"code": f.code, "part": f.part, "since": now, "streak": 0, "open": False, "opened": None,
+                "mailed": None}
+
     for key, f in current.items():
-        p = problems.setdefault(key, {"code": f.code, "part": f.part, "since": now, "streak": 0, "open": False,
-                                      "opened": None, "mailed": None})
+        p = problems.setdefault(key, new(f))
+        if f.at_once and p.get("cleared") is not None and p["mailed"] is not None:
+            p = problems[key] = new(f)                    # the mailed one had ended: this event is a new incident
+        if f.held:                                        # when it was last seen, and what a late opening mail needs
+            p["seen"], p["fields"] = now, dict(f.fields)
         p["streak"] += 1
         p.pop("cleared", None)                            # back before its clear mail went: open as before
-        if hold:
+        if hold and not f.at_once:
             continue
-        if not p["open"] and p["streak"] >= CONFIRM_RUNS:
+        if not p["open"] and (f.at_once or p["streak"] >= CONFIRM_RUNS):
             p["open"], p["opened"] = True, now
         if not p["open"]:
             continue
@@ -588,8 +800,16 @@ def _problems(ctx: Context, state: dict, survey: Survey, now: float, hold: bool)
             reminder = {"since": _iso(p["since"]), "openHours": int((now - p["since"]) // 3600), "note": "still open"}
             if _mail(ctx, state, f.code, f.part, {**reminder, **f.fields}):
                 p["mailed"] = now
+        if f.held and p["mailed"] == now:                 # mailed by this run (or its boot report): what was told
+            p["told"] = dict(f.fields)
     for key in [k for k in problems if k not in current]:
         p = problems[key]
+        held = _held(p["code"], p["part"]) and p["open"] and p.get("cleared") is None
+        if held and p["mailed"] is None:
+            # Its opening mail never went: tried on every run, also while the check is not judged or the boot report
+            # waits, and the problem never clears before it went.
+            _late_mail(ctx, state, p, now, {"note": NOT_FOUND_NOTE})
+            continue
         if p["code"] in survey.unknown:
             continue                                      # not judged this run: kept as it is
         if p["code"] == "app.down" and "app.down:docker" in current:
@@ -599,12 +819,34 @@ def _problems(ctx: Context, state: dict, survey: Survey, now: float, hold: bool)
             continue
         if hold:
             continue
+        # Held: open, with no .cleared line, until SECURITY_HOLD after it was last seen. Every path that makes a held
+        # entry sets `seen` in the same run; the fallback to `since` is defensive only.
+        if held and now - p.get("seen", p["since"]) < SECURITY_HOLD:
+            if now - p["mailed"] >= REMIND_SECONDS and _seen_again(p):       # the daily reminder, once it is due
+                _late_mail(ctx, state, p, now, {"openHours": int((now - p["since"]) // 3600),
+                                                "note": f"seen again since the last mail; {NOT_FOUND_NOTE}"})
+            continue
         if p.get("cleared") is None:
             p["cleared"] = now
             ctx.journal.line(f"{p['code']}.cleared", part=p["part"], openHours=int((now - p["since"]) // 3600))
+        last = {k: v for k, v in p.get("fields", {}).items() if k in ("count", "newest")}   # a held problem's
         if p["mailed"] is None or _mail(ctx, state, f"{p['code']}.cleared", p["part"],
-                                        {"since": _iso(p["since"]), "cleared": _iso(p["cleared"])}):
+                                        {"since": _iso(p["since"]), "cleared": _iso(p["cleared"]), **last}):
             del problems[key]
+
+
+def _late_mail(ctx: Context, state: dict, p: dict, now: float, extra: dict) -> None:
+    """A held problem's mail on a run that does not find its event: the last fields seen, kept in its entry."""
+    fields = p.get("fields", {})
+    if _mail(ctx, state, p["code"], p["part"], {"since": _iso(p["since"]), **extra, **fields}):
+        p["mailed"], p["told"] = now, dict(fields)
+
+
+def _seen_again(p: dict) -> bool:
+    """Whether a held problem's event came again after its last mail: a later newest one, or more of them. The time
+    last seen cannot tell: one event stays in the window, and is seen, for an hour of runs."""
+    last, told = p.get("fields", {}), p.get("told", {})
+    return last.get("newest") != told.get("newest") or last.get("count", 0) > told.get("count", 0)
 
 
 # ------------------------------------------------------------------ entry point

@@ -1,4 +1,5 @@
-"""The monitor (Story 10.7) against fakes of docker, systemctl, findmnt, df, openssl, psql and SMTP.
+"""The monitor (Story 10.7; security report F12) against fakes of docker, systemctl, findmnt, df, openssl, psql and
+SMTP.
 
 `FakeHost` plays every command the monitor runs and records them, so the tests also check what never happens: a
 restart, a secret on a command line, an address or a home folder in a line. The clock is the test's; /proc and
@@ -8,8 +9,11 @@ import contextlib
 import io
 import json
 import os
+import signal
+import sys
 import tempfile
 import time
+import tracemalloc
 import unittest
 from unittest import mock
 from datetime import datetime, timezone
@@ -30,6 +34,29 @@ PIPELINE_JOBS_SQL = (
     " group by kind order by kind")
 JOB_IDS = [f"0f000000-0000-4000-8000-00000000000{i}" for i in range(1, 5)]
 
+# The watched events as GMshield-backend logs them (develop 6ef6f74, JsonLineLogFormatter): level, unit, then the
+# call's key-values. Every value that is not the event or its watched reason holds MARK, so tearDown proves that none
+# reaches a line or a mail.
+MARK = "logvalue"
+OWNER, ROW, SESSION = f"{MARK}-owner", f"{MARK}-row", f"{MARK}-session"
+BACKEND_EVENTS = {
+    "vault.seal_failed": ("WARN", "vault.service", {"entity": f"{MARK}-account", "rowId": ROW}),
+    "vault.integrity_failed": ("WARN", "vault.service", {"entity": f"{MARK}-passage", "field": f"{MARK}-text",
+                                                         "rowId": ROW, "ownerId": OWNER}),
+    "vault.data_key_failed": ("WARN", "vault.service", {"ownerId": OWNER, "keyVersion": 1}),
+    "session.ended": ("WARN", "accounts.service", {"accountId": OWNER, "sessionId": SESSION,
+                                                   "reason": "token_reused"}),
+    "audit.append_failed": ("ERROR", "accounts.service", {
+        "accountId": OWNER, "action": "session.token_reused", "sessionId": SESSION, "reusedToken": "previous",
+        "errorType": f"org.springframework.dao.{MARK}Exception", "errorAt": f"io.github.gmshield.{MARK}.append:88",
+        "errorCauses": [f"org.postgresql.util.{MARK}Exception"]}),
+    "request.refused": ("INFO", "shared.web", {"reason": "service.unauthenticated"}),
+    "guard.refused": ("INFO", "accounts.service", {"kind": f"{MARK}-sign_in", "retryAfterSeconds": 37}),
+}
+AT_ONCE = ("vault.seal_failed", "vault.integrity_failed", "vault.data_key_failed", "session.ended",
+           "audit.append_failed")
+SECURITY_KEYS = {"time", "event", "part", "count", "windowMinutes", "newest"}
+
 
 class FakeHost(backups.Shell):
     """roberto-server as the monitor sees it: everything up and well until a test changes it."""
@@ -47,6 +74,17 @@ class FakeHost(backups.Shell):
         self.certs: dict[str, object] = {}         # file path -> days left, or "unreadable"
         self.psql_rc = 0
         self.failed_jobs: list[tuple[str, str]] = []   # (kind, id), newest first
+        self.log: list[bytes] = []                 # the backend's log of the last 60 minutes, as docker logs gives it
+        self.logs_rc = 0
+
+    def read(self, cmd, each, timeout):
+        """The monitor's bounded reader: `docker logs --since 60m gmshield-backend`, line by line."""
+        self.calls.append(list(cmd))
+        assert cmd == ["docker", "logs", "--since", "60m", "gmshield-backend"], cmd
+        assert timeout == monitor.LOGS_TIMEOUT
+        for line in self.log:
+            each(line)
+        return self.logs_rc
 
     def run(self, cmd, *, env=None, input=None, timeout=600):
         self.calls.append(list(cmd))
@@ -138,8 +176,8 @@ class MonitorTest(unittest.TestCase):
         journal = alerts.Journal(self.s.state_dir, self.out, folder="monitor", history=not dry_run)
         mails = alerts.Alerts(self.s.secrets_dir, journal, smtp_factory=smtp or self.smtp, unit="gmshield-monitor",
                               doc="Monitoring and alerts", label="part")
-        return monitor.Context(self.s, shell=self.host, journal=journal, alerts=mails, dry_run=dry_run,
-                               units_dir=self.units_dir, proc=self.proc, clock=self.clock)
+        return monitor.Context(self.s, shell=self.host, read=self.host.read, journal=journal, alerts=mails,
+                               dry_run=dry_run, units_dir=self.units_dir, proc=self.proc, clock=self.clock)
 
     def once(self, **kw) -> list[dict]:
         """One run; answers its lines."""
@@ -157,6 +195,17 @@ class MonitorTest(unittest.TestCase):
 
     def subjects(self) -> list[str]:
         return [m["Subject"] for _, m in FakeSMTP.sent]
+
+    def logged(self, name: str, /, minutes_ago: float = 2, **changed) -> bytes:
+        """One line of the backend's log, in its real format, written `minutes_ago`; `changed` replaces fields."""
+        level, unit, fields = BACKEND_EVENTS.get(name, ("INFO", "shared.web", {}))
+        at = datetime.fromtimestamp(self.clock.now - minutes_ago * 60, timezone.utc)
+        line = {"timestamp": at.strftime("%Y-%m-%dT%H:%M:%S.024681916Z"), "level": level,
+                "traceId": f"{MARK}-trace", "unit": unit, "event": name, **fields, **changed}
+        return json.dumps(line, separators=(",", ":")).encode()
+
+    def security_lines(self, lines: list[dict]) -> list[dict]:
+        return [{k: v for k, v in l.items() if k != "time"} for l in lines if l["event"] == "security.events"]
 
     def install_backup_timer(self, age_hours: float = 72):
         f = self.units_dir / monitor.BACKUP_TIMER
@@ -177,7 +226,7 @@ class MonitorTest(unittest.TestCase):
         if history.exists():
             printed += history.read_text()
         mails = "".join(m.get_content() for _, m in FakeSMTP.sent)
-        for value in ("SECRET", APP_PASSWORD, APP_PASSWORD.replace(" ", ""), ALERT_TO, str(self.home)):
+        for value in ("SECRET", MARK, APP_PASSWORD, APP_PASSWORD.replace(" ", ""), ALERT_TO, str(self.home)):
             self.assertNotIn(value, printed)
             self.assertNotIn(value, mails)
         for cmd in self.host.calls:
@@ -574,7 +623,8 @@ class MonitorTest(unittest.TestCase):
 
         checks = {l["check"]: l["status"] for l in lines if l["event"] == "check"}
         self.assertEqual(checks, {"app.down": "ok", "unit.down": "failing", "disk.full": "ok",
-                                  "cert.expiring": "ok", "backup.missing": "skipped", "jobs.failing": "ok"})
+                                  "cert.expiring": "ok", "backup.missing": "skipped", "jobs.failing": "ok",
+                                  "security.events": "ok"})
         self.assertEqual(FakeSMTP.sent, [])
         self.assertFalse((self.home / "state" / "monitor").exists())
 
@@ -819,13 +869,989 @@ class MonitorTest(unittest.TestCase):
             self.once()
         self.assertEqual(self.subjects(), ["GMshield unit.down: ollama", "GMshield unit.down.cleared: ollama"])
 
+    # ---------------------------------------------------------------- security.events (security report F12)
+
+    def test_the_watched_events_and_their_thresholds_are_the_ones_of_f12(self):
+        self.assertEqual(monitor.SECURITY_AT_ONCE, (
+            ("vault.seal_failed", None), ("vault.integrity_failed", None), ("vault.data_key_failed", None),
+            ("session.ended", "token_reused"), ("audit.append_failed", None)))
+        self.assertEqual(monitor.SECURITY_LIMITS, (("request.refused", "service.unauthenticated", 3),
+                                                   ("guard.refused", None, 20)))
+        self.assertEqual((monitor.SECURITY_WINDOW, monitor.SECURITY_CONTAINER), (60, "gmshield-backend"))
+        self.assertEqual(monitor.CODES[-1], "security.events")
+        names = [w[0] for w in (*monitor.SECURITY_AT_ONCE, *monitor.SECURITY_LIMITS)]
+        self.assertEqual(len(set(names)), len(names))        # the name is the problem's part: one watch per name
+        self.assertEqual(set(names), set(BACKEND_EVENTS))
+
+    def test_a_quiet_log_passes_and_is_only_read(self):
+        self.settled()
+        self.host.log = [
+            b'{"timestamp":"2026-12-05T06:15:01.024681916Z","level":"INFO","traceId":"4bf92f3577b34da6a3ce929d0e0e4736"'
+            b',"unit":"shared.web","event":"request.completed","method":"PUT","route":"/internal/v1/index-recipe",'
+            b'"status":204,"durationMs":1}',
+            self.logged("session.ended", reason="sign_out"),             # the same events, another reason
+            self.logged("session.ended", reason="idle_timeout"),
+            self.logged("request.refused", reason="origin.mismatch"),
+            self.logged("request.refused", reason=None)]
+        self.host.calls.clear()
+
+        lines = self.once()
+
+        self.assertEqual([l["event"] for l in lines], ["monitor.ok"])
+        self.assertEqual(FakeSMTP.sent, [])
+        self.assertEqual([c for c in self.host.calls if c[:2] == ["docker", "logs"]],
+                         [["docker", "logs", "--since", "60m", "gmshield-backend"]])
+        self.assertEqual(self.host.calls[-1], ["docker", "logs", "--since", "60m", "gmshield-backend"])   # run last
+
+    def test_one_integrity_failure_is_mailed_by_the_run_that_sees_it(self):
+        self.settled()
+        self.host.log = [self.logged("request.completed"), self.logged("vault.integrity_failed", minutes_ago=3)]
+
+        lines = self.once()
+
+        self.assertEqual(self.security_lines(lines), [
+            {"event": "security.events", "part": "vault.integrity_failed", "count": 1, "windowMinutes": 60,
+             "newest": "2026-12-04T11:57:00Z"}])
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.integrity_failed"])   # no second run
+        body = FakeSMTP.sent[0][1].get_content()
+        for row in ("part: vault.integrity_failed", "count: 1", "windowMinutes: 60", "newest: 2026-12-04T11:57:00Z",
+                    "since: 2026-12-04T12:00:00Z"):
+            self.assertIn(row + "\n", body)
+        problem = self.state()["problems"]["security.events:vault.integrity_failed"]
+        self.assertEqual((problem["open"], problem["opened"], problem["mailed"]), (True, T0, T0))
+
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)              # still in the window: open, not mailed again
+
+    def test_each_at_once_event_in_its_real_format_opens_on_the_first_run_and_clears_a_day_after_it_was_last_seen(self):
+        self.settled()
+        for event in AT_ONCE:
+            with self.subTest(event=event):
+                FakeSMTP.sent = []
+                self.host.log = [self.logged(event), self.logged(event, minutes_ago=30)]
+                self.later(5)
+                lines = self.once()
+                self.assertEqual([(l["part"], l["count"]) for l in self.security_lines(lines)], [(event, 2)])
+                self.assertEqual(self.subjects(), [f"GMshield security.events: {event}"])
+
+                self.host.log = [self.logged("request.completed")]       # its last one is older than 60 minutes
+                self.later(61)
+                self.assertEqual([l["event"] for l in self.once()], ["monitor.ok"])
+                self.assertEqual(len(FakeSMTP.sent), 1)                  # held: still open, no line, no mail
+
+                self.later(24 * 60 - 61)                                 # 24 hours after the run that last saw it
+                lines = self.once()
+                self.assertEqual(self.subjects(), [f"GMshield security.events: {event}",
+                                                   f"GMshield security.events.cleared: {event}"])
+                self.assertIn(("security.events.cleared", event), [(l["event"], l.get("part")) for l in lines])
+                self.assertEqual(self.state()["problems"], {})
+
+    def test_an_at_once_mail_refused_is_tried_again_on_the_next_run(self):
+        class Refusing(FakeSMTP):
+            def login(self, user, password):
+                raise alerts.smtplib.SMTPAuthenticationError(535, b"no")
+
+        self.settled()
+        self.host.log = [self.logged("vault.seal_failed")]
+        lines = self.once(smtp=Refusing)
+        self.assertEqual([l["alert"] for l in lines if l["event"] == "alert.not_sent"], ["security.events"])
+        self.assertEqual(FakeSMTP.sent, [])
+
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.seal_failed"])
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)
+
+    def test_two_refused_service_credentials_are_a_line_only(self):
+        self.settled()
+        self.host.log = [self.logged("request.refused", minutes_ago=m) for m in (40, 7)]
+
+        for _ in range(3):
+            self.later(5)
+            lines = self.once()
+
+        self.assertEqual([{k: v for k, v in l.items() if k != "time"} for l in lines], [
+            {"event": "security.seen", "part": "request.refused", "count": 2, "windowMinutes": 60,
+             "newest": "2026-12-04T11:53:00Z"},
+            {"event": "monitor.ok", "parts": 12, "skipped": {"backup.missing": "timer not installed"}}])
+        self.assertEqual(FakeSMTP.sent, [])
+        self.assertEqual(self.state()["problems"], {})
+
+    def test_three_refused_service_credentials_open_on_the_second_run_and_clear_a_day_after_the_last_three(self):
+        self.settled()
+        self.host.log = [self.logged("request.refused", minutes_ago=m) for m in (9, 6, 3)]
+
+        lines = self.once()
+        self.assertEqual([(l["part"], l["count"]) for l in self.security_lines(lines)], [("request.refused", 3)])
+        self.assertEqual(FakeSMTP.sent, [])                  # the usual rule: a first run is a line only
+
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: request.refused"])
+        self.assertIn("count: 3\n", FakeSMTP.sent[0][1].get_content())
+        seen = self.clock.now
+
+        self.host.log = self.host.log[:2]                    # one left the window: below the threshold
+        self.later(5)
+        lines = self.once()
+        self.assertEqual([l["event"] for l in lines], ["security.seen", "monitor.ok"])     # held: no .cleared line
+        self.assertEqual(self.state()["problems"]["security.events:request.refused"]["seen"], seen)
+
+        self.host.log = []
+        self.clock.now = seen + monitor.SECURITY_HOLD - 300
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)
+        self.later(5)                                        # 24 hours after a run last saw three
+        self.once()
+        self.assertEqual(self.subjects()[1:], ["GMshield security.events.cleared: request.refused"])
+        self.assertEqual(self.state()["problems"], {})
+
+    def test_three_refusals_in_one_run_only_are_a_single_miss(self):
+        self.settled()
+        self.host.log = [self.logged("request.refused")] * 3
+        self.once()
+        self.host.log = []
+        self.later(5)
+        lines = self.once()
+
+        self.assertEqual([l["event"] for l in lines], ["monitor.ok"])
+        self.assertEqual(FakeSMTP.sent, [])
+
+    def test_callers_made_to_wait_count_from_twenty(self):
+        self.settled()
+        self.host.log = [self.logged("guard.refused", kind=f"{MARK}-mail_day", level="WARN")] * 19
+        for _ in range(2):
+            self.later(5)
+            lines = self.once()
+        self.assertEqual([(l["event"], l["part"], l["count"]) for l in lines[:-1]],
+                         [("security.seen", "guard.refused", 19)])
+        self.assertEqual(FakeSMTP.sent, [])
+
+        self.host.log.append(self.logged("guard.refused"))
+        for _ in range(2):
+            self.later(5)
+            self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: guard.refused"])
+        self.assertIn("count: 20\n", FakeSMTP.sent[0][1].get_content())
+
+    def test_at_once_and_threshold_events_in_one_log_each_follow_their_rule_as_one_problem_per_event(self):
+        self.settled()
+        self.host.log = [self.logged("request.refused")] * 4 + [self.logged("session.ended"),
+                                                               self.logged("vault.data_key_failed")]
+
+        lines = self.once()
+        self.assertEqual([l["part"] for l in self.security_lines(lines)],
+                         ["vault.data_key_failed", "session.ended", "request.refused"])
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.data_key_failed",
+                                           "GMshield security.events: session.ended"])
+        self.assertEqual([l for l in lines if l["event"] == "monitor.problems"][0]["codes"], [
+            "security.events:request.refused", "security.events:session.ended",
+            "security.events:vault.data_key_failed"])
+
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects()[2:], ["GMshield security.events: request.refused"])
+
+    def test_an_open_security_problem_is_reminded_each_day_while_events_keep_coming(self):
+        self.settled()
+        self.host.log = [self.logged("vault.seal_failed")]
+        self.once()
+        self.later(24 * 60 - 5)
+        self.host.log = [self.logged("vault.seal_failed")] * 3
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)
+
+        self.later(5)
+        self.host.log = [self.logged("vault.seal_failed")] * 3
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.seal_failed"] * 2)
+        body = FakeSMTP.sent[1][1].get_content()
+        self.assertIn("note: still open\n", body)
+        self.assertIn("count: 3\n", body)
+
+    def test_security_mails_count_towards_the_days_cap(self):
+        self.settled()
+        state_file = self.home / "state" / "monitor" / "state.json"
+        state = json.loads(state_file.read_text())
+        state["mails"] = {"day": "2026-12-04", "count": 20, "capped": False}
+        state_file.write_text(json.dumps(state))
+        self.host.log = [self.logged("vault.integrity_failed")]
+
+        lines = self.once()
+
+        self.assertEqual(FakeSMTP.sent, [])
+        self.assertIn("monitor.mail_cap", [l["event"] for l in lines])
+        self.clock.now = datetime(2026, 12, 5, 0, 1, tzinfo=timezone.utc).timestamp()
+        self.host.log = [self.logged("vault.integrity_failed")]
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.integrity_failed"])
+
+    def cap_reached(self):
+        state_file = self.home / "state" / "monitor" / "state.json"
+        state = json.loads(state_file.read_text())
+        state["mails"] = {"day": "2026-12-04", "count": monitor.MAIL_CAP, "capped": False}
+        state_file.write_text(json.dumps(state))
+
+    def test_an_opening_mail_that_never_went_is_tried_again_after_the_event_left_the_window(self):
+        self.settled()
+        self.cap_reached()
+        self.host.log = [self.logged("vault.integrity_failed", minutes_ago=3)]
+        self.once()
+        self.assertEqual(FakeSMTP.sent, [])                  # the day's cap: seen, open, not mailed
+        self.later(20)                                       # a second run under the cap sees two more
+        self.host.log += [self.logged("vault.integrity_failed", minutes_ago=m) for m in (9, 4)]
+        self.once()
+        seen = self.clock.now
+
+        self.host.log = []                                   # the events left the window, the cap still holds
+        self.later(61)
+        self.once()
+        self.assertEqual(FakeSMTP.sent, [])
+        owed = self.state()["problems"]["security.events:vault.integrity_failed"]
+        self.assertEqual((owed["open"], owed["mailed"], owed["seen"]), (True, None, seen))
+        self.assertEqual(owed["fields"], {"count": 3, "windowMinutes": 60, "newest": "2026-12-04T12:16:00Z"})
+
+        self.clock.now = datetime(2026, 12, 5, 0, 1, tzinfo=timezone.utc).timestamp()    # a new day: the cap is back
+        lines = self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.integrity_failed"])
+        body = FakeSMTP.sent[0][1].get_content()
+        for row in ("count: 3", "windowMinutes: 60", "newest: 2026-12-04T12:16:00Z", "since: 2026-12-04T12:00:00Z",
+                    "note: no longer found at or above its threshold: the last count is shown"):
+            self.assertIn(row + "\n", body)                  # the last run's count and time, not the first's
+        self.assertEqual([l["event"] for l in lines], ["alert.sent", "monitor.ok"])
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)              # told once; open until its 24 hours end
+
+        self.clock.now = seen + monitor.SECURITY_HOLD
+        self.once()
+        self.assertEqual(self.subjects()[1:], ["GMshield security.events.cleared: vault.integrity_failed"])
+        self.assertEqual(self.state()["problems"], {})
+
+    def test_a_late_opening_mail_of_a_threshold_event_says_what_is_true_while_some_are_still_in_the_window(self):
+        self.settled()
+        self.cap_reached()
+        self.host.log = [self.logged("request.refused", minutes_ago=m) for m in (50, 6, 3)]
+        self.once()
+        self.later(5)
+        self.once()                                          # open, the opening mail held back by the cap
+        self.host.log = self.host.log[1:]                    # two are still in the window: below the threshold
+        self.clock.now = datetime(2026, 12, 5, 0, 1, tzinfo=timezone.utc).timestamp()
+
+        lines = self.once()
+
+        self.assertEqual([l["event"] for l in lines], ["security.seen", "alert.sent", "monitor.ok"])
+        body = FakeSMTP.sent[0][1].get_content()
+        self.assertIn("count: 3\n", body)
+        self.assertIn("note: no longer found at or above its threshold: the last count is shown\n", body)
+        self.assertNotIn("left the window", body)
+
+    def test_an_opening_mail_still_owed_goes_while_the_log_cannot_be_read(self):
+        class Refusing(FakeSMTP):
+            def login(self, user, password):
+                raise alerts.smtplib.SMTPAuthenticationError(535, b"no")
+
+        self.settled()
+        self.host.log = [self.logged("vault.integrity_failed")]
+        self.once(smtp=Refusing)
+        self.host.log, self.host.logs_rc = [], 1             # the backend's container is gone: not judged
+
+        self.later(5)
+        lines = self.once()
+
+        self.assertEqual([l["event"] for l in lines], ["security.unknown", "alert.sent", "monitor.ok"])
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.integrity_failed"])
+        self.assertIn("count: 1\n", FakeSMTP.sent[0][1].get_content())
+        self.clock.now = T0 + monitor.SECURITY_HOLD + 300    # nothing clears while the check is not judged
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)
+        self.assertTrue(self.state()["problems"]["security.events:vault.integrity_failed"]["open"])
+
+    def test_an_opening_mail_still_owed_goes_while_the_boot_report_waits(self):
+        class Refusing(FakeSMTP):
+            def login(self, user, password):
+                raise alerts.smtplib.SMTPAuthenticationError(535, b"no")
+
+        self.settled()
+        self.host.log = [self.logged("session.ended")]
+        self.once(smtp=Refusing)
+        self.host.log = []
+        self.boot("boot-2", uptime=125)
+        self.host.units["ollama"] = "failed"                 # a part still down: the report waits
+
+        self.later(65)
+        lines = self.once()
+
+        self.assertEqual([l["event"] for l in lines],
+                         ["unit.down", "server.starting", "alert.sent", "monitor.problems"])
+        self.assertEqual(self.subjects(), ["GMshield security.events: session.ended"])
+        self.clock.now = T0 + monitor.SECURITY_HOLD          # its 24 hours end during a boot wait: nothing clears
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)
+        self.assertTrue(self.state()["problems"]["security.events:session.ended"]["open"])
+
+    def test_a_security_problem_never_clears_before_its_opening_mail_went(self):
+        class Refusing(FakeSMTP):
+            def login(self, user, password):
+                raise alerts.smtplib.SMTPAuthenticationError(535, b"no")
+
+        self.settled()
+        self.host.log = [self.logged("vault.seal_failed")]
+        self.once(smtp=Refusing)
+        self.host.log = []
+        self.later(25 * 60)                                  # past its 24 hours, the mail still refused
+        lines = self.once(smtp=Refusing)
+        self.assertEqual([l["event"] for l in lines], ["alert.not_sent", "monitor.ok"])
+        self.assertTrue(self.state()["problems"]["security.events:vault.seal_failed"]["open"])
+
+        self.later(5)
+        self.once()                                          # the opening mail goes: the fact is told
+        self.later(5)
+        self.once()                                          # then, its 24 hours long past, it clears
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.seal_failed",
+                                           "GMshield security.events.cleared: vault.seal_failed"])
+        self.assertEqual(self.state()["problems"], {})
+
+    def test_an_ordinary_problem_never_mailed_is_dropped_without_a_mail_when_it_clears(self):
+        self.settled()
+        self.cap_reached()
+        self.host.units["ollama"] = "failed"
+        self.host.logs_rc = 1
+        self.once()
+        self.later(5)
+        self.once()
+        state = self.state()
+        self.assertEqual({k: (p["open"], p["mailed"]) for k, p in state["problems"].items()},
+                         {"unit.down:ollama": (True, None)})
+        self.assertNotIn("seen", state["problems"]["unit.down:ollama"])
+        # `unjudged` is the check's own state, not an event: never held.
+        state["problems"]["security.events:unjudged"] = {
+            "code": "security.events", "part": "unjudged", "since": T0, "streak": 2, "open": True, "opened": T0,
+            "mailed": None}
+        (self.home / "state" / "monitor" / "state.json").write_text(json.dumps(state))
+
+        self.host.units["ollama"] = "active"                 # states that repaired themselves: nothing to tell
+        self.host.logs_rc = 0
+        self.later(5)
+        lines = self.once()
+        self.assertEqual(self.state()["problems"], {})
+        self.assertEqual(sorted(l["event"] for l in lines if l["event"].endswith(".cleared")),
+                         ["security.events.cleared", "unit.down.cleared"])
+
+        self.clock.now = datetime(2026, 12, 5, 0, 1, tzinfo=timezone.utc).timestamp()
+        self.once()
+        self.assertEqual(FakeSMTP.sent, [])
+
+    def test_a_security_problem_with_no_time_last_seen_is_held_from_when_it_began(self):
+        """Defensive only: every path that makes such an entry sets `seen` in the same run."""
+        self.settled()
+        state = self.state()
+        state["problems"]["security.events:session.ended"] = {      # no `seen`: no code writes one like this
+            "code": "security.events", "part": "session.ended", "since": T0 - 23 * 3600, "streak": 1, "open": True,
+            "opened": T0 - 23 * 3600, "mailed": T0 - 23 * 3600}
+        (self.home / "state" / "monitor" / "state.json").write_text(json.dumps(state))
+
+        self.assertEqual([l["event"] for l in self.once()], ["monitor.ok"])     # 23 hours after it began: held
+        self.assertEqual(FakeSMTP.sent, [])
+        self.later(55)
+        self.once()
+        self.assertEqual(FakeSMTP.sent, [])
+        self.later(5)                                        # 24 hours after it began
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events.cleared: session.ended"])
+        self.assertEqual(self.state()["problems"], {})
+
+    def test_an_at_once_event_after_one_that_cleared_unmailed_is_a_new_incident(self):
+        class Refusing(FakeSMTP):
+            def login(self, user, password):
+                raise alerts.smtplib.SMTPAuthenticationError(535, b"no")
+
+        self.settled()
+        self.host.log = [self.logged("vault.seal_failed")]
+        self.once()
+        self.host.log = []
+        self.later(24 * 60)
+        self.once(smtp=Refusing)                             # its 24 hours ended: cleared, the .cleared mail refused
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.seal_failed"])
+        self.assertIn("cleared", self.state()["problems"]["security.events:vault.seal_failed"])
+
+        self.later(5)
+        self.host.log = [self.logged("vault.seal_failed")] * 2
+        self.once()
+
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.seal_failed"] * 2)
+        body = FakeSMTP.sent[1][1].get_content()
+        self.assertIn("since: 2026-12-05T12:05:00Z\n", body)
+        self.assertIn("count: 2\n", body)
+        self.assertNotIn("still open", body)                 # an opening mail, not the old problem's reminder
+        new = self.state()["problems"]["security.events:vault.seal_failed"]
+        self.assertEqual((new["since"], new["opened"], new["mailed"], new["seen"], new["streak"]),
+                         (self.clock.now,) * 4 + (1,))
+        self.assertNotIn("cleared", new)
+
+    def test_another_problem_back_before_its_cleared_mail_went_is_open_as_before(self):
+        class Refusing(FakeSMTP):
+            def login(self, user, password):
+                raise alerts.smtplib.SMTPAuthenticationError(535, b"no")
+
+        self.settled()
+        self.host.log = [self.logged("request.refused")] * 3
+        self.once()
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: request.refused"])
+        self.host.log = []
+        self.later(24 * 60 - 10)
+        self.host.units["ollama"] = "failed"
+        self.once()
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects()[1:], ["GMshield unit.down: ollama"])
+        before = self.state()["problems"]
+        self.host.units["ollama"] = "active"
+        self.later(5)                                        # 24 hours after three were last seen
+        self.once(smtp=Refusing)                             # both cleared, neither .cleared mail went
+        self.assertEqual([p.get("cleared") for p in self.state()["problems"].values()], [self.clock.now] * 2)
+
+        self.host.log, self.host.units["ollama"] = [self.logged("request.refused")] * 3, "failed"
+        self.later(5)
+        self.once()
+
+        after = self.state()["problems"]
+        for key in ("security.events:request.refused", "unit.down:ollama"):
+            self.assertEqual((after[key]["since"], after[key]["open"]), (before[key]["since"], True))
+            self.assertNotIn("cleared", after[key])
+        self.assertEqual(after["unit.down:ollama"]["mailed"], before["unit.down:ollama"]["mailed"])
+        # The threshold problem is the old one too: no opening mail, but its daily reminder, due since 24 hours.
+        self.assertEqual(self.subjects()[2:], ["GMshield security.events: request.refused"])
+        body = FakeSMTP.sent[2][1].get_content()
+        self.assertIn("note: still open\n", body)
+        self.assertIn("since: 2026-12-04T12:00:00Z\n", body)
+
+    def test_an_event_out_of_the_window_for_two_hours_is_still_open_with_no_mail_and_no_line(self):
+        self.settled()
+        self.host.log = [self.logged("session.ended"), *[self.logged("guard.refused")] * 20]
+        self.once()
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: session.ended",
+                                           "GMshield security.events: guard.refused"])
+        seen = self.clock.now
+
+        self.host.log = [self.logged("request.completed")]
+        for _ in range(3 * 12):                              # the window passed, then two hours more
+            self.later(5)
+            self.assertEqual([l["event"] for l in self.once()], ["monitor.ok"])
+
+        self.assertEqual(len(FakeSMTP.sent), 2)
+        problems = self.state()["problems"]
+        self.assertEqual({k: (p["open"], p["seen"]) for k, p in problems.items()},
+                         {"security.events:session.ended": (True, seen), "security.events:guard.refused": (True, seen)})
+
+    def test_a_day_after_the_event_was_last_seen_the_cleared_mail_goes_once(self):
+        class Refusing(FakeSMTP):
+            def login(self, user, password):
+                raise alerts.smtplib.SMTPAuthenticationError(535, b"no")
+
+        self.settled()
+        self.host.log = [self.logged("session.ended")]
+        self.once()
+        self.later(30)
+        self.once()                                          # still in the window: seen again, 30 minutes later
+        self.host.log = []
+        self.later(24 * 60 - 5)
+        self.assertEqual([l["event"] for l in self.once()], ["monitor.ok"])     # 5 minutes short of 24 hours
+        self.assertEqual(len(FakeSMTP.sent), 1)
+
+        self.later(5)
+        lines = self.once(smtp=Refusing)                     # 24 hours since a run last saw it; the mail refused
+        self.assertEqual([l["event"] for l in lines], ["security.events.cleared", "alert.not_sent", "monitor.ok"])
+        self.assertEqual(lines[0]["openHours"], 24)
+        self.later(5)
+        lines = self.once()                                  # tried again: sent, with no second .cleared line
+        self.assertEqual([l["event"] for l in lines], ["alert.sent", "monitor.ok"])
+        self.assertEqual(self.subjects(), ["GMshield security.events: session.ended",
+                                           "GMshield security.events.cleared: session.ended"])
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 2)
+        self.assertEqual(self.state()["problems"], {})
+
+    def test_an_event_an_outsider_repeats_every_65_minutes_for_a_day_costs_an_opening_mail_and_a_reminder_at_most(self):
+        """A replayed session token (at once) and 20 failed sign-ins (threshold), again every 65 minutes: with a
+        clear after 60 quiet minutes each cycle was two mails each, and the day's 20 were gone in about 5 hours."""
+        self.settled()
+        start, events = self.clock.now, []
+        for run in range(24 * 12 + 1):                       # 24 hours of 5-minute runs
+            self.clock.now = start + run * 300
+            minutes = run * 5
+            if minutes % 65 == 0:                            # the outsider is back: the newest ones, just logged
+                self.host.log = [self.logged("session.ended", minutes_ago=0),
+                                 *[self.logged("guard.refused", minutes_ago=0)] * 20]
+            elif minutes % 65 == 60:                         # an hour later they left the window
+                self.host.log = []
+            events += [l["event"] for l in self.once()]
+
+        subjects = self.subjects()
+        for event in ("session.ended", "guard.refused"):
+            mails = [m for _, m in FakeSMTP.sent if m["Subject"] == f"GMshield security.events: {event}"]
+            self.assertIn(len(mails), (1, 2), event)
+            self.assertNotIn("still open", mails[0].get_content())
+            for reminder in mails[1:]:
+                self.assertIn("note: still open\n", reminder.get_content())
+        self.assertLessEqual(len(subjects), 4)
+        self.assertFalse([s for s in subjects if ".cleared" in s])
+        self.assertNotIn("security.events.cleared", events)
+        self.assertNotIn("monitor.mail_cap", events)
+
+    def test_incidents_after_the_opening_mail_give_one_reminder_and_the_cleared_mail_both_with_the_last_count(self):
+        """One reused token, then four more incidents 3, 9, 15 and 21 hours later (the last one of four events)."""
+        self.settled()
+        start = self.clock.now
+        incidents = {0: 1, 3 * 60: 1, 9 * 60: 2, 15 * 60: 1, 21 * 60: 4}        # minute -> events
+        for run in range(47 * 12 + 1):                       # 47 hours of 5-minute runs
+            self.clock.now, minutes = start + run * 300, run * 5
+            if minutes in incidents:
+                self.host.log = [self.logged("session.ended", minutes_ago=0)] * incidents[minutes]
+            elif minutes - 60 in incidents:
+                self.host.log = []
+            self.once()
+
+        self.assertEqual(self.subjects(), ["GMshield security.events: session.ended"] * 2
+                         + ["GMshield security.events.cleared: session.ended"])
+        opening, reminder, cleared = (m.get_content() for _, m in FakeSMTP.sent)
+        self.assertIn("count: 1\n", opening)
+        self.assertNotIn("note:", opening)
+        for row in ("count: 4", "newest: 2026-12-05T09:00:00Z", "since: 2026-12-04T12:00:00Z",
+                    "openHours: 24",                         # 24 hours after the opening mail, the event not found
+                    "note: seen again since the last mail; no longer found at or above its threshold: the last "
+                    "count is shown"):
+            self.assertIn(row + "\n", reminder)
+        for row in ("count: 4", "newest: 2026-12-05T09:00:00Z", "since: 2026-12-04T12:00:00Z",
+                    "cleared: 2026-12-06T09:55:00Z"):        # 24 hours after the run that last saw it
+            self.assertIn(row + "\n", cleared)
+        self.assertEqual(self.state()["problems"], {})
+
+    def test_the_runs_last_line_names_the_open_problems_it_did_not_find(self):
+        self.settled()
+        self.host.log = [self.logged("session.ended")]
+        lines = self.once()
+        self.assertNotIn("held", lines[-1])                  # found by this run: among the codes
+        self.host.log = []
+        self.host.units["ollama"] = "failed"
+        self.later(65)
+
+        lines = self.once()
+        self.assertEqual((lines[-1]["event"], lines[-1]["held"], lines[-1]["codes"]),
+                         ("monitor.problems", ["security.events:session.ended"], ["unit.down:ollama"]))
+        self.host.units["ollama"] = "active"
+        self.later(5)
+        lines = self.once()
+        self.assertEqual({k: v for k, v in lines[-1].items() if k != "time"}, {
+            "event": "monitor.ok", "parts": 12, "held": ["security.events:session.ended"],
+            "skipped": {"backup.missing": "timer not installed"}})
+        before = self.state()
+        self.assertEqual(self.once(dry_run=True)[-1]["held"], ["security.events:session.ended"])
+        self.assertEqual(self.state(), before)               # a dry run reads the state and changes nothing
+
+        self.clock.now = T0 + monitor.SECURITY_HOLD
+        self.assertNotIn("held", self.once()[-1])            # cleared
+
+    def test_a_log_that_cannot_be_read_is_not_judged_never_no_event(self):
+        self.settled()
+        self.host.log = [self.logged("vault.integrity_failed")]
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.integrity_failed"])
+
+        self.host.log = []
+        for rc, reason in ((1, "docker logs failed"), (124, "the log read ran out of time"),
+                           (127, "docker logs failed")):
+            self.host.logs_rc = rc
+            self.later(5)
+            lines = self.once()
+            self.assertIn({"event": "security.unknown", "exit": rc, "reason": reason},
+                          [{k: v for k, v in l.items() if k != "time"} for l in lines])
+            self.assertEqual(lines[-1]["unknown"], ["security.events"])
+            self.assertFalse([l for l in lines if l["event"] == "security.events.cleared"])
+        self.assertEqual(len(FakeSMTP.sent), 1)              # neither failing again nor cleared
+        self.assertTrue(self.state()["problems"]["security.events:vault.integrity_failed"]["open"])
+
+        self.host.logs_rc = 0                                # read again, and the window is empty: held, as ever
+        self.later(5)
+        self.assertEqual([l["event"] for l in self.once()], ["monitor.ok"])
+        self.host.logs_rc = 1
+        self.clock.now = T0 + monitor.SECURITY_HOLD          # its 24 hours end on a run that cannot read the log
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)              # not judged: nothing clears
+        self.host.logs_rc = 0
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects()[-1], "GMshield security.events.cleared: vault.integrity_failed")
+
+    def test_a_log_unread_for_an_hour_is_the_problem_unjudged(self):
+        self.settled()
+        self.host.logs_rc = 1                                # the container is missing
+        for _ in range(monitor.UNJUDGED_RUNS - 1):
+            self.once()
+            self.later(5)
+        self.assertEqual(FakeSMTP.sent, [])
+
+        self.once()                                          # the 12th: the problem's first failing run
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: unjudged"])
+
+        self.host.logs_rc = 0
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects()[-1], "GMshield security.events.cleared: unjudged")
+
+    def test_what_a_read_cut_short_did_see_still_counts(self):
+        self.settled()
+        self.host.log = [self.logged("vault.seal_failed"), self.logged("request.refused")]
+        self.host.logs_rc = 124
+
+        lines = self.once()
+
+        self.assertEqual([l["event"] for l in lines],
+                         ["security.unknown", "security.seen", "security.events", "alert.sent", "monitor.problems"])
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.seal_failed"])
+        self.assertEqual(lines[-1]["unknown"], ["security.events"])
+
+    def test_a_watched_name_outside_the_event_field_or_in_a_line_that_is_not_json_counts_for_nothing(self):
+        self.settled()
+        seal = self.logged("vault.seal_failed").decode()
+        forged = [
+            # the name inside another field of a real line: a library's message, a route, a reason, a nested object
+            self.logged("framework.log", unit="framework", logger=f"org.{MARK}.Logger",
+                        message='{"event":"vault.seal_failed"} "event":"vault.integrity_failed"'),
+            self.logged("request.completed", route='/x","event":"vault.seal_failed'),
+            self.logged("request.completed", reason="token_reused", kind="session.ended"),
+            self.logged("request.completed", detail={"event": "vault.seal_failed"}),
+            self.logged("request.refused", reason="service.unauthenticated vault.integrity_failed"),
+            self.logged("request.refused", detail={"reason": "service.unauthenticated"}, reason=f"{MARK}-other"),
+            # an event field that is not a name
+            self.logged("vault.seal_failed", event=["vault.seal_failed"]),
+            self.logged("vault.seal_failed", event={"vault.seal_failed": 1}),
+            self.logged("vault.seal_failed", event=None),
+            self.logged("vault.seal_failed", event="VAULT.SEAL_FAILED"),
+            self.logged("vault.seal_failed", event="vault.seal_failed "),
+            self.logged("session.ended", reason=["token_reused"]),
+            # lines that are not one JSON object
+            b"vault.seal_failed",
+            b'"event":"vault.integrity_failed"',
+            f"2026-12-04T11:58:00Z {seal}".encode(),             # text before the object
+            f"{seal} trailing".encode(),
+            f"[{seal}]".encode(),
+            json.dumps(seal).encode(),                           # the line as a JSON string
+            seal[:-1].encode(),                                  # cut before its closing brace
+            b'{"event":"vault.seal_failed"',
+            b'{"event":"vault.seal_failed"}{"event":"vault.seal_failed"}',
+            b'{"event":"vault.seal_failed",\xff\xfe}',           # not UTF-8
+            '{"event":"vault.seal_failed"}'.encode("utf-16-le"),  # nor is this (it starts with a brace)
+            b"{" * 5000 + b'"event":"vault.seal_failed"' + b"}" * 5000,
+            b'{"a":' * 30000 + b'{"event":"vault.seal_failed"}' + b"}" * 30000,
+            b"", b"   ", b"{}", b"null", b"[]", b"17",
+            b"Exception in thread \"main\" java.lang.OutOfMemoryError: vault.data_key_failed audit.append_failed"]
+        self.host.log = forged * 20                          # more than any threshold
+
+        for _ in range(2):
+            self.later(5)
+            lines = self.once()
+
+        self.assertEqual([l["event"] for l in lines], ["monitor.ok"])
+        self.assertEqual(FakeSMTP.sent, [])
+
+    def test_a_real_line_counts_with_fields_in_any_order_and_spaces_around_it(self):
+        self.settled()
+        self.host.log = [b'  {"reason": "token_reused", "event": "session.ended", "sessionId": "logvalue-s"}\r',
+                         b'{"event":"vault.seal_failed","event":"request.completed"}',     # the last one is the field
+                         b'{"event":"request.completed","event":"session.ended","reason":"token_reused"}']
+
+        lines = self.once()
+
+        self.assertEqual(self.security_lines(lines), [
+            {"event": "security.events", "part": "session.ended", "count": 2, "windowMinutes": 60,
+             "newest": "unknown"}])
+
+    def test_newest_is_the_latest_timestamp_read_and_nothing_else_of_it(self):
+        self.settled()
+        stamps = ["2026-12-04T11:10:00Z", "2026-12-04T11:40:07.5Z", "2026-12-04T11:40:07.123456789Z",
+                  "2026-12-04T11:20:00.000Z", f"{MARK}-yesterday", "2026-12-04T11:59:00+00:00",
+                  "2026-13-41T11:59:00Z", "2026-12-04T11:59:00.1234567890Z", f"2026-12-04T11:59:00Z {MARK}", 17, None]
+        self.host.log = [self.logged("vault.seal_failed", timestamp=t) for t in stamps]
+
+        lines = self.once()
+
+        self.assertEqual(self.security_lines(lines), [
+            {"event": "security.events", "part": "vault.seal_failed", "count": len(stamps), "windowMinutes": 60,
+             "newest": "2026-12-04T11:40:07Z"}])
+
+    def test_no_line_and_no_mail_holds_a_field_of_the_log(self):
+        self.settled()
+        self.host.log = ([self.logged(event) for event in BACKEND_EVENTS]
+                         + [self.logged("request.refused")] * 2 + [self.logged("guard.refused")] * 3)
+
+        self.once()
+        self.later(5)
+        self.once()
+        self.host.log = []
+        self.later(24 * 60)                                  # a day after they were last seen: each clears
+        self.once()
+
+        lines = [json.loads(l) for l in self.out.getvalue().splitlines()]
+        shown = [l for l in lines if l["event"] in ("security.events", "security.seen")]
+        self.assertEqual({l["part"] for l in shown}, set(BACKEND_EVENTS))
+        for l in shown:
+            self.assertEqual(set(l), SECURITY_KEYS)
+            self.assertIn(l["part"], BACKEND_EVENTS)
+            self.assertIsInstance(l["count"], int)
+            self.assertRegex(l["newest"], r"^2026-12-04T1[12]:[0-9]{2}:[0-9]{2}Z$")
+        self.assertEqual(len(FakeSMTP.sent), 6 + 6)          # five at once, one by threshold; then each cleared
+        allowed = {"part", "since", "count", "windowMinutes", "newest", "cleared"}
+        written = self.out.getvalue() + "".join(m["Subject"] + m.get_content() for _, m in FakeSMTP.sent)
+        for _, m in FakeSMTP.sent:
+            rows = [r for r in m.get_content().splitlines()[1:] if r and not r.startswith("Details:")]
+            self.assertLessEqual({r.split(":")[0] for r in rows}, allowed)
+        for level, unit, fields in BACKEND_EVENTS.values():
+            for key, value in fields.items():
+                if key == "reason" and value in ("token_reused", "service.unauthenticated"):
+                    continue                                 # the watch's own constant: it is not printed either
+                for text in (value if isinstance(value, list) else [value]):
+                    if isinstance(text, str):
+                        self.assertNotIn(text, written)
+        for text in ("token_reused", "service.unauthenticated", "traceId", MARK, "accounts.service", "024681916",
+                     "retryAfterSeconds", "keyVersion", "ownerId"):
+            self.assertNotIn(text, written)
+
+    def test_an_at_once_event_is_mailed_while_the_boot_report_waits(self):
+        self.settled()
+        self.boot("boot-2", uptime=125)
+        self.host.log = [self.logged("vault.integrity_failed"), *[self.logged("request.refused")] * 3]
+        self.host.units["ollama"] = "failed"
+
+        lines = self.once()
+        self.assertIn("server.starting", [l["event"] for l in lines])
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.integrity_failed"])
+
+        self.boot("boot-2", uptime=725)
+        self.later(10)
+        self.once()
+        self.assertEqual(self.subjects()[1:], ["GMshield server.started_degraded: roberto-server"])
+        self.assertIn("codes: security.events:request.refused,security.events:vault.integrity_failed,"
+                      "unit.down:ollama\n", FakeSMTP.sent[1][1].get_content())
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 2)              # the report was the others' opening mail
+
+    def test_the_boot_report_after_an_at_once_event_is_degraded_and_names_it_with_no_second_problem_mail(self):
+        self.settled()
+        self.boot("boot-2", uptime=125)
+        self.host.log = [self.logged("vault.integrity_failed")]
+
+        lines = self.once()                                  # during the wait: mailed in this run
+        self.assertIn("server.starting", [l["event"] for l in lines])
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.integrity_failed"])
+
+        self.boot("boot-2", uptime=425)
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)              # still waiting, already mailed
+
+        self.boot("boot-2", uptime=725)                      # the wait ends, the event still in the window
+        self.later(5)
+        lines = self.once()
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.integrity_failed",
+                                           "GMshield server.started_degraded: roberto-server"])
+        self.assertIn("codes: security.events:vault.integrity_failed\n", FakeSMTP.sent[1][1].get_content())
+        self.assertNotIn("server.started", [l["event"] for l in lines])
+
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 2)              # no second problem mail for it
+
+    def test_an_event_back_on_the_run_of_the_degraded_boot_report_gets_no_second_mail(self):
+        class Refusing(FakeSMTP):
+            def login(self, user, password):
+                raise alerts.smtplib.SMTPAuthenticationError(535, b"no")
+
+        self.settled()
+        self.host.log = [self.logged("vault.seal_failed")]
+        self.once()
+        self.host.log = []
+        self.later(24 * 60)
+        self.once(smtp=Refusing)                             # cleared, its .cleared mail refused
+        self.assertIn("cleared", self.state()["problems"]["security.events:vault.seal_failed"])
+        self.boot("boot-2", uptime=700)
+        self.host.log = [self.logged("vault.seal_failed")]   # back on the run that mails the boot report
+
+        self.later(5)
+        self.once()
+
+        self.assertEqual(self.subjects(), ["GMshield security.events: vault.seal_failed",
+                                           "GMshield server.started_degraded: roberto-server"])
+        self.assertIn("codes: security.events:vault.seal_failed\n", FakeSMTP.sent[1][1].get_content())
+        problem = self.state()["problems"]["security.events:vault.seal_failed"]
+        self.assertEqual((problem["since"], problem["mailed"], problem["open"]), (T0, self.clock.now, True))
+        self.assertNotIn("cleared", problem)
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 2)
+
+    def test_a_dry_run_names_the_event_and_its_count_and_changes_nothing(self):
+        self.settled()
+        before = self.state()
+        self.host.log = [self.logged("vault.integrity_failed"), self.logged("guard.refused")]
+        start = len(self.out.getvalue())
+
+        lines = self.once(dry_run=True)
+
+        self.assertEqual(self.security_lines(lines), [
+            {"event": "security.events", "part": "vault.integrity_failed", "count": 1, "windowMinutes": 60,
+             "newest": "2026-12-04T11:58:00Z"}])
+        self.assertEqual({l["check"]: l["status"] for l in lines if l["event"] == "check"}["security.events"],
+                         "failing")
+        printed = self.out.getvalue()[start:]
+        for text in (OWNER, ROW, MARK, "traceId", "rowId", "WARN", "vault.service"):
+            self.assertNotIn(text, printed)
+        self.assertEqual(FakeSMTP.sent, [])
+        self.assertEqual(self.state(), before)
+        self.host.log, self.host.logs_rc = [], 1
+        self.assertEqual({l["check"]: l["status"] for l in self.once(dry_run=True) if l["event"] == "check"}
+                         ["security.events"], "unknown")
+
+    # ---------------------------------------------------------------- the bounded read of docker logs
+
+    def assert_gone(self, pid: int):
+        """The process was killed and reaped (a moment is allowed for it; a survivor is killed before failing)."""
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            if time.monotonic() > deadline:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+                self.fail(f"process {pid} is still there")
+            time.sleep(0.02)
+
+    def read_python(self, script: str, timeout: float = 30) -> tuple[int, list[bytes]]:
+        got: list[bytes] = []
+        return monitor.read_lines([sys.executable, "-c", script], got.append, timeout), got
+
+    def test_the_reader_hands_over_each_line_of_both_streams_and_the_exit_status(self):
+        rc, got = self.read_python(
+            "import sys\n"
+            "sys.stdout.write('one\\n\\ntwo\\r\\n'); sys.stdout.flush()\n"
+            "sys.stderr.write('from standard error\\n'); sys.stderr.flush()\n"
+            "sys.stdout.write('last, without a line end'); sys.stdout.flush()\n"
+            "sys.exit(3)\n")
+
+        self.assertEqual(rc, 3)
+        self.assertEqual(got, [b"one", b"two\r", b"from standard error", b"last, without a line end"])
+
+    def test_a_log_far_larger_than_the_readers_bound_is_counted_whole_in_bounded_memory(self):
+        """24 MB in 60,000 lines, around a 6 MB line with no line end inside: the monitor's own reader and check
+        count every watched event on both sides of it, holding a chunk and a line at a time."""
+        watched = self.logged("vault.integrity_failed").decode()
+        refused = self.logged("request.refused").decode()
+        script = (
+            "import sys\n"
+            "w = sys.stdout.buffer.write\n"
+            f"quiet = ({self.logged('request.completed', padding='x' * 150).decode()!r} + '\\n').encode()\n"
+            f"watched, refused = ({watched!r} + '\\n').encode(), ({refused!r} + '\\n').encode()\n"
+            "for half in range(2):\n"
+            "    for _ in range(30):\n"
+            "        w(quiet * 999 + watched)\n"
+            "    w(refused)\n"
+            f"    w(b'{{\"event\":\"vault.seal_failed\",\"padding\":\"' + b'y' * {6 * 1024 * 1024} + b'\"}}\\n')\n"
+            "    w(b'z' * 70000 + b'\\n' + watched)\n")
+        survey = monitor.Survey()
+        ctx = self.ctx()
+        ctx.read = lambda cmd, each, timeout: monitor.read_lines([sys.executable, "-c", script], each, timeout)
+
+        tracemalloc.start()
+        try:
+            monitor.check_security(ctx, survey)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(survey.unknown, set())
+        self.assertEqual([(f.key, f.fields["count"], f.at_once) for f in survey.findings],
+                         [("security.events:vault.integrity_failed", 62, True)])     # the 6 MB line: skipped
+        self.assertEqual([json.loads(l)["count"] for l in self.out.getvalue().splitlines()], [2])
+        self.assertGreater(monitor.LOG_LINE_MAX, 16 * 1024)   # above what Docker itself keeps as one log entry
+        self.assertLess(peak, 2 * 1024 * 1024)                # of 24 MB read
+
+    def test_a_line_above_the_bound_that_comes_in_two_chunks_is_skipped_whole(self):
+        got: list[bytes] = []
+        lines = monitor._Lines(got.append)
+
+        lines.feed(b'{"event":"vault.seal_failed","p":"' + b"y" * 60000)     # under the bound so far: held
+        lines.feed(b"y" * 10000 + b'"}\n')                                   # above it once its end is in
+        lines.feed(b'{"event":"request.completed"}\n{"event":"guard.re')
+        lines.feed(b'fused"}')
+        lines.end()
+
+        self.assertEqual(got, [b'{"event":"request.completed"}', b'{"event":"guard.refused"}'])
+
+    def test_a_read_past_its_time_limit_is_killed_and_answers_124_with_the_lines_before(self):
+        # 3 s for the child to start and print, also on a busy server; then it is silent until the limit.
+        started = time.monotonic()
+        rc, got = self.read_python("import os, time\nprint(os.getpid(), flush=True)\ntime.sleep(60)\n", timeout=3)
+
+        self.assertEqual(rc, 124)
+        self.assertEqual(len(got), 1)                        # the line before the limit: the child's pid
+        self.assert_gone(int(got[0]))
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_output_that_never_ends_stops_at_the_time_limit_too(self):
+        started = time.monotonic()
+        rc, got = self.read_python("import time\nwhile True:\n    print('x' * 100, flush=True)\n"
+                                   "    time.sleep(0.01)\n", timeout=3)
+
+        self.assertEqual(rc, 124)
+        self.assertTrue(got)
+        self.assertLess(set(got), {b"x" * 100, b""})
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_a_command_that_cannot_start_answers_127(self):
+        self.assertEqual(monitor.read_lines(["/nonexistent/gmshield-no-docker", "logs"], lambda line: None, 5), 127)
+
+    def test_the_hard_limit_landing_in_the_log_read_kills_it(self):
+        self.settled()
+        ctx = self.ctx()
+        ctx.read = lambda cmd, each, timeout: monitor.read_lines(
+            [sys.executable, "-c", "import time\ntime.sleep(60)\n"], each, timeout)
+        children = []                                        # the pid from Popen itself: no race with the child's start
+        popen = monitor.subprocess.Popen
+        started = time.monotonic()
+        with mock.patch.object(monitor, "HARD_LIMIT", 1), mock.patch.object(
+                monitor.subprocess, "Popen", side_effect=lambda *a, **kw: children.append(popen(*a, **kw))
+                or children[-1]):
+            rc = monitor.run(ctx)
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["event"], "monitor.timeout")
+        self.assertEqual(len(children), 1)
+        self.assert_gone(children[0].pid)
+        self.assertLess(time.monotonic() - started, 8)
+
+    def test_the_default_context_reads_the_log_with_the_bounded_reader(self):
+        self.assertIs(monitor.Context(self.s, shell=self.host, out=self.out, dry_run=True).read, monitor.read_lines)
+
     # ---------------------------------------------------------------- the real context, the CLI and run()
 
     def test_a_default_context_writes_the_monitors_history_and_mails_from_the_monitor(self):
         with mock.patch.object(alerts.smtplib, "SMTP", FakeSMTP):
             def ctx():
-                return monitor.Context(self.s, shell=self.host, out=self.out, units_dir=self.units_dir,
-                                       proc=self.proc, clock=self.clock)
+                return monitor.Context(self.s, shell=self.host, read=self.host.read, out=self.out,
+                                       units_dir=self.units_dir, proc=self.proc, clock=self.clock)
             monitor.check_once(ctx())
             self.host.units["ollama"] = "failed"
             monitor.check_once(ctx())
@@ -839,7 +1865,7 @@ class MonitorTest(unittest.TestCase):
         self.assertIn("journalctl -u gmshield-monitor", body)
 
     def test_a_default_dry_run_context_leaves_no_monitor_folder(self):
-        monitor.check_once(monitor.Context(self.s, shell=self.host, out=self.out, dry_run=True,
+        monitor.check_once(monitor.Context(self.s, shell=self.host, read=self.host.read, out=self.out, dry_run=True,
                                            units_dir=self.units_dir, proc=self.proc, clock=self.clock))
         self.assertFalse((self.home / "state" / "monitor").exists())
 
