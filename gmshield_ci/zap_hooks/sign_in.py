@@ -43,9 +43,12 @@ def _carries(request_header, name):
 
 
 def _answered(response_header):
-    """Whether there was an answer, and it was neither 401 nor 403."""
-    parts = str(response_header or "").split(" ", 2)
-    return len(parts) > 1 and parts[1].isdigit() and parts[1] not in REFUSED
+    """Whether there was an answer, and it was neither 401 nor 403. The status is read from the first line alone:
+    a status line may have no reason phrase (the backend answers "HTTP/1.1 404" then its headers), and ZAP records
+    a request that got no answer as "HTTP/1.0 0"."""
+    lines = str(response_header or "").splitlines()
+    parts = lines[0].split() if lines else []
+    return len(parts) > 1 and parts[1].isdigit() and int(parts[1]) >= 100 and parts[1] not in REFUSED
 
 
 def zap_pre_shutdown(zap):
