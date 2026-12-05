@@ -16,9 +16,11 @@
 #                                                                   addresses, DNS
 # Port 7844 is all Cloudflare's "Tunnel with firewall" page requires (read on 2026-12-05). Its optional
 # destinations on 443 (update checks) stay closed: step D3 of the launch plan must start cloudflared with
-# --no-autoupdate; without those destinations it only logs an error, as that page says. DNS is allowed to
-# any address, because Docker's resolver forwards from the container's network to the router, whose address
-# comes from DHCP. Nothing else goes to a private range.
+# --no-autoupdate; without those destinations it only logs an error, as that page says. DNS goes to the
+# router (DNS_SERVER below), where Docker's resolver forwards from the container's network, and to public
+# addresses, in case DHCP ever hands out a public DNS server. Nothing else goes to a private range: a LAN
+# device is not reached on port 53 either. apply refuses while this server's DNS server is another private
+# address, which would stop the containers' names resolving.
 # The rules sit in a chain of their own, GMSHIELD-EGRESS, reached first from Docker's DOCKER-USER chain. A
 # boot unit loads them before Docker starts, and Docker keeps them when it restarts. If that unit fails,
 # Docker still starts and the two networks are not filtered: `status`, tests/stack_check.sh and the monitor
@@ -26,7 +28,8 @@
 #
 # What a container sends to this server itself (a network's gateway, the LAN address) is decided by ufw:
 # SSH is allowed from the LAN only, so no Docker subnet and no IPv6 address reaches port 22. The LAN range
-# is the constant LAN below: change it and run apply before the router's range changes.
+# is the constant LAN below, and the router's address the constant DNS_SERVER: change both and run apply
+# before the router's range changes.
 # Before closing the session that ran apply, open a second one to check that SSH still answers. If it does
 # not open: `sudo bash deploy/secure-network.sh remove` from the session still open, or
 # `sudo ufw allow 22/tcp` at the server's console.
@@ -46,6 +49,7 @@ CHAIN=GMSHIELD-EGRESS
 # Refused at once, not dropped: an app that tries a closed port gets an error instead of waiting.
 REFUSE="REJECT --reject-with icmp-admin-prohibited"
 LAN=192.168.15.0/24             # the home LAN: the only source SSH is allowed from
+DNS_SERVER=192.168.15.1         # the router, the one private address DNS may go to (its DHCP names it)
 SSH_PORT=22
 UFW_COMMENT="GMshield SSH from the LAN"
 RULES=/usr/local/sbin/gmshield-egress-rules
@@ -54,6 +58,9 @@ UNIT=/etc/systemd/system/$UNIT_NAME
 STATE=/var/lib/gmshield/secure-network
 REMOVED=$STATE/ssh-rules.removed      # the SSH rules apply removed, as `ufw show added` wrote them
 ADDED=$STATE/ssh-lan-rule.added       # exists when apply added the LAN rule
+# The DNS servers Docker's resolver forwards to: systemd-resolved's list of them when there is one (the
+# host's own resolv.conf then names only its local stub), the host's resolv.conf otherwise.
+RESOLV_FILES=(/run/systemd/resolve/resolv.conf /etc/resolv.conf)
 TOOLS=(iptables iptables-restore ufw systemctl docker ip ss)
 
 CMD=""
@@ -88,9 +95,12 @@ chain_rules() {   # the chain, one rule a line, written the way `iptables -S` pr
   # Two containers of one network: Docker's own rules decide.
   echo "-A $CHAIN -s $OUT_SUBNET -d $OUT_SUBNET -j RETURN"
   echo "-A $CHAIN -s $TUN_SUBNET -d $TUN_SUBNET -j RETURN"
+  # DNS to the router, the one private address allowed; after the private ranges, DNS to any public one.
+  echo "-A $CHAIN -d $DNS_SERVER/32 -p udp -m udp --dport 53 -j RETURN"
+  echo "-A $CHAIN -d $DNS_SERVER/32 -p tcp -m tcp --dport 53 -j RETURN"
+  for n in "${PRIVATE[@]}"; do echo "-A $CHAIN -d $n -j $REFUSE"; done
   echo "-A $CHAIN -p udp -m udp --dport 53 -j RETURN"
   echo "-A $CHAIN -p tcp -m tcp --dport 53 -j RETURN"
-  for n in "${PRIVATE[@]}"; do echo "-A $CHAIN -d $n -j $REFUSE"; done
   echo "-A $CHAIN -s $OUT_SUBNET -p tcp -m multiport --dports 443,587 -j RETURN"
   echo "-A $CHAIN -s $TUN_SUBNET -p tcp -m tcp --dport 7844 -j RETURN"
   echo "-A $CHAIN -s $TUN_SUBNET -p udp -m udp --dport 7844 -j RETURN"
@@ -111,8 +121,8 @@ rules_content() {
 #
 # What a container on $OUT_NET ($OUT_SUBNET) or $TUN_NET ($TUN_SUBNET) may send to
 # anything that is not this server: DNS; from $OUT_NET, TCP 443 and 587; from $TUN_NET,
-# Cloudflare's port 7844. Nothing to a private address but DNS. RETURN hands the packet back to Docker's
-# own rules; everything else is refused.
+# Cloudflare's port 7844. Nothing to a private address but DNS to the router $DNS_SERVER. RETURN hands
+# the packet back to Docker's own rules; everything else is refused.
 set -eu
 ipt() { iptables -w 10 "\$@"; }
 # Docker keeps a DOCKER-USER chain that already exists, with its rules, and jumps to it first.
@@ -166,12 +176,37 @@ ip_number() {   # a dotted IPv4 address as one number; fails on anything else
   a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}; c=${BASH_REMATCH[3]}; d=${BASH_REMATCH[4]}
   echo $((a * 16777216 + b * 65536 + c * 256 + d))
 }
-in_lan() {   # in_lan <address>: an IPv4 address inside $LAN (an IPv6 address never is)
-  local a n size=1 i=${LAN#*/}
+in_net() {   # in_net <address> <subnet>: an IPv4 address inside that subnet (an IPv6 address never is)
+  local a n size=1 i=${2#*/}
   a=$(ip_number "${1#::ffff:}") || return 1
-  n=$(ip_number "${LAN%/*}")
+  n=$(ip_number "${2%/*}")
   while [ "$i" -lt 32 ]; do size=$((size * 2)); i=$((i + 1)); done     # the addresses in one such subnet
   [ $((a / size)) -eq $((n / size)) ]
+}
+in_lan() { in_net "$1" "$LAN"; }
+dns_servers() {   # the IPv4 DNS servers Docker's resolver forwards to, one a line; fails when none is readable
+  local f
+  for f in "${RESOLV_FILES[@]}"; do
+    f=$(p "$f")
+    if [ -r "$f" ]; then
+      sed -n 's/^[[:space:]]*nameserver[[:space:]]\{1,\}\([0-9.]\{1,\}\)[[:space:]]*$/\1/p' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+dns_reasons() {   # adds to REASONS each private DNS server the chain would cut off
+  local s n servers
+  servers=$(dns_servers) || { REASONS+=("cannot read this server's DNS servers (${RESOLV_FILES[*]})"); return 0; }
+  for s in $servers; do
+    [ "$s" != "$DNS_SERVER" ] || continue
+    for n in "${PRIVATE[@]}"; do
+      if in_net "$s" "$n"; then
+        REASONS+=("this server's DNS server $s is a private address other than the router $DNS_SERVER: the containers' names would stop resolving. Set DNS_SERVER in this script to it, or have the router hand out itself")
+        break
+      fi
+    done
+  done
 }
 server_in_lan() {
   local a
@@ -403,6 +438,7 @@ preconditions() {   # fills REASONS
     REASONS+=("the network $OUT_NET ($OUT_SUBNET, routed, IPv4 only) does not exist yet: run bash deploy/stack.sh up first")
   network_ready "$TUN_NET" "$TUN_SUBNET" ||
     REASONS+=("the network $TUN_NET ($TUN_SUBNET, routed, IPv4 only) does not exist yet: run bash deploy/stack.sh up first")
+  dns_reasons
   [ "$(docker info -f '{{.FirewallBackend.Driver}}' 2>/dev/null)" = iptables ] ||
     REASONS+=("Docker does not use its iptables driver: these rules would decide nothing")
   if is_root; then
