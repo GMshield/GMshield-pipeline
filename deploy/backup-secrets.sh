@@ -11,7 +11,8 @@
 #   GMSHIELD_BACKUP_OFFSITE_SECRET_ACCESS_KEY  the R2 API token's secret access key (asked, not echoed)
 #   GMSHIELD_BACKUP_ALERT_TO                   where backup.failed, backup.offsite_failed and restore_test.failed go
 #                                              (asked); they are sent by the Resenha Gmail sender of backend.env
-# A value already present is kept; --offsite asks the R2 values again (a new token, another bucket). The answers are
+# The three R2 values are optional (2026-12-04: no bucket yet): only --offsite asks them, the first time or again (a
+# new token, another bucket); without them the backups stay local. A value already present is kept. The answers are
 # read from stdin (the terminal; the secret key without echo), checked, written, and never printed: only the names are.
 set -euo pipefail
 umask 077
@@ -73,7 +74,7 @@ else
   echo "    $PASSWORD: generated. Copy it off the server now (INFRASTRUCTURE.md, \"Key copy\")"
 fi
 
-if [ "$OFFSITE" = 1 ] || ! has "$REPOSITORY" || ! has "$KEY_ID" || ! has "$SECRET"; then
+if [ "$OFFSITE" = 1 ]; then
   echo "    Cloudflare R2: the bucket's S3 API endpoint and an API token with Object Read & Write on that bucket only"
   endpoint=$(ask "R2 S3 endpoint (https://<account id>.r2.cloudflarestorage.com)" \
     '^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')
@@ -85,8 +86,10 @@ if [ "$OFFSITE" = 1 ] || ! has "$REPOSITORY" || ! has "$KEY_ID" || ! has "$SECRE
   put "$SECRET" "$secret"
   unset secret key_id
   echo "    $REPOSITORY, $KEY_ID, $SECRET: written"
-else
+elif has "$REPOSITORY" && has "$KEY_ID" && has "$SECRET"; then
   echo "    $REPOSITORY, $KEY_ID, $SECRET: already done (--offsite to change them)"
+else
+  echo "    off-site copy: not set, the backups stay on this server (run again with --offsite once a bucket exists)"
 fi
 
 if has "$ALERT_TO"; then

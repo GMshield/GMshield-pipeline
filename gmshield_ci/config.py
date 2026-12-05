@@ -107,6 +107,7 @@ _CPUS = re.compile(r"[0-9]+(\.[0-9]+)?")
 # One header line: an HTTP token as the name, then printable ASCII (no CR, LF or other control character).
 _AUTH_HEADER = re.compile(r"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*([\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?)")
 _ALIAS = re.compile(r"[a-z0-9][a-z0-9-]*")
+_PLAIN_PATH = re.compile(r"/[A-Za-z0-9._~%:@+,;=/-]*")      # a URL path without a query ([dast.sign_in].keep_out)
 _PATH = re.compile(r"/[A-Za-z0-9_./-]*")                   # absolute container paths, no ':' or ','
 _TMPFS = re.compile(r"/[A-Za-z0-9_./-]*(:[A-Za-z0-9_=,.-]+)?")
 _MEMORY = re.compile(r"([1-9][0-9]*)([bkmg]?)")
@@ -129,6 +130,19 @@ class Companion:
     alias: str         # its name on the run's network
 
 
+SIGN_IN_KINDS = ("google-stand-in", "header")
+
+
+@dataclass(frozen=True)
+class SignIn:
+    """[dast.sign_in] (Story 10.8 part B): how the active staging scan signs in. Never used in production."""
+    kind: str                                       # "google-stand-in" or "header"
+    check_path: str                                 # GET with the session must answer 200, before and after the scan
+    keep_out: tuple[str, ...] = ()                  # paths ZAP requests without the session
+    header_name: str = ""                           # kind "header" only
+    header_value: str = field(default="", repr=False)   # never printed
+
+
 @dataclass
 class Contract:
     """What an app repo tells the pipeline, from .gmshield/pipeline.toml (all optional)."""
@@ -144,6 +158,7 @@ class Contract:
     openapi: str = ""             # e.g. /v3/api-docs -> ZAP API scan on develop
     dast_auth_name: str = ""      # [dast].auth_header "Name: value": every ZAP request carries it
     dast_auth_value: str = ""     # never printed (ContractError, summary and command lines alike)
+    dast_sign_in: SignIn | None = None   # [dast.sign_in]: the active staging scan signs in; None = it does not
     host_port: int = 0            # 127.0.0.1:<host_port> in production; 0 = not published
     env: dict = field(default_factory=dict)
     self_update: bool = False     # GMshield-pipeline only: deploying = updating the runner itself
@@ -268,6 +283,71 @@ def _auth_header(t: dict) -> tuple[str, str]:
     return m.group(1), m.group(2)
 
 
+def _sign_in(dast: dict) -> SignIn | None:
+    """[dast.sign_in]: None when absent. Errors name the key, never a value (the header may hold a session)."""
+    if "sign_in" not in dast:
+        return None
+    t = dast["sign_in"]
+    sect = "[dast.sign_in]"
+    if not isinstance(t, dict):
+        raise ContractError(f"{sect} must be a table")
+    unknown = set(t) - {"kind", "header", "check_path", "keep_out"}
+    if unknown:
+        raise ContractError(f"{sect}: unknown key {sorted(unknown)[0]!r} (known: kind, header, check_path, keep_out)")
+    kind = t.get("kind")
+    if kind not in SIGN_IN_KINDS:
+        raise ContractError(f"{sect}.kind: one of {', '.join(repr(k) for k in SIGN_IN_KINDS)}")
+    name = value = ""
+    if kind == "header":
+        m = _AUTH_HEADER.fullmatch(t["header"]) if isinstance(t.get("header"), str) else None
+        if not m:
+            raise ContractError(f"{sect}.header: required with kind \"header\", one header line \"Name: value\" "
+                                "(an HTTP token as the name, printable ASCII as the value, no line break)")
+        name, value = m.group(1), m.group(2)
+    elif "header" in t:
+        raise ContractError(f"{sect}.header: not allowed with kind \"google-stand-in\" (the session is its own)")
+    check = t.get("check_path")
+    if not isinstance(check, str) or not _PLAIN_PATH.fullmatch(check) or ".." in check:
+        raise ContractError(f"{sect}.check_path: required, a URL path without a query such as \"/api/v1/account\" "
+                            "(letters, digits and ._~%:@+,;=/- only; \"..\" is refused)")
+    keep_out = t.get("keep_out", [])
+    if not isinstance(keep_out, list) or \
+            any(not isinstance(p, str) or not _PLAIN_PATH.fullmatch(p) or ".." in p for p in keep_out):
+        raise ContractError(f"{sect}.keep_out: a list of URL paths without a query, such as [\"/api/v1/session\"] "
+                            "(\"..\" is refused)")
+    return SignIn(kind, check, tuple(dict.fromkeys(keep_out)), name, value)
+
+
+def _path_char(ch: str) -> str:
+    """One character of a kept-out path: itself, or its %XX encoding with the hex digits in either case."""
+    literal = ch if ch.isalnum() else "\\" + ch
+    code = "".join(f"[{d.lower()}{d}]" if d.isalpha() else d for d in f"{ord(ch):02X}")
+    return f"(?:{literal}|%{code})"
+
+
+_SLASHES = "(?:/|%2[fF])+"            # one or more slashes, each maybe encoded
+_PARAM = "(?:;[^/?#]*)?"              # an optional ";..." path parameter after a segment
+
+
+def _path_regex(path: str) -> str:
+    """A kept-out path as the backend may still read it after normalising: each character as itself or encoded,
+    one or more slashes for each "/", an optional ";..." after each segment, and an optional trailing slash."""
+    segments = path.split("/")[1:]
+    body = "".join(_SLASHES + "".join(_path_char(ch) for ch in seg) + _PARAM for seg in segments if seg)
+    return (body or _SLASHES) + f"(?:{_SLASHES}{_PARAM})?"
+
+
+def keep_out_regex(paths: Sequence[str]) -> str:
+    """ZAP's replacer `url` regex for every URL except the paths kept out, with or without a query or fragment, on any
+    host, port and scheme, also in the spellings the backend normalises (see _path_regex). The replacer matches the
+    whole URL (Java Matcher.matches); the pattern is anchored and uses only what Java and Python read alike (a
+    lookahead, classes, escapes of non-letters), so Python's re.fullmatch behaves as ZAP does."""
+    if not paths:
+        return ".*"
+    alts = "|".join(_path_regex(p) for p in sorted(paths, key=len, reverse=True))
+    return rf"^(?![A-Za-z][A-Za-z0-9+.-]*://[^/?#]*(?:{alts})(?:[?#].*)?$).*$"
+
+
 def _target(v: str) -> str:
     """A container path as Docker sees it: repeated slashes and '.' segments do not count."""
     return posixpath.normpath(re.sub(r"/+", "/", v))
@@ -328,6 +408,7 @@ def _parse(c: Contract, data: dict) -> None:
     c.dast_path = _url_path(dast, "dast", "path")
     c.openapi = str(dast.get("openapi", ""))
     c.dast_auth_name, c.dast_auth_value = _auth_header(dast)
+    c.dast_sign_in = _sign_in(dast)
     c.host_port = _port(deploy, "deploy", "host_port")
     c.env = _env(deploy, "deploy")
     c.self_update = bool(deploy.get("self_update", False))

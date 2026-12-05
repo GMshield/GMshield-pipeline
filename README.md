@@ -128,6 +128,7 @@ these options existed. The template documents each option and its default; in sh
 | | `certs` | Production: the service's own folder `~/gmshield-ci/certs/<service>/` (`tls.crt`, `tls.key`, `ca.crt`; never another service's key or the CA key) read-only at `/run/gmshield/certs`; a missing folder (or, with `"https"`, a missing `ca.crt` in it) fails the deploy before production is touched. Staging: a throwaway CA and leaf (`ca.crt`, `tls.crt`, `tls.key`, for `app` and `<service>`) made with `openssl` for that run; the private authority never enters `ci.slice`. |
 | `[dast]` | `path`, `openapi` | Where ZAP starts crawling; or, with `openapi` (e.g. `/v3/api-docs`), an API scan of that description on develop. |
 | | `auth_header` | One header line `"Name: value"` (an HTTP token as the name, printable ASCII as the value, no line break) that ZAP adds to every scan request, passed to the ZAP container as `ZAP_AUTH_HEADER=<name>` and `ZAP_AUTH_HEADER_VALUE=<value>`. The value goes through the docker CLI's environment and is never printed (not in errors, command lines or the stage summary). Only a public test-mode value belongs here, e.g. the backend's test-mode frontend credential, so that the API scan reaches the controllers instead of meeting 401s. `""` or absent: no header. |
+| `[dast.sign_in]` | `kind`, `header`, `check_path`, `keep_out` | Develop's active staging scan signs in (see "Authenticated scans" below); never production. `kind`: `"google-stand-in"` (a new account through the backend's test-mode Google stand-in; its session goes as `X-Session-Token`) or `"header"` (the fixed line `header`, `"Name: value"` as `auth_header`, e.g. a stand-in's session cookie; required with `"header"`, refused with `"google-stand-in"`, never printed). `check_path` (required): a URL path that answers 200 only when signed in. `keep_out`: URL paths without a query that ZAP requests without the session (sign-out, renewal, account deletion); default `[]`. A `Cookie` header replaces the whole Cookie header, so the app's other cookies are not sent. `keep_out` ignores the HTTP method (a kept-out path is left out for GET as for DELETE), and the kept-out paths are scanned signed out. An unknown key or a wrong value is refused, naming the key, never the value. Absent: the scan runs signed out. |
 | `[staging]` | `env` | Added over `[deploy].env` in staging only |
 | | `services` | `postgres` and/or `redis`, started on the run's internal network under those names and ready (`pg_isready`, `redis-cli ping`) before the app starts |
 | | `companions` | `[[staging.companions]] target, alias`: that Dockerfile stage (it must exist) is built and run beside the app as a stand-in, with `GMSHIELD_MODE=test` but without the contract's limits and hardening |
@@ -135,6 +136,27 @@ these options existed. The template documents each option and its default; in sh
 | `[test]` | `target`, `services` | Integration tests on develop (full run, after the image): the stage (it must exist) runs on an internal network beside its services, exit 0 passes, limit `limits.integration_tests` (1800 s). No target: skipped. |
 
 Env keys (`[deploy].env`, `[staging].env`) must be variable names (`[A-Za-z_][A-Za-z0-9_]*`).
+
+**Authenticated scans.** With `[dast.sign_in]`, develop's DAST stage signs the staging copy in after its
+health probe. `"google-stand-in"`: from inside the run's network, with the ZAP image's curl and the
+`[dast].auth_header`, `POST /api/v1/sign-in/google`, then `POST /api/v1/sign-in/google/callback` with the
+state of its `authorizationUrl` and the code `stand-in.dast.dast-scan@example.test`, then, unless the callback
+already answered `signed_in` with its session, `POST /api/v1/sign-in/complete` (terms accepted, username
+`dast_scan`, `pt-BR`). Every call must answer 200 and the last must hold a session token. `"header"`: the
+contract's line is the session. Then `GET check_path` with the session must answer 200 (redirects are not
+followed): otherwise the stage is an error ("could not sign in") and ZAP does not run. ZAP loads
+`gmshield_ci/zap_hooks/sign_in.py` (mounted read-only, `--hook`), which adds one replacer rule: the session
+header on every URL except the `keep_out` paths (with or without a query, any host and scheme, and in the spellings
+the backend normalises: each character also `%XX`-encoded, repeated slashes, `;...` parameters, a trailing slash);
+the stage is an error when the hook's line is missing from `zap.log`. Before the scan, `GET check_path` with only
+the `[dast].auth_header` must not answer 200 ("check_path answers 200 without the session"). Before ZAP shuts down,
+the hook counts the messages in ZAP's history that carried the session and were answered other than 401 or 403, and
+prints `GMshield sign-in hook: N signed-in answers`: a missing line or 0 is an error ("the scan sent no signed-in
+request that was answered"). After the scan the check runs again: a failure is an
+error ("the scan lost its session"), with the ZAP reports kept. Passed, the summary says "signed in" and the
+metrics `signed_in: true`. The session (token or header value) reaches the curl calls through a header file and
+ZAP through the docker CLI's environment (`GMSHIELD_SIGN_IN_VALUE`); its files stay in the run's owner-only work
+folder `dast-sign-in/`, removed when the stage ends: never a command line, a log, an artifact or the summary. The post-deploy passive scan never signs in.
 
 **Deploy and rollback.** Before production is touched, the pipeline checks every network and the
 certificates folder, and runs `deploy/certs.sh check`: a certificate of the private authority that
@@ -306,9 +328,11 @@ service `gmshield-backup` runs two commands, each holding `state/backup.lock`:
    volume with a manifest (backup time, the backend's image, the sample library's owner, passage and
    file-piece counts), both mounted read-only. Redis, Qdrant, the worker's scratch volume and
    `gmshield-backend-ledger` are never backed up. 30 days are kept (`forget --keep-within 30d --prune`).
-   The run is then copied to Cloudflare R2 (`restic copy`; the off-site repository is created once with
-   `init --from-repo --copy-chunker-params`) and pruned there the same way. restic is 0.20.0 from its
-   official image, pinned in [`tools.toml`](tools.toml); only the off-site steps have a network.
+   When the off-site values are set, the run is then copied to Cloudflare R2 (`restic copy`; the off-site
+   repository is created once with `init --from-repo --copy-chunker-params`) and pruned there the same way.
+   They are optional (2026-12-04: no bucket yet): without them the run ends with the line
+   `backup.offsite_skipped`, no alert and exit 0, and the backups stay on this server only. restic is 0.20.0
+   from its official image, pinned in [`tools.toml`](tools.toml); only the off-site steps have a network.
 2. `python3 -m gmshield_ci restore-test` restores the newest complete run into a throwaway: an internal
    Docker network (no outbound, no production network), a new Postgres and Redis, the database through
    `psql -v ON_ERROR_STOP=1`, the files into a new volume, and a copy of the current ledger. It then starts
@@ -327,7 +351,7 @@ local backup was made but the off-site copy or a prune failed (alerted; the next
 restore test that waits an hour for a pipeline run in vain exits 1 with the code `busy` and an alert.
 Each step writes one JSON line to standard output (the journal) and to `state/backups/history.jsonl`
 with ids, sizes, counts and codes only: `backup.done`, `backup.failed`, `backup.prune_failed`,
-`backup.offsite_done`, `backup.offsite_failed`, `backup.busy`, `restore_test.passed`,
+`backup.offsite_done`, `backup.offsite_failed`, `backup.offsite_skipped`, `backup.busy`, `restore_test.passed`,
 `restore_test.failed`, `restore_test.busy`, and `alert.not_sent`. A failed restore test keeps the backend's
 last 300 log lines in `artifacts/backups/restore-tests/<id>/backend.log` (after a timeout, read from the
 container before it is killed).
@@ -344,9 +368,11 @@ night missed while the server was off runs at boot: the backup waits up to 5 min
 | Dump fails (`dump_failed`, `postgres_unavailable`) | No snapshot, nothing pruned, alert `backup.failed` |
 | Files snapshot fails (`files_failed`) | The run's database snapshot is forgotten, alert `backup.failed` |
 | R2 unreachable | The local backup stays, alert `backup.offsite_failed`; the next run copies every missing snapshot |
+| No off-site values | The local backup stays, line `backup.offsite_skipped`, no alert, exit 0 |
+| Only some off-site values | Nothing is backed up, alert `backup.failed` (`secrets_missing` names the absent ones) |
 | Restore test fails | Throwaway removed, alert `restore_test.failed` with the check's code |
 | No sample library | The backup is kept; the restore test fails `sample_missing` |
-| Older than 30 days | Pruned locally and off-site |
+| Older than 30 days | Pruned locally (and off-site when set) |
 
 Backup codes: `secrets_missing`, `repository_unreadable`, `init_failed`, `snapshots_unreadable`,
 `postgres_unavailable`, `manifest_unreadable`, `dump_failed`, `files_failed`, `copy_failed`,
@@ -364,14 +390,17 @@ backend's `start_failed`, `manifest_invalid`, `sample_missing`, `decrypt_failed`
 ids and counts of its line, never a key, a password, a username, an email address or library content. A
 mail that cannot be sent is the line `alert.not_sent`.
 
-**Install** (once, after this repo is on the server): create an R2 bucket and an API token with Object
-Read & Write on that bucket only; `bash deploy/backup-secrets.sh` (as roberto, no sudo) writes
-`~/gmshield-ci/secrets/backup.env` (mode 600: a generated `GMSHIELD_BACKUP_PASSWORD`, never replaced, the
-R2 repository, key id and secret, and the alert address; `--offsite` asks the R2 values again); then
-`sudo bash deploy/install-backups.sh` (the service, the timer, the pinned restic image;
-`--remove` takes the units away and keeps the repository). Copy the vault keys, `GMSHIELD_BACKUP_PASSWORD`
-and the R2 token off the server as `INFRASTRUCTURE.md` ("Key copy") says: without them no backup can be
-read. How to restore: `INFRASTRUCTURE.md`, "Restore from a backup".
+**Install** (once, after this repo is on the server): `bash deploy/backup-secrets.sh` (as roberto, no
+sudo) writes `~/gmshield-ci/secrets/backup.env` (mode 600: a generated `GMSHIELD_BACKUP_PASSWORD`, never
+replaced, and the alert address); then `sudo bash deploy/install-backups.sh` (the service, the timer, the
+pinned restic image; `--remove` takes the units away and keeps the repository). Copy the vault keys and
+`GMSHIELD_BACKUP_PASSWORD` off the server as `INFRASTRUCTURE.md` ("Key copy") says: without them no backup
+can be read. How to restore: `INFRASTRUCTURE.md`, "Restore from a backup".
+
+**Off-site, later**: create an R2 bucket and an API token with Object Read & Write on that bucket only, then
+`bash deploy/backup-secrets.sh --offsite` (it asks the endpoint, the bucket, the key id and the secret; run it
+again for a new token or bucket). The next backup creates the off-site repository and copies every local
+snapshot into it. Copy the R2 token off the server too.
 
 ### Monitoring and alerts (Story 10.7)
 
