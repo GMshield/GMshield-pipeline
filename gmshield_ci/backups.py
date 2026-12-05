@@ -18,10 +18,12 @@ repository in the Docker volume `gmshield-backup-repo`, on the encrypted volume.
   file pieces, counted as GMshield-backend's restore check counts them (`SAMPLE_SQL`).
 Never backed up: Redis, Qdrant, the worker's scratch volume and `gmshield-backend-ledger` (the deletion list stays
 outside the backups). When the files snapshot fails, the db snapshot of the run is forgotten: no backup is recorded and
-nothing is pruned. After a good backup: `forget --keep-within 30d --prune`, then the off-site copy: a second repository
-in an object-storage bucket (Cloudflare R2 through restic's S3 backend), created with `init --from-repo
---copy-chunker-params`, filled with `copy` (every snapshot it does not hold yet, so the next run copies what a failed
-one missed), then pruned the same way.
+nothing is pruned. After a good backup: `forget --keep-within 30d --prune`, then the off-site copy, when `backup.env`
+holds the three R2 values (optional since 2026-12-04, Dalton: no bucket yet; without them the run writes
+`backup.offsite_skipped`, sends no alert and ends 0): a second repository in an object-storage bucket (Cloudflare R2
+through restic's S3 backend), created with `init --from-repo --copy-chunker-params`, filled with `copy` (every
+snapshot it does not hold yet, so the next run copies what a failed one missed, or every local one once the bucket is
+added), then pruned the same way.
 
 **restore-test.** Holding the CI poll lock (it waits up to an hour for a pipeline run to end), the newest complete
 backup is restored into a throwaway: Postgres and Redis on an `--internal` network of their own, every container,
@@ -39,8 +41,8 @@ outcome is one JSON line on standard output (the journal) and in `state/backups/
 ids, sizes, counts and codes only: never a key, a password, a name, an address or any library content.
 
 Secrets: `~/gmshield-ci/secrets/backup.env` (deploy/backup-secrets.sh, mode 600): the repositories' password, the
-off-site repository and its access key, the alert address. Values reach the containers through the docker CLI's
-environment, never a command line or a log.
+alert address and, optionally, the off-site repository and its access key (all three or none). Values reach the
+containers through the docker CLI's environment, never a command line or a log.
 """
 from __future__ import annotations
 
@@ -65,7 +67,10 @@ PASSWORD = "GMSHIELD_BACKUP_PASSWORD"
 OFFSITE_REPOSITORY = "GMSHIELD_BACKUP_OFFSITE_REPOSITORY"
 OFFSITE_KEY_ID = "GMSHIELD_BACKUP_OFFSITE_ACCESS_KEY_ID"
 OFFSITE_SECRET = "GMSHIELD_BACKUP_OFFSITE_SECRET_ACCESS_KEY"
-REQUIRED = (PASSWORD, OFFSITE_REPOSITORY, OFFSITE_KEY_ID, OFFSITE_SECRET, ALERT_TO)
+REQUIRED = (PASSWORD, ALERT_TO)
+# The off-site copy is optional (Dalton, 2026-12-04: no bucket yet): all three set, or none, and then the run keeps
+# its local backup, writes `backup.offsite_skipped` and sends no alert.
+OFFSITE = (OFFSITE_REPOSITORY, OFFSITE_KEY_ID, OFFSITE_SECRET)
 VAULT_KEYS = ("GMSHIELD_VAULT_MASTER_KEY", "GMSHIELD_VAULT_INDEX_KEY")
 
 REPO_VOLUME = "gmshield-backup-repo"
@@ -401,9 +406,16 @@ class Context:
 def _secrets(ctx: Context) -> dict[str, str]:
     values = read_env(ctx.s.secrets_dir / BACKUP_ENV)
     missing = [k for k in REQUIRED if not values.get(k)]
+    if any(values.get(k) for k in OFFSITE):        # off-site: all three or none
+        missing += [k for k in OFFSITE if not values.get(k)]
     if missing:
         raise Failure("secrets_missing", settings=",".join(missing))
     return values
+
+
+def offsite_configured(values: dict[str, str]) -> bool:
+    """Whether the off-site copy is set up: all three R2 values present (`_secrets` refuses a partial set)."""
+    return all(values.get(k) for k in OFFSITE)
 
 
 def _as_failure(e: Exception) -> Failure:
@@ -489,6 +501,9 @@ def _backup(ctx: Context) -> int:
         ctx.journal.line("backup.prune_failed", run=run, code=f.code, **f.details)
         ctx.alerts.send("backup.failed", f.code, run=run, note="the backup itself was made", **f.details)
         result = EXIT_OFFSITE
+    if not offsite_configured(values):
+        ctx.journal.line("backup.offsite_skipped", run=run, reason="not_configured")
+        return result
     try:
         restic.ensure(offsite=True)
         c = restic.run(["copy", "--tag", TAG], offsite=True, timeout=COPY_TIMEOUT)
