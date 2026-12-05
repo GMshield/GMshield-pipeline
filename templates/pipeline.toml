@@ -57,6 +57,8 @@ env = {}                    # non-secret settings, e.g. { SPRING_PROFILES_ACTIVE
 # always runs in the CI slice (ci.slice), whatever `slice` says.
 memory = ""                 # e.g. "768m" or "2g" (docker --memory), at least "6m"; "" = no limit
 cpus = ""                   # e.g. 1.5 (docker --cpus), from 0.01 to 64; "" = no limit
+pids_limit = 1024           # processes and threads the container may hold (docker --pids-limit), from 16 to
+                            # 32768. There is always one: without the key it is 1024.
 slice = ""                  # production cgroup slice: "containers.slice" or "ai.slice"; "" = Docker's default
 networks = []               # production networks, e.g. ["gmshield-app", "gmshield-data"]; [] = the
                             # pipeline's prod network (gmshield-app). The six networks come from

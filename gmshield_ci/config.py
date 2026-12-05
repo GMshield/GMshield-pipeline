@@ -113,6 +113,11 @@ _TMPFS = re.compile(r"/[A-Za-z0-9_./-]*(:[A-Za-z0-9_=,.-]+)?")
 _MEMORY = re.compile(r"([1-9][0-9]*)([bkmg]?)")
 MIN_MEMORY = 6 * 1024 * 1024                               # Docker refuses less than 6 MiB
 MIN_CPUS = 0.01
+# [deploy].pids_limit (docker --pids-limit): the processes and threads one container may hold. Without the key a
+# container still gets DEFAULT_PIDS_LIMIT; measured live on 2026-12-05: backend 50, frontend 11, worker 10.
+DEFAULT_PIDS_LIMIT = 1024
+MIN_PIDS_LIMIT = 16
+MAX_PIDS_LIMIT = 32768
 _USER = re.compile(r"[A-Za-z0-9_.-]+(:[A-Za-z0-9_.-]+)?")
 _CAP = re.compile(r"[A-Z][A-Z_]*")
 
@@ -165,6 +170,7 @@ class Contract:
     # [deploy]: resources, placement and hardening (production and staging alike)
     memory: str = ""              # e.g. "512m"; "" = no limit
     cpus: str = ""                # e.g. "1.5"; "" = no limit
+    pids_limit: int = DEFAULT_PIDS_LIMIT   # processes and threads the container may hold; every container has one
     slice: str = ""               # production cgroup slice; "" = Docker's default
     networks: list[str] = field(default_factory=list)   # production networks; [] = the pipeline's prod network
     mounts: list[Mount] = field(default_factory=list)    # Docker named volumes, never host paths
@@ -376,6 +382,13 @@ def _cpus(t: dict) -> str:
     return format(round(f, 2), "g")
 
 
+def _pids_limit(t: dict) -> int:
+    v = t.get("pids_limit", DEFAULT_PIDS_LIMIT)
+    if isinstance(v, bool) or not isinstance(v, int) or not MIN_PIDS_LIMIT <= v <= MAX_PIDS_LIMIT:
+        raise ContractError(f"[deploy].pids_limit = {v!r}: a whole number from {MIN_PIDS_LIMIT} to {MAX_PIDS_LIMIT}")
+    return v
+
+
 def _services(t: dict, sect: str) -> list[str]:
     out = []
     for v in _list(t, sect, "services"):
@@ -415,6 +428,7 @@ def _parse(c: Contract, data: dict) -> None:
 
     c.memory = _memory(deploy)
     c.cpus = _cpus(deploy)
+    c.pids_limit = _pids_limit(deploy)
     c.slice = _str(deploy, "deploy", "slice", "")
     if c.slice and c.slice not in SLICES:
         raise ContractError(f"[deploy].slice: unknown slice {c.slice!r} (allowed: {', '.join(SLICES)})")
@@ -581,6 +595,9 @@ def container_args(c: Contract, s: Settings, role: str, *, name: str, image: str
             cmd += ["--network-alias", alias]
     else:
         raise ValueError(f"unknown role {role!r}")
+    # Never without one (security report F7): a runaway or hostile process cannot fork until the host has no
+    # process left for the other containers.
+    cmd += ["--pids-limit", str(c.pids_limit)]
     if c.read_only:
         cmd += ["--read-only"]
     if c.user:

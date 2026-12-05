@@ -121,6 +121,7 @@ these options existed. The template documents each option and its default; in sh
 | `[service]` | `port`, `health_path` | Integer 0-65535; a URL path of letters, digits and `._~%:@+,;=/-` (an optional `?query` may add `&`). `[dast].path` follows the same rule. |
 | | `health_scheme` | `"https"`: probes verify the app with `curl --cacert /certs/ca.crt` (only the CA certificate is mounted into the probe). Needs `certs = true`. |
 | `[deploy]` | `memory`, `cpus` | Limits, in production and staging alike. `memory` such as `"512m"`, at least `6m`; `cpus` from 0.01 to 64 (normalised, e.g. `"1.50"` -> `1.5`). |
+| | `pids_limit` | The processes and threads the container may hold (`docker --pids-limit`), a whole number from 16 to 32768, in production and staging alike. Every container has one: without the key it is 1024 (security report F7). |
 | | `slice` | Production cgroup slice: `containers.slice` or `ai.slice`. Staging always runs in `ci.slice`. |
 | | `networks` | Production networks: created on the first, `docker network connect` to the rest, then started. Probes and ZAP join the first only. Every network is checked first; a missing one fails the deploy and production is not touched. |
 | | `read_only`, `user`, `cap_drop`, `tmpfs` | Hardening, in production and staging alike; any of the first three adds `--security-opt no-new-privileges` |
@@ -769,6 +770,19 @@ Compose creates every network (a `gmshield-networks` container that only runs `t
 data service joins); the apps join theirs through their contracts. No data service or app publishes a
 host port.
 
+**Capabilities, users and process limits (security report F7).** Every service drops all capabilities and
+cannot gain any (`no-new-privileges`). Postgres, Redis and Qdrant start through a script
+(`infra/<service>/start.sh`) that runs as root with four of them back (`CHOWN`, `DAC_READ_SEARCH`,
+`SETGID`, `SETUID`): it copies the mode-600 key into a tmpfs for the server's user and, for Qdrant, gives
+that user (10002, a number no other container uses) whatever in the volume is still root's. The server then runs as its own user with no
+capability. The registry runs as root with none. No container holds `NET_RAW`, so none can forge packets
+to redirect a neighbour's traffic. Each service has a `pids_limit`; the Redis health check is one process,
+because redis-server does not collect what a timed-out check would leave behind, and each one left counts
+against the limit. The previous `compose.yaml` still starts on a volume the new one has run on
+(`tests/qdrant_owner_trial.sh` proves both directions on a throwaway volume). The sets are the smallest ones `tests/stack_trial.sh` passes
+with; `tests/test_compose.py` refuses a service without these lines, and `tests/stack_check.sh` reads them
+from the live containers.
+
 **Credentials (AD-23).** `bash deploy/data-credentials.sh` writes each secret once (32 random bytes,
 mode 600, never printed; a rerun says `already done`): the stack's own in `~/stack/.env`, the clients'
 in `~/gmshield-ci/secrets/<service>.env` (the backend's include `GMSHIELD_VAULT_MASTER_KEY` and
@@ -850,7 +864,8 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
 6. On the workstation: in `~/.ssh/config`, change the Ollama forward of `roberto-server` to
    `LocalForward 11434 172.30.5.1:11434` (Ollama no longer listens on 127.0.0.1).
 7. `bash tests/stack_check.sh`: every row of the story's I/O matrix against the live stack
-   (`tests/stack_trial.sh [backend image]` runs the same checks against a throwaway copy of the stack).
+   (`tests/stack_trial.sh [backend image]` runs the same checks against a throwaway copy of the stack,
+   then `tests/qdrant_owner_trial.sh`: Qdrant on a volume the previous setup wrote, and back).
 
 The apps publish no host port. To reach one by hand, use its address on `gmshield-app` from the server
 (`curl http://$(docker inspect -f '{{(index .NetworkSettings.Networks "gmshield-app").IPAddress}}'

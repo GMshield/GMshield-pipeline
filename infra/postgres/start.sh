@@ -2,14 +2,22 @@
 # Runs as root before the image's own entrypoint (which then drops to the postgres user).
 # PostgreSQL refuses a key it does not own, or one others can read: the read-only certificate
 # folder belongs to roberto on the host, so its key is copied into a tmpfs, owned by postgres, 600.
+# Root here holds four capabilities only (compose.yaml, security report F7): read the key, hand files over,
+# change user. Mode first, owner last: once a file is someone else's, root may no longer change its mode.
 set -eu
 dir=/run/gmshield-postgres
-install -d -o postgres -g postgres -m 700 "$dir"
-install -o postgres -g postgres -m 600 /certs/tls.key "$dir/tls.key"
-install -o postgres -g postgres -m 644 /certs/tls.crt "$dir/tls.crt"
-install -o postgres -g postgres -m 644 /certs/ca.crt "$dir/ca.crt"
-install -o postgres -g postgres -m 600 /gmshield/pg_hba.conf "$dir/pg_hba.conf"
-install -o postgres -g postgres -m 600 /gmshield/pg_ident.conf "$dir/pg_ident.conf"
+put() {   # put <mode> <source> <name>: a copy in the tmpfs, owned by postgres
+  cp "$2" "$dir/$3"
+  chmod "$1" "$dir/$3"
+  chown postgres:postgres "$dir/$3"
+}
+chmod 700 "$dir"
+put 600 /certs/tls.key tls.key
+put 644 /certs/tls.crt tls.crt
+put 644 /certs/ca.crt ca.crt
+put 600 /gmshield/pg_hba.conf pg_hba.conf
+put 600 /gmshield/pg_ident.conf pg_ident.conf
+chown postgres:postgres "$dir"
 exec docker-entrypoint.sh postgres \
   -c listen_addresses='*' \
   -c ssl=on \
