@@ -53,7 +53,8 @@ def staging_args(c, s=None, **kw):
 
 
 def old_prod(service, port, host_port, env=(), env_file=None):
-    """Production arguments exactly as the pipeline built them before the contract grew."""
+    """Production arguments exactly as the pipeline built them before the contract grew, plus the process limit
+    every container gets (security report F7)."""
     cmd = ["docker", "run", "-d", "--name", f"gmshield-{service}", "--network", "gmshield-app",
            "--restart", "unless-stopped", "--stop-timeout", "60",   # 60 s to stop since the mail queue
            "--label", f"gmshield.service={service}", "--label", f"gmshield.sha={SHA}"]
@@ -63,17 +64,19 @@ def old_prod(service, port, host_port, env=(), env_file=None):
         cmd += ["-e", f"{k}={v}"]
     if env_file:
         cmd += ["--env-file", env_file]
-    return cmd + [f"localhost:5000/gmshield-{service}:{SHA}"]
+    return cmd + ["--pids-limit", "1024", f"localhost:5000/gmshield-{service}:{SHA}"]
 
 
 def old_staging(service, env=()):
-    """Staging arguments as Docker.run built them before, plus the one addition: GMSHIELD_MODE=test."""
+    """Staging arguments as Docker.run built them before, plus two additions: GMSHIELD_MODE=test and the process
+    limit every container gets."""
     cmd = ["docker", "run", "--name", f"gmshield-ci-{RUN_ID}-app", "--label", "gmshield-ci=1",
            "--label", "gmshield-ci.instance=inst", "--label", f"gmshield-ci.run={RUN_ID}",
            "--cgroup-parent", "ci.slice", "-d", "--network", f"gmshield-ci-{RUN_ID}"]
     for k, v in env:
         cmd += ["-e", f"{k}={v}"]
-    return cmd + ["-e", "GMSHIELD_MODE=test", "--network-alias", "app", f"gmshield-ci/{service}:{SHA}"]
+    return cmd + ["-e", "GMSHIELD_MODE=test", "--network-alias", "app", "--pids-limit", "1024",
+                  f"gmshield-ci/{service}:{SHA}"]
 
 
 # ------------------------------------------------------------------ today's contracts: unchanged arguments
@@ -117,7 +120,9 @@ class GoldenArgsTest(unittest.TestCase):
                 extra=["--network-alias", "app"])
         new = staging_args(c)
         i = new.index("GMSHIELD_MODE=test")
-        self.assertEqual(new[:i - 1] + new[i + 1:], seen[0])
+        new = new[:i - 1] + new[i + 1:]
+        j = new.index("--pids-limit")                 # the other addition since: every container's process limit
+        self.assertEqual(new[:j] + new[j + 2:], seen[0])
 
     def test_template_shows_the_defaults(self):
         c = contract_from((config.RUNNER_DIR / "templates" / "pipeline.toml").read_text(), repo="GMshield-backend")
@@ -185,6 +190,30 @@ class OptionTest(unittest.TestCase):
         for bad in ("0", "true", '"many"', "[1]"):
             with self.assertRaisesRegex(ContractError, r"\[deploy\].cpus"):
                 self.opt(f"cpus = {bad}")
+
+    def limit(self, c, role="production"):
+        args = (prod_args if role == "production" else staging_args)(c)
+        return [args[i + 1] for i, a in enumerate(args) if a == "--pids-limit"]
+
+    def test_pids_limit(self):
+        """Security report F7: a contract may set its own limit; production and staging get the same one."""
+        c = self.opt("pids_limit = 300")
+        self.assertEqual(c.pids_limit, 300)
+        self.assertEqual((self.limit(c), self.limit(c, "staging")), (["300"], ["300"]))
+        for edge in (16, 32768):
+            self.assertEqual(self.limit(self.opt(f"pids_limit = {edge}")), [str(edge)])
+
+    def test_every_container_has_a_pids_limit_even_without_the_key(self):
+        c = self.opt("")
+        self.assertEqual(c.pids_limit, config.DEFAULT_PIDS_LIMIT)
+        self.assertEqual((self.limit(c), self.limit(c, "staging")), (["1024"], ["1024"]))
+        for name in ("backend", "frontend", "worker"):            # today's contracts: no key, limited all the same
+            self.assertEqual(self.limit(fixture_contract(name)), ["1024"], name)
+
+    def test_a_bad_pids_limit_is_refused(self):
+        for bad in ("0", "-1", "15", "32769", '"300"', "300.0", "0.5", "true", "[300]", '""'):
+            with self.assertRaisesRegex(ContractError, r"\[deploy\].pids_limit", msg=bad):
+                self.opt(f"pids_limit = {bad}")
 
     def test_slice(self):
         self.assertEqual(self.extra(self.opt('slice = "ai.slice"')), ["--cgroup-parent", "ai.slice"])
@@ -297,7 +326,7 @@ class OptionTest(unittest.TestCase):
         self.assertEqual(args, [
             "docker", "create", "--name", "gmshield-api", "--network", "gmshield-app", "--restart", "unless-stopped",
             "--stop-timeout", "60", "--label", "gmshield.service=api", "--label", f"gmshield.sha={SHA}",
-            "--read-only", "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "1024", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--memory", "768m", "--cpus", "1.5", "--cgroup-parent", "containers.slice",
             "--tmpfs", "/tmp", "--tmpfs", "/run/app:size=16m",
             "-v", "gmshield-api-uploads:/data/uploads:rw", "-v", "gmshield-api-seed:/seed:ro",

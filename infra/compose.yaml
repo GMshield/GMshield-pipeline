@@ -16,6 +16,13 @@
 #   released 2026-10-21, pinned 2026-11-18).
 # - Container names stay postgres, redis, qdrant and registry (deploy/encrypt-volume.sh checks them).
 # - All containers run inside containers.slice (Docker's cgroup-parent), capped per service below.
+# - Capabilities (security report F7): every service drops them all. Postgres, Redis and Qdrant get back the
+#   few their start script needs as root (read the mode-600 key of another owner, hand files to the server's
+#   user, change to that user); the server process then runs as that user and holds none. The sets are the
+#   smallest ones tests/stack_trial.sh passes with. None has NET_RAW: no container can forge packets to
+#   redirect a neighbour's traffic. tests/test_compose.py refuses a service without these lines.
+# - pids_limit: the processes and threads a container may hold, several times what it uses (2026-12-05:
+#   postgres 19, redis 6, qdrant 16, registry 5), so that one container cannot use up the host's.
 name: rpg
 
 services:
@@ -35,6 +42,11 @@ services:
       - ${GMSHIELD_CERTS:-~/gmshield-ci/certs}/postgres:/certs:ro
     tmpfs: ["/run/gmshield-postgres:size=1m"]
     security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    # Without FOWNER the image's entrypoint prints two "chmod: ... Operation not permitted" lines at each start
+    # on an existing volume: it sets modes its folders already have, as root, on folders that are postgres's.
+    cap_add: [CHOWN, DAC_READ_SEARCH, SETGID, SETUID]
+    pids_limit: 256      # max_connections is 50: one process each, plus the server's own
     mem_limit: 768m
     cpus: 1.0
     healthcheck:
@@ -60,36 +72,49 @@ services:
       - ${GMSHIELD_CERTS:-~/gmshield-ci/certs}/redis:/certs:ro
     tmpfs: ["/run/gmshield-redis:size=1m"]
     security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_READ_SEARCH, SETGID, SETUID]
+    pids_limit: 128
     mem_limit: 256m
     cpus: 0.5
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli --tls --cacert /certs/ca.crt -h localhost --user probe --no-auth-warning ping | grep -q PONG"]
+      # One process, no shell and no pipe: `-e` makes redis-cli exit non-zero on any error reply. A check that
+      # times out is killed by Docker; a pipeline's other processes would be left to redis-server, which does
+      # not collect them, and each one left counts against pids_limit until the container restarts.
+      test: ["CMD", "redis-cli", "-e", "--tls", "--cacert", "/certs/ca.crt", "-h", "localhost", "--user", "probe", "--no-auth-warning", "ping"]
       interval: 30s
       timeout: 5s
       retries: 5
       start_period: 30s
       start_interval: 2s
 
-  qdrant:              # vectors for retrieval; TLS, one API key (held by the worker)
+  qdrant:              # vectors for retrieval; TLS, one API key (held by the worker); the server runs as 10002
     # 1.20.0 (AD-10, Story 2.1): sparse vectors with the idf modifier and tenant indexes, as the worker's
     # qdrant-client 1.20.0 expects. Moved from 1.15.4 while the volume held no collection (2026-11-18): Qdrant
     # upgrades stored data one minor version at a time, so a later move with data must step through each one.
     image: qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
     container_name: qdrant
     restart: unless-stopped
+    entrypoint: ["/bin/sh", "/gmshield/start.sh"]
     environment:
       QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?run deploy/data-credentials.sh}
       QDRANT__SERVICE__ENABLE_TLS: "true"    # REST (6333) and gRPC (6334)
       QDRANT__SERVICE__VERIFY_HTTPS_CLIENT_CERTIFICATE: "false"
       QDRANT__TLS__CERT: /certs/tls.crt
-      QDRANT__TLS__KEY: /certs/tls.key
+      QDRANT__TLS__KEY: /run/gmshield-qdrant/tls.key     # start.sh's copy, the server's user alone reads it
       QDRANT__TLS__CA_CERT: /certs/ca.crt
       QDRANT__TELEMETRY_DISABLED: "true"
+      QDRANT_INIT_FILE_PATH: /run/gmshield-qdrant/.qdrant-initialized   # the image's folder is root's
     networks: [work]
     volumes:
       - qdrant_data:/qdrant/storage
+      - ./qdrant/start.sh:/gmshield/start.sh:ro
       - ${GMSHIELD_CERTS:-~/gmshield-ci/certs}/qdrant:/certs:ro
+    tmpfs: ["/run/gmshield-qdrant:size=1m"]
     security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_READ_SEARCH, SETGID, SETUID]
+    pids_limit: 512
     mem_limit: 1g
     cpus: 0.75
     healthcheck:       # the image has no HTTP client: the REST port accepting connections is enough
@@ -110,6 +135,8 @@ services:
     networks: [registry]
     volumes: ["registry_data:/var/lib/registry"]
     security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]      # root inside, but with no capability; its files are its own
+    pids_limit: 128
     mem_limit: 256m
     cpus: 0.5
 
@@ -122,6 +149,7 @@ services:
     networks: [edge, app, model, outbound]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
+    pids_limit: 16
     mem_limit: 16m
     cpus: 0.1
 

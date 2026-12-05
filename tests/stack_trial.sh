@@ -5,7 +5,8 @@
 # of infra/compose.yaml (project gmshield-trial, containers trial-*, networks gmtrial-* on 172.29.0.0/16,
 # no external volume, registry on 127.0.0.1:15999) with deploy/stack.sh, runs tests/stack_check.sh
 # against it, and with a backend image also starts that image the way the pipeline deploys it and waits
-# for its health. Everything it created is removed at the end, including the trial's own volumes.
+# for its health. It then runs tests/qdrant_owner_trial.sh (a volume of its own). Everything it created is
+# removed at the end, including the trial's own volumes.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(dirname "$HERE")
@@ -38,6 +39,10 @@ bash "$REPO/deploy/data-credentials.sh" >/dev/null
 bash "$REPO/deploy/stack.sh" up
 rc=0
 bash "$HERE/stack_check.sh" || rc=1
+# Security report F7: Qdrant's files change owner at the first start of the new setup. On a volume of its
+# own: nothing is lost on the way there, nor on the way back to the previous setup.
+echo; echo "== Qdrant on a volume the previous setup wrote, and back (tests/qdrant_owner_trial.sh)"
+bash "$HERE/qdrant_owner_trial.sh" || rc=1
 
 if [ -n "$BACKEND_IMAGE" ]; then
   echo; echo "== The backend image $BACKEND_IMAGE, deployed as the pipeline does"
