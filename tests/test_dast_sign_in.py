@@ -231,6 +231,19 @@ class HookTest(unittest.TestCase):
         self.assertEqual(calls, [("1", "500"), ("501", "500")])
         self.assertNotIn(TOKEN, printed)
 
+    def test_status_lines_without_a_reason_phrase_count(self):
+        """As ZAP recorded the backend's answers in develop run 20261205-005554-c339f157: no reason phrase after
+        the code, and "HTTP/1.0 0" for a request that got no answer."""
+        def answer(response):
+            return {**self.message(200), "responseHeader": response}
+        page = [answer("HTTP/1.1 404\r\nContent-Type: application/json\r\n\r\n"),
+                answer("HTTP/1.1 201\r\nContent-Length: 0\r\n\r\n"),
+                answer("HTTP/1.1 401\r\nContent-Length: 0\r\n\r\n"),
+                answer("HTTP/1.1 403\r\n\r\n"),
+                answer("HTTP/1.0 0\r\n\r\n")]
+        printed, _ = self.shutdown([page])
+        self.assertIn("GMshield sign-in hook: 2 signed-in answers", printed)
+
     def test_a_count_that_fails_prints_no_count_line(self):
         zap = types.SimpleNamespace(core=types.SimpleNamespace(messages=mock.Mock(side_effect=OSError("down"))))
         out = io.StringIO()
