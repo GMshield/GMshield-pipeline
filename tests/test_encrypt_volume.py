@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests import parallel
+
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "deploy" / "encrypt-volume.sh"
 STUB = Path(__file__).resolve().parent / "fixtures" / "encrypt-volume" / "stub.py"
@@ -332,6 +334,11 @@ class EncryptVolumeTest(unittest.TestCase):
         if shutil.which("shellcheck"):
             res = subprocess.run(["shellcheck", str(SCRIPT)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stdout)
+
+
+def load_tests(loader, tests, pattern):
+    """Side by side: each test has its own folder and spends its time in child processes."""
+    return parallel.Suite(tests)
 
 
 if __name__ == "__main__":
