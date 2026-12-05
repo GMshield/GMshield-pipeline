@@ -756,6 +756,18 @@ The data stack (Postgres, Redis, Qdrant, the registry) is versioned here, in
 `infra/` to `~/stack` (keeping `.env` and `redis-users.acl`), starts or updates it, waits until it is
 healthy and creates the backend's role and database when absent. Never edit `~/stack` by hand.
 
+Its last step looks after the apps. A container that is replaced may come back at another address, and an
+app that holds connections to the old one is slow to find the new one (on 2026-12-05 Redis came back at
+the address Qdrant had, and the backend retried the old one for ten minutes, its health check failing
+meanwhile). So when the run
+replaced the container of `postgres`, `redis` or `qdrant` (its id before `compose up` differs from the one
+after the stack is healthy), `up` restarts each app named in `GMSHIELD_STACK_RESTART` that is running, and
+says which and why. The default is `gmshield-backend`; several names are separated by spaces; set to
+empty, nothing is restarted (`tests/stack_trial.sh` sets it so: a trial never restarts production's
+backend). Nothing is restarted either when no container was replaced or when the service had no container
+before the run (a first deploy). A restarted app needs time to start before `tests/stack_check.sh` finds
+it healthy.
+
 | Network | Subnet | Internet | Members |
 |---|---|---|---|
 | `gmshield-edge` | 172.30.1.0/24 | no | frontend (later the tunnel) |
@@ -873,7 +885,11 @@ XREADGROUP XACK XAUTOCLAIM XCLAIM XPENDING` on the two work streams (the backend
 (mode 700, mounted nowhere) and a 365-day leaf for `postgres`, `redis` and `qdrant` in
 `~/gmshield-ci/certs/<service>/` (`tls.crt`, `tls.key`, `ca.crt`); `worker` and `frontend` get `ca.crt`
 only. Clients verify the chain and the host name. `issue --renew` replaces the leaves (then `stack.sh
-up` again); `check` warns about anything expiring within 30 days and always exits 0.
+up` again); `check` warns about anything expiring within 30 days and always exits 0. `pending` changes
+nothing: it prints one line for each thing `issue` would create or replace (the authority, a leaf, a
+folder's `ca.crt`) and exits 1, or says that nothing is pending and exits 0. It asks the questions `issue`
+asks, so it shows what a merge added (a new leaf, a new client folder) before anything is written; the
+modes `issue` also sets are not looked at.
 
 **The backend's HTTPS listener (L9 part A).** `certs.sh issue` also puts a 365-day leaf named
 `gmshield-backend` in `~/gmshield-ci/certs/backend/`. Its key is mode 644: the backend runs as uid 10001
@@ -924,7 +940,8 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
    Gmail shows may stay); the backend mails through `smtp.gmail.com:587` (STARTTLS) and refuses to start with
    sign-up on and no app password.
 4. `bash deploy/stack.sh up` (also after `certs.sh issue --renew` or a new account list: it recreates
-   each service whose certificates, accounts or start script changed since the last successful `up`)
+   each service whose certificates, accounts or start script changed since the last successful `up`, then
+   restarts the backend if it is running, as described above)
 5. `sudo bash deploy/secure-ollama.sh apply`
 6. On the workstation: in `~/.ssh/config`, change the Ollama forward of `roberto-server` to
    `LocalForward 11434 172.30.5.1:11434` (Ollama no longer listens on 127.0.0.1).
@@ -932,7 +949,18 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
    session before closing that one.
 8. `bash tests/stack_check.sh`: every row of the story's I/O matrix against the live stack
    (`tests/stack_trial.sh [backend image]` runs the same checks against a throwaway copy of the stack,
-   then `tests/qdrant_owner_trial.sh`: Qdrant on a volume the previous setup wrote, and back).
+   then `tests/qdrant_owner_trial.sh`: Qdrant on a volume the previous setup wrote, and back). Two kinds of
+   row keep the check honest about the server:
+   - *The apps' health.* The backend's and the frontend's health addresses must answer from inside their
+     networks (`gmshield-app`, `gmshield-edge`; the names and addresses are the monitor's, `HEALTH` in
+     `gmshield_ci/monitor.py`): every other row can pass while an app is down. An app that is not deployed
+     is a SKIP, and against a trial copy, which has nothing to do with production's apps, the rows are one
+     SKIP.
+   - *Reruns.* The check reruns `certs.sh issue` only when `certs.sh pending` reports nothing. Otherwise the
+     row fails, lists what is pending and names the command (`bash deploy/certs.sh issue`), and nothing is
+     issued: a check does not change the server. `data-credentials.sh` is still rerun for real: it
+     generates a secret a merge added, and after a backend release it moves the backend's address to HTTPS
+     (above); that section then reports a FAIL, once.
 
 The apps publish no host port. To reach one by hand, use its address on `gmshield-app` from the server
 (`curl http://$(docker inspect -f '{{(index .NetworkSettings.Networks "gmshield-app").IPAddress}}'

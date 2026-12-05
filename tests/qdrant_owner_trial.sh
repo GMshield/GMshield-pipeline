@@ -30,10 +30,22 @@ FAILS=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS + 1)); }
 
-# A throwaway certificate (its own authority) and API key; the key is mode 600, as on the server.
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout "$T/tls.key" -out "$T/tls.crt" \
-  -days 2 -subj /CN=qdrant -addext 'subjectAltName=DNS:qdrant' >/dev/null 2>&1 || { echo "openssl failed"; exit 1; }
-cp "$T/tls.crt" "$T/ca.crt"; chmod 600 "$T/tls.key"; chmod 644 "$T/tls.crt" "$T/ca.crt"; chmod 755 "$T"
+# A throwaway authority, a leaf it signs and an API key; the key is mode 600, as on the server. Both
+# certificates carry the extensions deploy/certs.sh gives them (make_ca, make_leaf). One self-signed
+# certificate used to be both: curl 8.20 with OpenSSL 4 (roberto-server) refuses that (verify result 50,
+# while `openssl verify` accepts it), and the trial stopped at step 1.
+EC=(-newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc)
+printf '%s\n' "subjectAltName=DNS:qdrant" "basicConstraints=critical,CA:FALSE" \
+  "keyUsage=critical,digitalSignature" "extendedKeyUsage=serverAuth" \
+  "subjectKeyIdentifier=hash" "authorityKeyIdentifier=keyid" > "$T/leaf.ext"
+openssl req -x509 "${EC[@]}" -keyout "$T/ca.key" -out "$T/ca.crt" -days 2 -subj "/CN=trial authority" \
+    -addext "basicConstraints=critical,CA:TRUE,pathlen:0" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" >/dev/null 2>&1 &&
+  openssl req "${EC[@]}" -keyout "$T/tls.key" -out "$T/tls.csr" -subj /CN=qdrant >/dev/null 2>&1 &&
+  openssl x509 -req -in "$T/tls.csr" -CA "$T/ca.crt" -CAkey "$T/ca.key" -set_serial "0x$(openssl rand -hex 16)" \
+    -days 2 -extfile "$T/leaf.ext" -out "$T/tls.crt" >/dev/null 2>&1 || { echo "openssl failed"; exit 1; }
+rm -f "$T/ca.key" "$T/tls.csr" "$T/leaf.ext"       # the folder is mounted into the container
+chmod 600 "$T/tls.key"; chmod 644 "$T/tls.crt" "$T/ca.crt"; chmod 755 "$T"
 KEY=$(openssl rand -hex 16)
 printf 'api-key: %s\nContent-Type: application/json\n' "$KEY" > "$T/headers"; chmod 600 "$T/headers"
 docker rm -f "$NAME" >/dev/null 2>&1; docker volume rm "$NAME" >/dev/null 2>&1

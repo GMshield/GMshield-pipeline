@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests import parallel
+
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "deploy" / "stack.sh"
 STUB = Path(__file__).resolve().parent / "fixtures" / "stack" / "stub.py"
@@ -62,6 +64,9 @@ class StackTest(unittest.TestCase):
 
     def recreated(self) -> list[str]:
         return [c for c in self.calls() if "--force-recreate" in c]
+
+    def restarted(self) -> list[str]:
+        return [c.removeprefix("restart ") for c in self.calls() if c.startswith("restart ")]
 
     def psql_input(self) -> str:
         p = Path(str(self.log) + ".psql")
@@ -179,9 +184,66 @@ class StackTest(unittest.TestCase):
         self.up(STUB_OLD_NETWORK="1")
         self.assertIn("network rm rpg_default", self.calls())
 
+    # ---------- the apps after a replaced container ----------
+    def test_a_first_deploy_and_an_unchanged_stack_restart_no_app(self):
+        res = self.up()                                      # every service is created, then recreated (no stamps)
+        self.assertIn("==> 6/6 Restart the apps", res.stdout)
+        self.assertIn("postgres redis qdrant had no container before this run (a first deploy)", res.stdout)
+        self.assertIn("no container was replaced: nothing to restart", res.stdout)
+        res = self.up()
+        self.assertNotIn("had no container", res.stdout)
+        self.assertIn("no container was replaced: nothing to restart", res.stdout)
+        self.assertEqual(self.restarted(), [])
+
+    def test_a_replaced_container_restarts_the_running_backend_last(self):
+        """2026-12-05: Redis came back at another address and the backend retried the old one for ten minutes."""
+        self.up()
+        (self.home / "certs" / "redis" / "tls.crt").write_text("renewed\n")
+        self.log.write_text("")
+        res = self.up()
+        self.assertEqual(self.restarted(), ["gmshield-backend"])
+        self.assertIn("replaced: redis\n", res.stdout)
+        self.assertIn("restarted gmshield-backend", res.stdout)
+        calls = self.calls()                                 # once the services are healthy and the role is set
+        self.assertGreater(calls.index("restart gmshield-backend"), max(i for i, c in enumerate(calls) if " psql " in c))
+        self.log.write_text("")
+        res = self.up(STUB_COMPOSE_REPLACES="postgres qdrant")    # Compose replaced them by itself: no stamp changed
+        self.assertEqual(self.recreated(), [])
+        self.assertIn("replaced: postgres qdrant\n", res.stdout)
+        self.assertEqual(self.restarted(), ["gmshield-backend"])
+
+    def test_the_apps_to_restart_are_named_by_a_variable_and_must_be_running(self):
+        self.up()
+        res = self.up(STUB_COMPOSE_REPLACES="redis", GMSHIELD_STACK_RESTART="")
+        self.assertIn("GMSHIELD_STACK_RESTART is empty: nothing restarted", res.stdout)
+        res = self.up(STUB_COMPOSE_REPLACES="redis", STUB_STOPPED="gmshield-backend")
+        self.assertIn("gmshield-backend is not running: not restarted", res.stdout)
+        self.assertEqual(self.restarted(), [])
+        self.up(STUB_COMPOSE_REPLACES="redis", GMSHIELD_STACK_RESTART="gmshield-backend gmshield-worker other",
+                STUB_STOPPED="other")
+        self.assertEqual(self.restarted(), ["gmshield-backend", "gmshield-worker"])
+
+    def test_a_restart_that_fails_fails_the_run_and_names_the_command(self):
+        self.up()
+        res = self.run_script("up", STUB_COMPOSE_REPLACES="redis", STUB_RESTART_FAILS="1")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("could not restart gmshield-backend: run docker restart gmshield-backend", res.stderr)
+        self.assertNotIn("DONE", res.stdout)
+
+    def test_the_trial_restarts_no_app(self):
+        """tests/stack_trial.sh runs on roberto-server beside production, whose backend the default names."""
+        trial = (REPO / "tests" / "stack_trial.sh").read_text()
+        self.assertRegex(trial, r"(?m)^export GMSHIELD_STACK_RESTART=$")
+        self.assertLess(trial.index("export GMSHIELD_STACK_RESTART="), trial.index('deploy/stack.sh" up'))
+
     def test_usage(self):
         self.assertEqual(self.run_script().returncode, 2)
         self.assertEqual(self.run_script("down").returncode, 2)
+
+
+def load_tests(loader, tests, pattern):
+    """Side by side: each test has its own folder and spends its time in child processes."""
+    return parallel.Suite(tests)
 
 
 if __name__ == "__main__":
