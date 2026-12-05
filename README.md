@@ -138,6 +138,16 @@ these options existed. The template documents each option and its default; in sh
 
 Env keys (`[deploy].env`, `[staging].env`) must be variable names (`[A-Za-z_][A-Za-z0-9_]*`).
 
+**Log allowance.** The production container of each of the three apps (the containers built from a contract) is
+created with `--log-driver json-file --log-opt max-size=50m --log-opt max-file=5` (`PROD_LOG_DRIVER` and
+`PROD_LOG_OPTS` in [`gmshield_ci/config.py`](gmshield_ci/config.py); security report F12): Docker keeps its last
+5 log files of 50 MB each, 250 MB a container, where the server's default is 3 files of 10 MB. The driver is set
+for the container, so the two options hold whatever the daemon's default driver is; the daemon's settings are
+untouched. There is no contract key for it. The data services, the CI services and staging containers keep the
+daemon's default. A container keeps the allowance it was created with, so each app gets it at its next release:
+`docker inspect --format '{{.HostConfig.LogConfig}}' gmshield-backend` then shows
+`{json-file map[max-file:5 max-size:50m]}`. The logs stay on the server only.
+
 **Authenticated scans.** With `[dast.sign_in]`, develop's DAST stage signs the staging copy in after its
 health probe. `"google-stand-in"`: from inside the run's network, with the ZAP image's curl and the
 `[dast].auth_header`, `POST /api/v1/sign-in/google`, then `POST /api/v1/sign-in/google/callback` with the
@@ -408,7 +418,8 @@ snapshot into it. Copy the R2 token off the server too.
 Every 5 minutes, and 2 minutes after each boot (`gmshield-monitor.timer`), the service `gmshield-monitor` runs
 `python3 -m gmshield_ci monitor --once` ([`gmshield_ci/monitor.py`](gmshield_ci/monitor.py)) as roberto in
 `ci.slice`, also while CI is `PAUSED`. It only reads: restarts stay with `ai-healthcheck` and Docker's restart
-policies. No new container runs for it but one short probe per app.
+policies. No new container runs for it but one short probe per app. The seventh check, `security.events`, is
+security report F12's (below the table).
 
 | Code | Fails when | Part |
 |---|---|---|
@@ -418,39 +429,122 @@ policies. No new container runs for it but one short probe per app.
 | `cert.expiring` | the authority or a leaf under `~/gmshield-ci/{ca,certs}` expires within 30 days, or cannot be read (`reason: unreadable`) | `authority` or the service, with `daysLeft` |
 | `backup.missing` | `gmshield-backup.timer` is installed and `state/backups/history.jsonl` has no `backup.done` or no `restore_test.passed` in the last 26 hours (a timer installed less than 26 hours ago is not late yet); without the timer the check is skipped and the run's line says so | the missing event |
 | `jobs.failing` | 3 or more jobs (all kinds together) reached `failed` in the last 60 minutes, read with `psql` in the `postgres` container (`JOBS_SQL`); Postgres unreachable or the query failed (psql exit 3): the line `jobs.unknown` with that reason, and the check is not judged (`app.down` covers postgres) | `jobs`, with the counts by kind and up to 10 job ids per kind |
+| `security.events` | the backend's log of the last 60 minutes (`docker logs --since 60m gmshield-backend`) holds a watched event (the table below): one of the five that count at once, or a threshold reached; a log that cannot be read (Docker slow or down, the container missing, the read past 60 s) is the line `security.unknown`, and the check is not judged | the event's name, with `count`, `windowMinutes` and `newest` |
+
+**Security events** (`security.events`, security report F12). The backend already logs what signals tampering or
+an attack; this check reads those lines and mails their names and counts.
+
+| Event in the backend's log | Means | A problem from |
+|---|---|---|
+| `vault.seal_failed` | a sealed field (one that grants power) does not match its signature | 1, at once |
+| `vault.integrity_failed` | a stored value did not decrypt under its binding (entity, field, row, owner), or is not in the vault's format | 1, at once |
+| `vault.data_key_failed` | an account's data key is missing or did not unwrap under the master key | 1, at once |
+| `session.ended` with `reason` `token_reused` | a session token already replaced was presented again, and the session was ended (the same event with another reason, such as `sign_out`, is not watched) | 1, at once |
+| `audit.append_failed` | the audit entry of a reused session token could not be written. The backend logs this event in one place only today (`Sessions.java`), always right after a `session.ended` line with `token_reused`, so such an incident gives two mails, one per event | 1, at once |
+| `request.refused` with `reason` `service.unauthenticated` | a caller of `/api/v1` or `/internal/v1` without the frontend's or the worker's credential | 3 in 60 minutes. A release or a credential change that leaves the two sides out of step for a moment can reach it, and then gives one mail and its `.cleared` mail 24 hours later |
+| `guard.refused` | a caller made to wait by the guard (sign-in, the current password, sign-up and recovery requests, the day's mail limit) | 20 in 60 minutes |
+
+- **At once:** the five first events are facts that happened, not a state that may flap, so their problem opens
+  and is mailed by the first run that sees one, within 5 minutes, also while the boot report waits. When that
+  wait ends with the event still in the window, the boot report is `server.started_degraded`, naming
+  `security.events:<event>` among its codes, and no second problem mail goes for it. The two thresholds follow
+  the usual rule (the second failing run in a row); below its threshold an event is the line `security.seen`
+  only. The day's mail cap is the monitor's. An opening mail that could not go (the cap, a mail refused) is tried
+  again on every run, also once the event is no longer found, while the log cannot be read and while the boot
+  report waits (then with the last count and
+  `note: no longer found at or above its threshold: the last count is shown`), and the problem never clears
+  before that mail went. An at-once event seen while the `.cleared` mail of an earlier one is still unsent is a
+  new incident, mailed in that run.
+- **After the opening mail, further occurrences give no mail except the daily reminder.** While the event is
+  found, the reminder goes every 24 h (`note: still open`). When it is not found, a reminder goes 24 h after
+  the last mail only if the event came again since that mail (a later `newest`, or a larger `count`, than the
+  mail told), with the last count and `note: seen again since the last mail; …`. So five incidents in a day are
+  an opening mail (`count` of the first), one reminder a day later (`count` and `newest` of the last) and the
+  `.cleared` mail, which holds the last `count` and `newest` too. Read the log (below) for what came between.
+- **One problem per event,** `security.events:<event>`. A line or a mail holds the event's name, `count` (how
+  many in the window), `windowMinutes` (60) and `newest` (the time of the newest one, UTC; the word `unknown`
+  when no counted line has a readable `timestamp`): never another field of the log, an id, a reason or a line of
+  it. To see the lines, with their ids, on the server (`2>&1`: both of the container's streams):
+  `docker logs --since <time> gmshield-backend 2>&1 | grep '"event":"<event>"'`, followed for `session.ended` by
+  `| grep '"reason":"token_reused"'` and for `request.refused` by `| grep '"reason":"service.unauthenticated"'`
+  (the same events with other reasons are not watched). `<time>` is an hour before the mail's `newest`, written
+  as that field is (`docker logs --since` takes an RFC 3339 time, such as `2026-12-05T08:00:00Z`): a mail can
+  come hours after its event (a late opening mail, one held back by the day's cap, the reminder, `.cleared`), so
+  a relative `--since 90m` would miss it. After a release the old container's lines are gone (the release limit
+  below).
+- **What counts as an event:** the parsed `event` field (and `reason`, for the two events that name one) of a
+  line that is one JSON object. A watched name inside another field, or in a line that is not JSON (a stack
+  trace, a library's text), counts for nothing.
+- **`security.events.cleared` means "none seen for 24 hours", not "resolved":** a security problem is held open,
+  with no `.cleared` line or mail, until 24 hours (`SECURITY_HOLD`) after a run last saw the event in the window,
+  at or above its threshold; that time is `seen` in the problem's entry of `state/monitor/state.json`. Meanwhile
+  each run's last line names it in `held`. The reason: an
+  outsider can repeat a reused token or failed sign-ins at will, and an event that comes and goes must not cost a
+  mail an hour: cleared after 60 quiet minutes, one such event would cost two mails every 65 minutes, and the two
+  an outsider can cause (`session.ended` and `guard.refused`) flapping together four, which uses up the day's 20
+  in about 5 hours and silences every other alert until midnight UTC (one alone: about 11 hours). So such an
+  event gives its opening mail and the daily reminder at most. Nothing was repaired by the
+  monitor, and what caused the event is still to be understood. A threshold event seen in one run only never
+  opened and is dropped as before; `security.events:unjudged` and every other check clear on their first passing
+  run.
+- **The window is read again each run:** no cursor and no state file, so nothing to lose or corrupt. The price
+  is two limits.
+  - **The release limit.** A release replaces the backend's container, and later runs read the new one only. An
+    at-once event the old container logged after the monitor's last run before the release (up to 5 minutes,
+    plus the time the release itself takes) is never mailed; the events it logged before that run were counted
+    then, and a threshold count starts again from zero. A problem already open is not cleared by the release: it
+    holds for 24 hours from when it was last seen, like any other. The old container's log is gone once the
+    release discards `gmshield-backend-previous`. The same holds for anything else that removes the container.
+  - **The gap limit.** An event is counted only if a run reads the log within 60 minutes of it. When no run could
+    for an hour or more (the monitor stopped, or its reads failing: the `security.events:unjudged` mail says so),
+    the events older than the window were never counted: read the log by hand after such a gap.
+- **A log of any size:** it is read as a stream, 64 KiB at a time, and only the counts are kept; a line above
+  64 KiB is skipped. The read has 60 s (`LOGS_TIMEOUT`); when it fails or runs out of time the check is not judged
+  (never "no event") and no problem clears, though what was read before still counts, and after 12 such runs it
+  is the problem `security.events:unjudged`. A log as large as the whole allowance (5 files, 250 MB, 742,573
+  lines, all within the window) was read in 2.6 s on four CPUs of the workstation, with the process at 25 MB.
 
 A problem (one code and part) opens on its second failing run in a row, so within 10 minutes; a single miss is a
-line only. It is mailed when it opens, again every 24 h while it lasts (`note: still open`), and once when it
-clears (`<code>.cleared`). A mail that cannot be sent is the line `alert.not_sent` and is tried again on the next
-run. At most 20 monitor mails sent a UTC day (a mail refused or not sent does not count): past that, one
-`monitor.mail_cap` line and no more mails until midnight UTC. A check not judged for 12 runs in a row (an hour) is
-itself a problem, `<code>:unjudged` (with `runs`), mailed and cleared like any other. Three monitor runs in a row
-that fail (`monitor.failed`, `monitor.timeout`) mail `monitor.failing` once (part `monitor`, with `runs` and
-`errorType`); the next run that ends normally resets the count (`state/monitor/failures.json`). The mails go
+line only (the at-once security events open on the first). It is mailed when it opens, again every 24 h while it
+lasts (`note: still open`), and once when it clears (`<code>.cleared`): on the first run that finds it no more,
+but a security event 24 hours after it was last seen (above). A mail that cannot be sent is the line
+`alert.not_sent` and is tried again on the next run. At most 20 monitor mails sent a UTC day (a mail refused or
+not sent does not count): past that, one `monitor.mail_cap` line and no more mails until midnight UTC. A check not
+judged for 12 runs in a row (an hour) is itself a problem, `<code>:unjudged` (with `runs`), mailed and cleared
+like any other. Three monitor runs in a row that fail (`monitor.failed`, `monitor.timeout`) mail
+`monitor.failing` once (part `monitor`, with `runs` and `errorType`); the next run that ends normally resets the
+count (`state/monitor/failures.json`). The mails go
 through the backups' alert channel ([`gmshield_ci/alerts.py`](gmshield_ci/alerts.py), one sender and one address
 for both): the Resenha Gmail sender to `GMSHIELD_BACKUP_ALERT_TO` in `backup.env`. The backups' own mails
 (`backup.failed`, `backup.offsite_failed`, `restore_test.failed`) are unchanged.
 
 **After a reboot** (a new boot id) the runs wait, up to 10 minutes after the boot, for every check to pass (the
-line `server.starting`, no problem mail meanwhile), then mail `server.started` with the boot time and "N of N parts
+line `server.starting`; no problem mail meanwhile, except the at-once security events and a security event's
+opening mail still owed), then mail `server.started` with the boot time and "N of N parts
 up" (N: the 7 containers, the units and the mount), or `server.started_degraded` with the failing codes in `codes`,
 the checks not judged in `unjudged`, and "N of M parts up, K not judged" when some are; that mail counts as the
-opening mail of each problem it names (one already open keeps its start), whose `.cleared` mail follows. The first
-run after the install only records the boot id.
+opening mail of each problem it names (one already open keeps its start), whose `.cleared` mail follows. The
+report tells what the checks find at boot: a held security problem whose event is no longer found does not make
+it "degraded" (it is in `held` on the run's last line). The first run after the install only records the boot id.
 
 Every outcome is one JSON line on standard output (the journal) and in `state/monitor/history.jsonl` (cut back to
 its last 5,000 lines once it passes about 2 MB): `monitor.ok` (with `skipped` and `unknown` when there are), each
-failing check's code, `monitor.problems`, `<code>.cleared`, `server.starting`, `server.started`,
+failing check's code, `monitor.problems` (both with `held` when there are some: the open problems this run did
+not find, by name: a security event within its 24 hours, a problem whose check was not judged, or one whose
+`.cleared` mail is still to go; `--dry-run` shows it too), `<code>.cleared`, `server.starting`, `server.started`,
 `server.started_degraded`, `server.boot_recorded`, `alert.sent`, `alert.not_sent`, `alert.deferred`,
-`monitor.mail_cap`, `app.unknown`, `jobs.unknown`, `unit.unknown`, `disk.unknown`, `monitor.busy`,
+`monitor.mail_cap`, `app.unknown`, `jobs.unknown`, `unit.unknown`, `disk.unknown`, `security.unknown`,
+`security.seen`, `monitor.busy`,
 `monitor.out_of_time`, `monitor.timeout`, `monitor.failed`, `monitor.failures_unsaved`, `monitor.state_reset` and
 `monitor.state_unsaved`. Lines and mails carry ids, codes and counts only: no library content, username, email
 address, secret or material name. Open problems, the day's mail count, the runs each check went unjudged and the
-boot id are in `state/monitor/state.json`.
+boot id are in `state/monitor/state.json`; a security event's problem also keeps there `seen` (when a run last
+found it), `fields` (its last count, window and newest time) and `told` (those of its last mail).
 
 Time limits: one run at a time (`state/monitor.lock`; systemd starts no second one either); no check starts after
 100 s and no mail after 190 s (what is left goes on the next run); the run stops itself at 250 s, and the unit's
-`TimeoutStartSec` is 280 s, under the timer's 5 minutes.
+`TimeoutStartSec` is 280 s, under the timer's 5 minutes. The log read is the last check and has 60 s, so started at
+100 s it still ends before the mails' limit.
 
 **Install** (once, after this repo is on the server and `backup.env` holds the alert address, see the backups
 above): `sudo bash deploy/install-monitor.sh` (the service, the timer, the pinned ZAP image; `--remove` takes the
@@ -615,7 +709,8 @@ A `done` turn the logs do not show (no `conversation.history_read` line for its 
 line) fails check 1 as "cannot check", not as a leak, and so does an unreadable log, a material whose passage ids
 could not be read, or record lists that could not be read (`recordIdsError`: "record ids unread"). The logs are read
 from 10 minutes before the start with `docker logs --timestamps --since`; when a log's oldest line is later than the
-run's start, the result and summary call it possibly truncated (production rotates logs at 3 x 10 MB).
+run's start, the result and summary call it possibly truncated (production's logs rotate: 5 x 50 MB from each
+app's first release after security report F12, 3 x 10 MB before).
 
 Exit status: 0 when every check passes; 1 when one fails, or when a pipeline run holds the poll lock (it says "try
 again" and makes nothing); 2 when it cannot start (no session file, a stale session: nothing is made, and it says how

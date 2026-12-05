@@ -559,6 +559,13 @@ def volume_name(c: Contract, m: Mount, run_id: str = "") -> str:
 # ---------------------------------------------------------------- docker run arguments
 
 PROD_STOP_TIMEOUT = 60   # seconds; see container_args
+# The log the production container of each app keeps (security report F12): 5 files of 50 MB, where Docker's default
+# on the server is 3 of 10 MB, so the trail the monitor's security.events check reads outlives a busy day. The driver
+# is named for the container (a container option, not a daemon setting): the two options are json-file's, and with
+# another default driver docker create would refuse them and every release would fail. Staging containers are
+# throwaway and keep the daemon's default.
+PROD_LOG_DRIVER = "json-file"
+PROD_LOG_OPTS = ("max-size=50m", "max-file=5")
 
 
 def container_args(c: Contract, s: Settings, role: str, *, name: str, image: str, network: str,
@@ -602,6 +609,10 @@ def container_args(c: Contract, s: Settings, role: str, *, name: str, image: str
     # Never without one (security report F7): a runaway or hostile process cannot fork until the host has no
     # process left for the other containers.
     cmd += ["--pids-limit", str(c.pids_limit)]
+    if role == "production":
+        cmd += ["--log-driver", PROD_LOG_DRIVER]
+        for opt in PROD_LOG_OPTS:
+            cmd += ["--log-opt", opt]
     if c.read_only:
         cmd += ["--read-only"]
     if c.user:
