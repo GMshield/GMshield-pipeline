@@ -791,16 +791,20 @@ plan|apply|status|remove` (after `stack.sh up`, since it needs `gmshield-tunnel`
 sudo and says which checks need root). Every step checks first, a rerun changes nothing, and a failed
 step names itself. `apply` refuses before its first step when a tool or one of the two networks is missing,
 Docker does not use its iptables driver, ufw is not active, or ufw's default for incoming is not deny or
-reject (`ufw status verbose`): with a default of allow, removing rules would close nothing. Run
+reject (`ufw status verbose`): with a default of allow, removing rules would close nothing. It also
+refuses while this server's DNS server (systemd-resolved's list in `/run/systemd/resolve/resolv.conf`, or
+`/etc/resolv.conf` without it) is a private address other than `DNS_SERVER`: the containers' names would
+stop resolving. Run
 `sudo bash deploy/secure-network.sh plan` first: as root it also lists the ufw rules step 5 would remove
 and the ones it would stop at.
 
 - *What a container may send.* A chain of its own, `GMSHIELD-EGRESS`, reached first from Docker's
   `DOCKER-USER` chain for the two subnets. In order: traffic between two containers of the same network
-  passes on to Docker's rules; DNS (port 53, UDP and TCP) passes to any address, because Docker's resolver
-  forwards from the container's network to the router, whose address comes from DHCP; anything else to a
-  private range (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10) is refused; then `gmshield-outbound`
-  may send TCP 443 and 587, and `gmshield-tunnel` port 7844, TCP and UDP, which is all Cloudflare's
+  passes on to Docker's rules; DNS (port 53, UDP and TCP) to the router (`DNS_SERVER=192.168.15.1`)
+  passes, because Docker's resolver forwards from the container's network to the DNS server DHCP names,
+  the router; anything else to a private range (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10) is
+  refused, DNS to any other LAN device included; DNS to a public address passes, so names still resolve if
+  DHCP ever hands out a public DNS server; then `gmshield-outbound` may send TCP 443 and 587, and `gmshield-tunnel` port 7844, TCP and UDP, which is all Cloudflare's
   ["Tunnel with firewall"](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-with-firewall/)
   page requires (read 2026-12-05; its optional update checks on 443 stay closed, so step D3 must start
   `cloudflared` with `--no-autoupdate`; without those destinations it only logs an error, as that page
@@ -820,8 +824,10 @@ and the ones it would stop at.
   IPv6 address reaches port 22. It keeps the removed rules, as `ufw show added` wrote them, in
   `/var/lib/gmshield/secure-network/`. A rule it cannot remove whole (a port list or range that includes
   22, an allow for every port or for every TCP port) stops the step and is named, to be removed by hand.
-  The LAN range is a constant of the script (`LAN=192.168.15.0/24`): **before the router's range changes,
-  change it there and run `apply`**, or SSH stops answering once the server has its new address.
+  The LAN range and the router's address are constants of the script (`LAN=192.168.15.0/24`,
+  `DNS_SERVER=192.168.15.1`): **before the router's range changes, change both there and run
+  `apply`**, or SSH stops answering once the server has its new address, and the containers' names stop
+  resolving.
 - *No lockout.* The two SSH steps refuse to run when this session's SSH client (read from the processes
   above the script, since sudo does not pass `SSH_CONNECTION` on) is outside the LAN, when any established
   connection to port 22 comes from outside it (`ss`: this also covers a session under tmux or screen, a

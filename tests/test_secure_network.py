@@ -29,18 +29,21 @@ LAN_RULE = "allow from 192.168.15.0/24 to any port 22 proto tcp comment 'GMshiel
 OLLAMA_RULES = ["deny 11434/tcp comment 'ollama closed to LAN'",
                 "allow in on gmshield-model from 172.30.5.0/24 to 172.30.5.1 port 11434 proto tcp "
                 "comment 'GMshield worker network to Ollama'"]
+RESOLVED = "run/systemd/resolve/resolv.conf"       # the DNS servers systemd-resolved got from DHCP
 REFUSE = "REJECT --reject-with icmp-admin-prohibited"
 # The whole chain, in order: what the two networks may send to anything that is not the server itself.
 CHAIN = [
     "-s 172.30.6.0/24 -d 172.30.6.0/24 -j RETURN",                       # two containers of one network
     "-s 172.30.8.0/24 -d 172.30.8.0/24 -j RETURN",
-    "-p udp -m udp --dport 53 -j RETURN",                                # DNS, to any address
-    "-p tcp -m tcp --dport 53 -j RETURN",
+    "-d 192.168.15.1/32 -p udp -m udp --dport 53 -j RETURN",             # DNS to the router
+    "-d 192.168.15.1/32 -p tcp -m tcp --dport 53 -j RETURN",
     f"-d 10.0.0.0/8 -j {REFUSE}",                                        # nothing else to a private range
     f"-d 172.16.0.0/12 -j {REFUSE}",
     f"-d 192.168.0.0/16 -j {REFUSE}",
     f"-d 169.254.0.0/16 -j {REFUSE}",
     f"-d 100.64.0.0/10 -j {REFUSE}",
+    "-p udp -m udp --dport 53 -j RETURN",                                # DNS to a public address
+    "-p tcp -m tcp --dport 53 -j RETURN",
     "-s 172.30.6.0/24 -p tcp -m multiport --dports 443,587 -j RETURN",   # outbound: HTTPS and mail submission
     "-s 172.30.8.0/24 -p tcp -m tcp --dport 7844 -j RETURN",             # tunnel: Cloudflare's port
     "-s 172.30.8.0/24 -p udp -m udp --dport 7844 -j RETURN",
@@ -73,6 +76,12 @@ class SecureNetworkTest(unittest.TestCase):
             "chains": {"FORWARD": ["-j DOCKER-USER", "-j DOCKER-FORWARD"], "DOCKER-USER": ["-i eth9 -j DROP"]},
             "units": {}, "reloads": 0}))
         self.log.touch()
+        self.resolv(RESOLVED, "nameserver 192.168.15.1\nnameserver fe80::1298:5fff:fea9:4e30%3\nsearch .\n")
+
+    def resolv(self, path: str, text: str) -> None:
+        f = self.root / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -201,6 +210,48 @@ class SecureNetworkTest(unittest.TestCase):
         self.assertIn("apply would refuse: ufw's default for incoming", self.run_script("plan").stdout)
         self.edit(lambda st: st["ufw"].update({"default": "reject"}))
         self.apply_ok()
+
+    def test_apply_refuses_while_the_dns_server_is_a_private_address_other_than_the_router(self):
+        for server in ("192.168.15.254", "10.0.0.53", "172.16.0.1", "100.64.0.1"):
+            self.resolv(RESOLVED, f"nameserver 192.168.15.1\nnameserver {server}\n")
+            before = self.snapshot()
+            res = self.run_script("apply")
+            self.assertEqual(res.returncode, 1, server)
+            self.assertIn(f"refused: this server's DNS server {server} is a private address other than the router "
+                          "192.168.15.1", res.stderr)
+            self.assertIn("FAILED at step 0", res.stderr)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.mutating_calls(), [])
+            self.assertIn(f"apply would refuse: this server's DNS server {server}", self.run_script("plan").stdout)
+
+    def test_the_router_a_public_dns_server_and_the_local_stub_let_apply_through(self):
+        (self.root / RESOLVED).unlink()
+        for text in ("nameserver 8.8.8.8\nnameserver 1.1.1.1\n", "nameserver 127.0.0.53\noptions edns0\n"):
+            self.resolv("etc/resolv.conf", text)       # without systemd-resolved's list, the host's own file
+            self.assertNotIn("apply would refuse", self.run_script("plan").stdout, text)
+        self.resolv(RESOLVED, "nameserver 192.168.15.1\n")
+        self.resolv("etc/resolv.conf", "nameserver 127.0.0.53\n")    # the stub: systemd-resolved's list decides
+        self.apply_ok()
+
+    def test_apply_refuses_when_it_cannot_read_the_dns_servers(self):
+        (self.root / RESOLVED).unlink()
+        res = self.run_script("apply")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("refused: cannot read this server's DNS servers", res.stderr)
+        self.assertEqual(self.mutating_calls(), [])
+
+    def test_a_chain_that_let_dns_reach_any_private_address_is_replaced_whole(self):
+        """The chain of GMshield-pipeline #79, which let DNS through to every address, LAN devices included."""
+        self.apply_ok()
+        old = [r for r in CHAIN if "192.168.15.1/32" not in r]
+        old = [*old[:2], *old[-6:-4], *old[2:-6], *old[-4:]]
+        self.assertEqual(old[2:4], ["-p udp -m udp --dport 53 -j RETURN", "-p tcp -m tcp --dport 53 -j RETURN"])
+        self.edit(lambda st: st["chains"].update({"GMSHIELD-EGRESS": old}))
+        self.assertIn("[  --] 3 Filter", self.run_script("plan").stdout)
+        res = self.apply_ok()
+        self.assertEqual(res.stdout.count("already done"), STEPS - 1)
+        self.assertEqual(self.st()["chains"]["GMSHIELD-EGRESS"], CHAIN)
+        self.assertEqual(self.st()["chains"]["DOCKER-USER"], [*JUMPS, "-i eth9 -j DROP"])
 
     def test_with_ufw_inactive_no_ssh_step_reads_as_done(self):
         self.edit(lambda st: st["ufw"].update({"active": False, "rules": []}))
