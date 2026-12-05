@@ -2,11 +2,14 @@
 # Deploy: bash deploy/stack.sh up (copies this folder to ~/stack and starts it); never edit ~/stack.
 # Before the first deploy: bash deploy/certs.sh issue && bash deploy/data-credentials.sh
 #
-# - Six networks with fixed names and subnets. Every one is internal except gmshield-outbound, the
-#   only one that routes to the internet. Membership (the apps join through their pipeline contracts):
+# - Seven networks with fixed names and subnets. Five are internal. gmshield-outbound and gmshield-tunnel
+#   route to the internet, and deploy/secure-network.sh filters what each may send (security report F2, F8):
+#   outbound TCP 443 and 587, tunnel Cloudflare's port 7844, both DNS, nothing to a private address.
+#   Membership (the apps join through their pipeline contracts):
 #     frontend  edge, app           backend  app, data, work, outbound
 #     worker    work, model, outbound
 #     postgres  data                redis, qdrant  work
+#     cloudflared (launch step D3, not deployed yet)  edge, tunnel; nothing else ever joins tunnel
 #   Ollama runs on the host and listens on the gmshield-model gateway (172.30.5.1) only
 #   (deploy/secure-ollama.sh); ufw lets the model subnet alone reach it.
 # - The registry keeps 127.0.0.1:5000 (the pipeline pushes from the host) on a network of its own.
@@ -146,7 +149,7 @@ services:
     container_name: gmshield-networks
     restart: "no"
     entrypoint: ["true"]
-    networks: [edge, app, model, outbound]
+    networks: [edge, app, model, outbound, tunnel]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     pids_limit: 16
@@ -154,7 +157,7 @@ services:
     cpus: 0.1
 
 networks:
-  edge:                # frontend; later the tunnel (launch)
+  edge:                # frontend; later cloudflared (launch), which reaches the frontend here
     name: gmshield-edge
     internal: true
     driver_opts: {com.docker.network.bridge.name: gmshield-edge}
@@ -179,10 +182,14 @@ networks:
     internal: true
     driver_opts: {com.docker.network.bridge.name: gmshield-model}
     ipam: {config: [{subnet: 172.30.5.0/24, gateway: 172.30.5.1}]}
-  outbound:            # the only route to the internet (backend, worker)
+  outbound:            # the backend's and the worker's route to the internet: TCP 443 and 587, and DNS
     name: gmshield-outbound
     driver_opts: {com.docker.network.bridge.name: gmshield-out}
     ipam: {config: [{subnet: 172.30.6.0/24, gateway: 172.30.6.1}]}
+  tunnel:              # cloudflared's route to Cloudflare, and nothing else's (F2): port 7844, and DNS
+    name: gmshield-tunnel
+    driver_opts: {com.docker.network.bridge.name: gmshield-tunnel}
+    ipam: {config: [{subnet: 172.30.8.0/24, gateway: 172.30.8.1}]}
   registry:            # the registry alone, for its 127.0.0.1:5000 port
     name: gmshield-registry
     driver_opts: {com.docker.network.bridge.name: gmshield-reg}

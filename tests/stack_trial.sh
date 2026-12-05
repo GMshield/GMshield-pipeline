@@ -7,6 +7,8 @@
 # against it, and with a backend image also starts that image the way the pipeline deploys it and waits
 # for its health. It then runs tests/qdrant_owner_trial.sh (a volume of its own). Everything it created is
 # removed at the end, including the trial's own volumes.
+# The rules of deploy/secure-network.sh name the production subnets, so they never apply to the trial's
+# networks: here those rows of stack_check.sh SKIP, or probe the production networks when the rules are in place.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(dirname "$HERE")
@@ -33,6 +35,10 @@ sed -i -e 's/^name: rpg$/name: gmshield-trial/' \
 if grep -qE 'external: true|name: gmshield-|172\.30\.|^name: rpg' "$T/infra/compose.yaml"; then
   echo "the trial copy still names a live resource; stopping" >&2; exit 1
 fi
+# Every network, renamed: the trial's stack_check.sh probes gmtrial-tunnel as it probes the others.
+for n in edge app data work model outbound tunnel registry; do
+  grep -q "^    name: gmtrial-$n\$" "$T/infra/compose.yaml" || { echo "the trial copy has no network gmtrial-$n; stopping" >&2; exit 1; }
+done
 
 bash "$REPO/deploy/certs.sh" issue >/dev/null
 bash "$REPO/deploy/data-credentials.sh" >/dev/null

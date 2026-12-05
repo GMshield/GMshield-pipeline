@@ -5,6 +5,8 @@
 # printed or put on a command line: passwords reach the check containers through the environment.
 # Side effects, all harmless: the backend's consumer group `workers` exists on both work streams
 # afterwards (the backend creates it anyway), and certs.sh/data-credentials.sh rerun (they change nothing).
+# The rows of security report F2 and F8 (what gmshield-outbound and gmshield-tunnel may send, SSH from the
+# LAN only) run once `sudo bash deploy/secure-network.sh apply` has run on this machine; until then: SKIP.
 #
 # tests/stack_trial.sh runs it against a throwaway copy of the stack with these overrides:
 #   STACK_CHECK_PREFIX  container-name prefix (default none)    STACK_CHECK_NETS  network prefix (default gmshield-)
@@ -45,7 +47,13 @@ export PGPASSWORD REDISCLI_AUTH QAPI
 BACKEND_ENV=$CI_HOME/secrets/backend.env
 WORKER_ENV=$CI_HOME/secrets/worker.env
 CA=$CERTS/backend/ca.crt
-TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+TMP=$(mktemp -d)
+PROBES=()                             # the probe containers of the F2 and F8 rows
+cleanup() {
+  rm -rf "$TMP"
+  if [ "${#PROBES[@]}" -gt 0 ]; then docker rm -f "${PROBES[@]}" >/dev/null 2>&1; fi
+}
+trap cleanup EXIT
 # An authority nobody trusts, for the "unverified certificate" rows.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout "$TMP/other.key" \
   -out "$TMP/other.crt" -days 2 -subj "/CN=another authority" >/dev/null 2>&1
@@ -177,7 +185,7 @@ if docker network inspect gmshield-model >/dev/null 2>&1; then
   case $tags in *embeddinggemma*) pass "ollama: reachable from gmshield-model" ;; *) fail "ollama: not reachable from gmshield-model" ;; esac
   case $tags in *qwen3.5*) fail "ollama: qwen3.5:4b is still installed" ;; *embeddinggemma*) pass "ollama: only embeddinggemma:300m" ;;
                *) fail "ollama: model list unreadable" ;; esac
-  for n in work data app edge outbound registry; do
+  for n in work data app edge outbound tunnel registry; do
     expect refused "ollama: refused from gmshield-$n" docker run --rm --network "gmshield-$n" --entrypoint curl "$CURL_IMAGE" \
       -sS -m 8 "http://$OLLAMA/api/version"
   done
@@ -214,7 +222,7 @@ out=$(GMSHIELD_HOME=$CI_HOME GMSHIELD_STACK=$STACK bash "$REPO/deploy/data-crede
 grep -qE "generated|written" <<<"$out" && fail "data-credentials.sh wrote something on a rerun" || pass "data-credentials.sh: already done"
 [ "$before" = "$(sums)" ] && pass "no secret or certificate changed" || fail "a secret or certificate changed on a rerun"
 
-section "No internet except on outbound"
+section "No internet except on outbound and tunnel"
 for n in "${INTERNAL[@]}"; do
   if [ "$(docker network inspect -f '{{.Internal}}' "$NET$n" 2>/dev/null)" != true ]; then
     fail "$NET$n is missing or not internal"; continue
@@ -223,6 +231,86 @@ for n in "${INTERNAL[@]}"; do
   expect refused "no internet on $NET$n" docker run --rm --network "$NET$n" --entrypoint curl "$CURL_IMAGE" -sS -m 8 -o /dev/null https://example.com
 done
 expect ok "internet on ${NET}outbound" docker run --rm --network "${NET}outbound" --entrypoint curl "$CURL_IMAGE" -sS -m 15 -o /dev/null https://example.com
+# The tunnel network is cloudflared's route to Cloudflare. Port 7844 is the one port that leaves it once
+# deploy/secure-network.sh has run, so this row holds before and after.
+[ "$(docker network inspect -f '{{.Internal}}' "${NET}tunnel" 2>/dev/null)" = false ] && pass "${NET}tunnel routes out" ||
+  fail "${NET}tunnel is missing or internal"
+expect ok "Cloudflare's tunnel port from ${NET}tunnel (region1.v2.argotunnel.com:7844)" docker run --rm --network "${NET}tunnel" \
+  --entrypoint timeout "$CURL_IMAGE" 15 bash -c 'exec 3<>/dev/tcp/region1.v2.argotunnel.com/7844'
+
+section "What the internet-facing networks may send, and SSH from the LAN only (security report F2, F8)"
+# The rules name the production subnets, so these rows always probe the production networks, as the
+# Ollama rows do. A container on gmshield-outbound stands for the backend and the worker; a container on
+# gmshield-tunnel and gmshield-edge stands for cloudflared.
+EGRESS_UNIT=gmshield-egress.service
+tcp() {   # tcp <probe container> <host> <port>: a TCP connection opens within 6 seconds
+  docker exec "$1" timeout 6 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$2" "$3"
+}
+# router_row <probe container> <description> <port>: the router refused from the container. A router that
+# does not answer on that port from the host either would pass the row with or without the filter.
+router_row() {
+  if timeout 6 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$router" "$3" 2>/dev/null; then
+    expect refused "$2 ($router:$3)" tcp "$1" "$router" "$3"
+  else skip "$2 ($router:$3): the router does not answer on that port from this server either, the row would prove nothing"; fi
+}
+if [ ! -f "/etc/systemd/system/$EGRESS_UNIT" ]; then
+  skip "outbound filter and SSH rows: deploy/secure-network.sh apply has not run on this machine (no $EGRESS_UNIT)"
+elif ! docker network inspect gmshield-outbound gmshield-tunnel gmshield-edge >/dev/null 2>&1; then
+  fail "the production networks gmshield-outbound, gmshield-tunnel and gmshield-edge are not all there"
+else
+  state=$(systemctl is-active "$EGRESS_UNIT" 2>/dev/null)
+  [ "$state" = active ] && pass "$EGRESS_UNIT loaded the rules (active)" ||
+    fail "$EGRESS_UNIT is ${state:-unknown}: the rules were not loaded (sudo bash deploy/secure-network.sh status)"
+  [ "$(systemctl is-enabled "$EGRESS_UNIT" 2>/dev/null)" = enabled ] && pass "$EGRESS_UNIT is enabled: it runs at every boot" ||
+    fail "$EGRESS_UNIT is not enabled"
+  systemctl show -p Before "$EGRESS_UNIT" 2>/dev/null | grep -qw docker.service && pass "$EGRESS_UNIT runs before Docker" ||
+    fail "$EGRESS_UNIT does not run before Docker"
+  P_OUT=stack-check-outbound-$$; P_TUN=stack-check-tunnel-$$
+  PROBES=("$P_OUT" "$P_TUN")
+  # --rm: a run that is killed leaves no stopped probe behind (a probe ends by itself after 15 minutes).
+  docker run -d --rm --name "$P_OUT" --label gmshield.scratch=1 --network gmshield-outbound --cap-drop ALL \
+    --entrypoint sleep "$CURL_IMAGE" 900 >/dev/null 2>&1
+  docker create --rm --name "$P_TUN" --label gmshield.scratch=1 --network gmshield-tunnel --cap-drop ALL \
+    --entrypoint sleep "$CURL_IMAGE" 900 >/dev/null 2>&1 &&
+    docker network connect gmshield-edge "$P_TUN" >/dev/null 2>&1 && docker start "$P_TUN" >/dev/null 2>&1
+  router=$(ip -4 route show default 2>/dev/null | awk '{ print $3; exit }')
+  lan=$(ip -4 -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  [ -n "$router" ] && [ -n "$lan" ] || fail "cannot find the router's address and the server's LAN address"
+
+  # gmshield-outbound: TCP 443 and 587 to public addresses, and DNS. Nothing else, and nothing private.
+  expect ok "outbound: names resolve (DNS)" docker exec "$P_OUT" getent hosts example.com
+  expect ok "outbound: a public address on 443 (example.com)" tcp "$P_OUT" example.com 443
+  expect ok "outbound: a public address on 587 (smtp.gmail.com)" tcp "$P_OUT" smtp.gmail.com 587
+  expect refused "outbound: another port (example.com:80)" tcp "$P_OUT" example.com 80
+  expect refused "outbound: Cloudflare's tunnel port is the tunnel network's alone" tcp "$P_OUT" region1.v2.argotunnel.com 7844
+  router_row "$P_OUT" "outbound: a LAN address, the router's web page" 80
+  router_row "$P_OUT" "outbound: a LAN address on an allowed port" 443
+  expect refused "outbound: this server's SSH at the network's gateway (172.30.6.1:22)" tcp "$P_OUT" 172.30.6.1 22
+  expect refused "outbound: this server's SSH at its LAN address ($lan:22)" tcp "$P_OUT" "$lan" 22
+
+  # gmshield-tunnel with gmshield-edge: the frontend and Cloudflare's port 7844, and DNS. Nothing else.
+  expect ok "tunnel: names resolve (DNS)" docker exec "$P_TUN" getent hosts region1.v2.argotunnel.com
+  expect ok "tunnel: Cloudflare's port (region1.v2.argotunnel.com:7844)" tcp "$P_TUN" region1.v2.argotunnel.com 7844
+  if docker inspect gmshield-frontend >/dev/null 2>&1; then
+    expect ok "tunnel: the frontend answers on gmshield-edge (gmshield-frontend:3000)" tcp "$P_TUN" gmshield-frontend 3000
+  else skip "tunnel: the frontend is not deployed here"; fi
+  expect refused "tunnel: a public address on 443 (example.com): only Cloudflare's port leaves" tcp "$P_TUN" example.com 443
+  router_row "$P_TUN" "tunnel: a LAN address, the router's web page" 80
+  router_row "$P_TUN" "tunnel: a LAN address on another port" 443
+  expect refused "tunnel: this server's SSH at the tunnel gateway (172.30.8.1:22)" tcp "$P_TUN" 172.30.8.1 22
+  expect refused "tunnel: this server's SSH at the edge gateway (172.30.1.1:22)" tcp "$P_TUN" 172.30.1.1 22
+  expect refused "tunnel: this server's SSH at its LAN address ($lan:22)" tcp "$P_TUN" "$lan" 22
+  # Running only: a stopped backend has no address, and a connection to nothing is refused with or without rules.
+  if [ "$(docker inspect -f '{{.State.Running}}' gmshield-backend 2>/dev/null)" = true ]; then
+    expect refused "tunnel: the backend by name (it is on neither network)" tcp "$P_TUN" gmshield-backend 8080
+    for a in $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}}' gmshield-backend); do
+      for port in 8080 8443; do
+        expect refused "tunnel: the backend at ${a#*=}:$port (${a%%=*})" tcp "$P_TUN" "${a#*=}" "$port"
+      done
+    done
+  else skip "tunnel: the backend is not running here"; fi
+  docker rm -f "${PROBES[@]}" >/dev/null 2>&1; PROBES=()
+fi
 
 section "Capabilities, users and process limits (security report F7)"
 # What a start script may hold as root before the server runs as its own user (infra/compose.yaml).
@@ -281,6 +369,11 @@ for c in gmshield-backend gmshield-frontend gmshield-worker; do
     [ -z "$(docker port "$c" 2>/dev/null)" ] && pass "$c publishes no host port" || fail "$c publishes a host port"
   fi
 done
+# The tunnel network is cloudflared's alone (F2): anything else on it would share its route out. A probe of
+# this check (stack-check-tunnel-<number>, this run's or another's) is not counted.
+others=$(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' "${NET}tunnel" 2>/dev/null | tr ' ' '\n' |
+         grep -vxE -e "${PFX}cloudflared" -e "stack-check-tunnel-[0-9]+" -e "" | xargs)
+[ -z "$others" ] && pass "${NET}tunnel holds no container but cloudflared" || fail "${NET}tunnel also holds: $others"
 
 section "The backend's HTTPS listener (L9 part A): verified from its two callers' networks"
 # Only once the deployed backend was created with the port (its release after deploy/certs.sh issued the leaf).

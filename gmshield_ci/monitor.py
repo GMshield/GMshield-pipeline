@@ -10,7 +10,8 @@ Run as roberto in ~/gmshield-ci/runner by the unit gmshield-monitor (deploy/inst
 - `app.down`: an expected container is missing, stopped, restarting or Docker-unhealthy, or the backend's or the
   frontend's HTTP health fails, probed once from inside its network (curl -m 10 in the ZAP image, as the deploy
   probes it, with no health check of its own and no wait loop);
-- `unit.down`: an expected systemd unit is not active, or /srv/gmshield is not mounted;
+- `unit.down`: an expected systemd unit is not active (the backup timer and gmshield-egress.service, which loads the
+  outbound filter before Docker, count once their unit file is installed), or /srv/gmshield is not mounted;
 - `disk.full`: the root volume or /srv/gmshield above 85% used;
 - `cert.expiring`: the authority or a leaf under ~/gmshield-ci/{ca,certs} expires within 30 days or cannot be read;
 - `backup.missing`: the backup timer is installed and state/backups/history.jsonl holds no `backup.done` or no
@@ -60,6 +61,8 @@ HEALTH = (("gmshield-backend", "gmshield-app", "http://gmshield-backend:8080/act
           ("gmshield-frontend", "gmshield-edge", "http://gmshield-frontend:3000/api/health"))
 UNITS = ("ollama", "gmshield-ci.timer", "gmshield-dashboard", "ai-healthcheck.timer")
 BACKUP_TIMER = "gmshield-backup.timer"
+# deploy/secure-network.sh: it loads the outbound filter before Docker. Failed, Docker still starts, unfiltered.
+EGRESS_UNIT = "gmshield-egress.service"
 MOUNT = "/srv/gmshield"
 DISKS = ("/", MOUNT)
 DISK_LIMIT = 85                            # percent used, above which disk.full
@@ -241,7 +244,7 @@ def probe(ctx: Context, name: str, network: str, url: str) -> int:
 
 
 def check_units(ctx: Context, survey: Survey, backup_installed: bool) -> None:
-    units = _units(backup_installed)
+    units = _units(ctx, backup_installed)
     r = ctx.run(["systemctl", "is-active", *units], SYSTEMCTL_TIMEOUT)
     states = r.text.splitlines()
     if len(states) != len(units):
@@ -262,8 +265,10 @@ def check_units(ctx: Context, survey: Survey, backup_installed: bool) -> None:
         ctx.journal.line("unit.unknown", exit=m.rc, reason="findmnt failed")
 
 
-def _units(backup_installed: bool) -> list[str]:
-    return [*UNITS, *([BACKUP_TIMER] if backup_installed else [])]
+def _units(ctx: Context, backup_installed: bool) -> list[str]:
+    """The units every run expects, and the two that count once their unit file is installed."""
+    egress_installed = (ctx.units_dir / EGRESS_UNIT).exists()
+    return [*UNITS, *([BACKUP_TIMER] if backup_installed else []), *([EGRESS_UNIT] if egress_installed else [])]
 
 
 def check_disks(ctx: Context, survey: Survey) -> None:
@@ -369,7 +374,7 @@ def _part(value: str) -> str:
 def survey_all(ctx: Context) -> Survey:
     survey = Survey()
     backup_installed = (ctx.units_dir / BACKUP_TIMER).exists()
-    units = _units(backup_installed)
+    units = _units(ctx, backup_installed)
     survey.parts = len(CONTAINERS) + len(units) + 1
     parts = {"app.down": CONTAINERS, "unit.down": (*units, MOUNT)}
     steps = (("app.down", lambda: check_containers(ctx, survey)),

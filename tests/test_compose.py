@@ -1,4 +1,5 @@
-"""infra/compose.yaml: what every service of the data stack must keep (security report F7).
+"""infra/compose.yaml: what every service of the data stack must keep (security report F7), and its
+networks (F2, F8).
 No YAML library: the file is read by its indentation, which is all these checks need.
 Run: python3 -m unittest tests.test_compose -v
 """
@@ -10,15 +11,16 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 COMPOSE = REPO / "infra" / "compose.yaml"
 QDRANT_START = REPO / "infra" / "qdrant" / "start.sh"
+SECURE_NETWORK = REPO / "deploy" / "secure-network.sh"
 # What a start script may need as root before the server runs as its own user: hand files over, read a
 # mode-600 key of another owner, change user. Nothing here reaches the network or the host.
 START_ONLY = {"CHOWN", "DAC_READ_SEARCH", "SETGID", "SETUID"}
 WITH_START_SCRIPT = {"postgres", "redis", "qdrant"}
 
 
-def services(text: str) -> dict[str, dict[str, str]]:
-    """{service: {key: value as written}} for the one-line keys of each service."""
-    block = text.split("\nservices:\n", 1)[1].split("\nnetworks:\n", 1)[0]
+def services(text: str, section: str = "services", until: str = "networks") -> dict[str, dict[str, str]]:
+    """{service: {key: value as written}} for the one-line keys of each service (or of each network)."""
+    block = text.split(f"\n{section}:\n", 1)[1].split(f"\n{until}:\n", 1)[0]
     out: dict[str, dict[str, str]] = {}
     name = ""
     for line in block.splitlines():
@@ -94,6 +96,59 @@ class ComposeTest(unittest.TestCase):
 
     def test_what_the_script_hands_over_is_never_what_a_link_points_to(self):
         self.assertIn(" -exec chown -h ", QDRANT_START.read_text())
+
+
+class NetworksTest(unittest.TestCase):
+    """Seven networks for the apps and the data services, and the registry's own."""
+    INTERNAL = {"edge", "app", "data", "work", "model"}
+    ROUTED = {"outbound", "tunnel", "registry"}
+
+    @classmethod
+    def setUpClass(cls):
+        text = COMPOSE.read_text()
+        cls.services = services(text)
+        cls.networks = services(text, "networks", "volumes")
+
+    def subnet(self, name: str) -> str:
+        return re.search(r"subnet: ([0-9./]+),", self.networks[name]["ipam"]).group(1)
+
+    def bridge(self, name: str) -> str:
+        return re.search(r"com\.docker\.network\.bridge\.name: ([a-z-]+)\}", self.networks[name]["driver_opts"]).group(1)
+
+    def test_only_outbound_tunnel_and_the_registry_route_out(self):
+        self.assertEqual(set(self.networks), self.INTERNAL | self.ROUTED)
+        for name, net in self.networks.items():
+            self.assertEqual(net.get("internal"), "true" if name in self.INTERNAL else None, name)
+            self.assertNotIn("enable_ipv6", net, name)             # the rules of secure-network.sh are IPv4 rules
+
+    def test_every_network_has_its_own_name_subnet_and_bridge(self):
+        for key in (lambda n: self.networks[n]["name"], self.subnet, self.bridge):
+            values = [key(n) for n in self.networks]
+            self.assertEqual(len(set(values)), len(values), values)
+        for name in self.networks:
+            self.assertEqual(self.networks[name]["name"], f"gmshield-{name}")
+            self.assertRegex(self.subnet(name), r"^172\.30\.[1-9]\.0/24$")
+            self.assertLessEqual(len(self.bridge(name)), 15, name)   # Linux refuses a longer interface name
+
+    def test_the_tunnel_network_is_cloudflareds_route_out_and_nothing_elses(self):
+        tunnel = self.networks["tunnel"]
+        self.assertEqual((tunnel["name"], self.subnet("tunnel"), self.bridge("tunnel")),
+                         ("gmshield-tunnel", "172.30.8.0/24", "gmshield-tunnel"))
+        joined = {name: items(svc["networks"]) for name, svc in self.services.items()}
+        self.assertEqual(joined, {"postgres": ["data"], "redis": ["work"], "qdrant": ["work"], "registry": ["registry"],
+                                  "networks": ["edge", "app", "model", "outbound", "tunnel"]})
+        self.assertNotIn("cloudflared", self.services)               # launch step D3, not this file yet
+
+    def test_the_helper_creates_every_network_no_data_service_joins(self):
+        used = {n for name, svc in self.services.items() if name != "networks" for n in items(svc["networks"])}
+        self.assertEqual(set(items(self.services["networks"]["networks"])), set(self.networks) - used)
+        self.assertEqual(items(self.services["networks"]["entrypoint"]), ["true"])   # it holds nothing, reaches nothing
+
+    def test_the_firewall_script_filters_the_subnets_this_file_gives_the_two_networks(self):
+        script = SECURE_NETWORK.read_text()
+        for var, name in (("OUT", "outbound"), ("TUN", "tunnel")):
+            self.assertRegex(script, rf"(?m)^{var}_NET={self.networks[name]['name']}\b")
+            self.assertRegex(script, rf"(?m)^{var}_SUBNET={re.escape(self.subnet(name))}$")
 
 
 class QdrantStartTest(unittest.TestCase):
