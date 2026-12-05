@@ -12,6 +12,12 @@
 # The rows of the apps' health run against the production stack only, never against a trial copy.
 # The rows of security report F2 and F8 (what gmshield-outbound and gmshield-tunnel may send, SSH from the
 # LAN only) run once `sudo bash deploy/secure-network.sh apply` has run on this machine; until then: SKIP.
+# The rows of security report F3 and F9 (SSH with the key only, no crash dump) run once
+# `sudo bash deploy/secure-host.sh apply` has run on this machine; until then: SKIP. They read what roberto
+# can read; what needs root (sshd -T, the next boot's command line) is one SKIP that names the command, and
+# the comparison with the drop-in sshd was reloaded with is another where /var/lib/gmshield is closed. Two
+# of them crash a throwaway process on purpose, one on the server and one in a container, to see that no
+# core file and no report is written.
 #
 # tests/stack_trial.sh runs it against a throwaway copy of the stack with these overrides:
 #   STACK_CHECK_PREFIX  container-name prefix (default none)    STACK_CHECK_NETS  network prefix (default gmshield-)
@@ -364,6 +370,114 @@ for c in gmshield-backend gmshield-frontend gmshield-worker; do
     *) pass "$c holds at most $limit processes" ;;
   esac
 done
+
+section "SSH with the key only, and no crash dump (security report F3, F9)"
+# What deploy/secure-host.sh did, read as roberto.
+HOST_USER=roberto
+SSH_DROPIN=/etc/ssh/sshd_config.d/00-gmshield.conf
+SSH_LOADED=/var/lib/gmshield/secure-host/ssh-dropin.loaded     # the drop-in sshd was last reloaded with
+CORE_FILE=/etc/sysctl.d/99-gmshield-no-core-dumps.conf
+BOOT_FILE=/etc/default/grub.d/zz-gmshield-no-crashkernel.cfg
+dumps() { find /var/crash -mindepth 1 -maxdepth 1 ! -name kexec_cmd -printf '%f\n' 2>/dev/null | sort | xargs; }
+if [ ! -e "$SSH_DROPIN" ] && [ ! -e "$CORE_FILE" ] && [ ! -e "$BOOT_FILE" ]; then
+  skip "SSH and crash-dump rows: deploy/secure-host.sh apply has not run on this machine (none of its three files is there)"
+else
+  # sshd keeps the first value it reads: the main file must include the drop-ins before any setting of its
+  # own, the drop-in must be the first file of the folder, and it must hold what the script wrote.
+  first=$(grep -vE '^[[:space:]]*(#|$)' /etc/ssh/sshd_config 2>/dev/null | head -n 1 |
+          sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g')
+  case ${first,,} in
+    "include /etc/ssh/sshd_config.d/*.conf"|"include sshd_config.d/*.conf")
+      pass "/etc/ssh/sshd_config includes the drop-ins before any setting of its own" ;;
+    *) fail "/etc/ssh/sshd_config: its first setting is '${first:-none}', not the Include of sshd_config.d/*.conf" ;;
+  esac
+  first=$(find /etc/ssh/sshd_config.d -maxdepth 1 -name '*.conf' 2>/dev/null | LC_ALL=C sort | head -n 1)
+  [ "$first" = "$SSH_DROPIN" ] && pass "$SSH_DROPIN is the first drop-in of its folder" ||
+    fail "the first drop-in of /etc/ssh/sshd_config.d is ${first:-none}, not $SSH_DROPIN"
+  want=$(printf '%s\n' "PasswordAuthentication no" "KbdInteractiveAuthentication no" "PermitRootLogin no" "X11Forwarding no" \
+           "AllowUsers $HOST_USER" "MaxAuthTries 3")
+  have=$(grep -vE '^[[:space:]]*(#|$)' "$SSH_DROPIN" 2>/dev/null)
+  [ "$have" = "$want" ] && pass "$SSH_DROPIN holds its six settings and nothing else" ||
+    fail "$SSH_DROPIN holds: $(paste -sd ';' <<<"${have:-nothing}") (expected: $(paste -sd ';' <<<"$want"))"
+  if [ -r "$SSH_LOADED" ]; then
+    cmp -s "$SSH_DROPIN" "$SSH_LOADED" && pass "$SSH_DROPIN is the file sshd was last reloaded with" ||
+      fail "$SSH_DROPIN differs from $SSH_LOADED: sshd was not reloaded with it"
+  elif [ -r "${SSH_LOADED%/*}" ]; then fail "$SSH_LOADED is missing: sshd was not reloaded with $SSH_DROPIN"
+  else skip "whether sshd was reloaded with $SSH_DROPIN: $SSH_LOADED cannot be read as $(id -un) (sudo bash deploy/secure-host.sh status)"; fi
+  # Asked the way a client asks: sshd names the sign-in methods it offers. No key is sent, no password tried.
+  out=$(ssh -o BatchMode=yes -o PreferredAuthentications=none -o PubkeyAuthentication=no -o StrictHostKeyChecking=no \
+          -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=8 -o LogLevel=ERROR \
+          "$HOST_USER@127.0.0.1" true 2>&1 </dev/null)
+  rc=$?
+  offered=$(sed -n 's/.*Permission denied (\(.*\))\..*/\1/p' <<<"$out" | head -n 1)
+  said=$(tr -d '\r' <<<"$out" | paste -sd ' ')
+  if [ "$rc" = 0 ]; then fail "sshd let in a client that sent no key and tried no password"
+  elif [ "$offered" = publickey ]; then pass "sshd offers the key as the only way to sign in (publickey)"
+  elif [ -n "$offered" ]; then fail "sshd offers: $offered (expected publickey alone)"
+  elif grep -q '^ssh: connect to host ' <<<"$out"; then skip "sshd's sign-in methods: no connection to 127.0.0.1:22 ($said)"
+  else fail "sshd's sign-in methods: it answered, but not with the methods it offers ($said)"; fi
+  skip "sshd's effective values (sshd -T) and the next boot's command line (/boot/grub/grub.cfg) need root: sudo bash deploy/secure-host.sh status"
+  g=$(id -nG "$HOST_USER" 2>/dev/null)
+  case " $g " in
+    "  ") fail "cannot read the groups of $HOST_USER" ;;
+    *" lxd "*) fail "$HOST_USER is still in the lxd group" ;;
+    *) pass "$HOST_USER is not in the lxd group" ;;
+  esac
+  if [ -n "$g" ]; then
+    lost=""
+    for need in docker sudo; do case " $g " in *" $need "*) ;; *) lost="$lost $need" ;; esac; done
+    [ -z "$lost" ] && pass "$HOST_USER keeps docker and sudo" || fail "$HOST_USER lost:$lost (groups: $g)"
+  fi
+
+  # The kernel's own dump: nothing loaded now, nothing started or reserved at the next boot.
+  # "Loaded" and "off" mean here what they mean in deploy/secure-host.sh (crash_loaded, unit_off).
+  if [ ! -e /sys/kernel/kexec_crash_loaded ]; then pass "no crash kernel is loaded (this kernel has no /sys/kernel/kexec_crash_loaded)"
+  elif [ "$(cat /sys/kernel/kexec_crash_loaded 2>/dev/null)" = 1 ]; then fail "a crash kernel is loaded (/sys/kernel/kexec_crash_loaded)"
+  else pass "no crash kernel is loaded"; fi
+  for u in kdump-tools.service apport.service; do
+    enabled=$(systemctl is-enabled "$u" 2>/dev/null); active=$(systemctl is-active "$u" 2>/dev/null)
+    case "$enabled, $active" in
+      "disabled, inactive"|"disabled, failed"|"masked, inactive"|"masked, failed"|"masked-runtime, inactive"|"masked-runtime, failed"|"not-found, inactive"|"not-found, failed")
+        pass "$u is off ($enabled, $active)" ;;
+      *) fail "$u is ${enabled:-unknown}, ${active:-unknown} (expected neither started at boot nor running)" ;;
+    esac
+  done
+  [ -e "$BOOT_FILE" ] && pass "$BOOT_FILE takes crashkernel= out of the next boot's command line" ||
+    fail "$BOOT_FILE is missing: the next boot reserves memory for a crash kernel again"
+  if grep -q "crashkernel=" /proc/cmdline; then
+    skip "this boot's command line still has crashkernel=: the reserved memory returns at the next reboot"
+  else pass "this boot's command line has no crashkernel=: no memory is reserved for a crash kernel"; fi
+
+  # A process's dump: one kernel setting for the whole machine, the containers included.
+  pattern=$(sysctl -n kernel.core_pattern 2>/dev/null)
+  [ "$pattern" = "|/bin/false" ] && pass "the kernel discards every core dump (kernel.core_pattern=$pattern)" ||
+    fail "kernel.core_pattern is '$pattern' (expected |/bin/false)"
+  [ "$(sysctl -n fs.suid_dumpable 2>/dev/null)" = 0 ] && pass "a setuid program dumps nothing (fs.suid_dumpable=0)" ||
+    fail "fs.suid_dumpable is not 0"
+  [ -e "$CORE_FILE" ] && pass "$CORE_FILE sets both again at every boot" || fail "$CORE_FILE is missing"
+  # The proof: a process that crashes with no core-file limit leaves no core file and no report.
+  before=$(dumps)
+  mkdir "$TMP/crash"
+  if ( cd "$TMP/crash" && ulimit -c unlimited ) 2>/dev/null; then
+    # A shell of its own, so that the notice of the crash goes nowhere.
+    bash -c 'cd "$1" && ulimit -c unlimited && bash -c "kill -SEGV \$\$"; true' crash "$TMP/crash" >/dev/null 2>&1
+    left=$(ls -A "$TMP/crash" | xargs)
+    [ -z "$left" ] && pass "a process that crashes on the server leaves no core file" ||
+      fail "a process that crashed on the server left: $left"
+  else skip "a crash on the server: this shell may not lift its core-file limit, the row would prove nothing"; fi
+  left=$(docker run --rm --label gmshield.scratch=1 --network none --ulimit core=-1 --entrypoint bash "$CURL_IMAGE" -c \
+           'd=$(mktemp -d) && cd "$d" && { bash -c "kill -SEGV \$\$"; echo "left:$(ls -A | xargs)"; }' 2>/dev/null | tail -n 1)
+  case $left in
+    left:) pass "a process that crashes in a container leaves no core file there" ;;
+    left:*) fail "a process that crashed in a container left: ${left#left:}" ;;
+    *) fail "cannot run the crash probe in a container" ;;
+  esac
+  after=$(dumps)
+  [ "$after" = "$before" ] && pass "the two crashes wrote no report to /var/crash" ||
+    fail "/var/crash changed after the two crashes: $after"
+  [ -z "$after" ] && pass "no dump in /var/crash" ||
+    fail "in /var/crash: $after (a dump holds memory; delete what you do not need: sudo rm)"
+fi
 
 section "Images, ports and membership"
 bad=$(grep -E '^ *image:' "$COMPOSE" | grep -vE 'image: *[^ :@]+:[^ @]+@sha256:[0-9a-f]{64} *$' || true)
