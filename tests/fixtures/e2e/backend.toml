@@ -24,7 +24,8 @@ host_port = 0                  # no host port: the frontend and the worker reach
 # and secret are secrets: ~/gmshield-ci/secrets/backend.env, entered by hand.
 env = { GMSHIELD_PUBLIC_URL = "http://localhost:3000" }
 # Story 1.6 (AD-14): created on the first network (the health probe joins it), then connected to the rest.
-# Postgres is on gmshield-data, Redis on gmshield-work; gmshield-outbound alone reaches the internet.
+# Postgres is on gmshield-data, Redis on gmshield-work; gmshield-outbound reaches the internet (TCP 443 and
+# 587, and DNS, once deploy/secure-network.sh has run). gmshield-tunnel is cloudflared's alone: no app joins it.
 networks = ["gmshield-app", "gmshield-data", "gmshield-work", "gmshield-outbound"]
 certs = true                   # ~/gmshield-ci/certs/backend/ca.crt at /run/gmshield/certs: TLS to Postgres and Redis
 read_only = true
