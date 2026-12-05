@@ -131,7 +131,7 @@ networks:
     internal: true
     driver_opts: {com.docker.network.bridge.name: gmshield-edge}
     ipam: {config: [{subnet: 172.30.1.0/24, gateway: 172.30.1.1}]}
-  app:                 # frontend -> backend (HTTP)
+  app:                 # frontend -> backend (HTTPS on 8443 once both run a release of L9 part A; HTTP on 8080 until part B)
     name: gmshield-app
     internal: true
     driver_opts: {com.docker.network.bridge.name: gmshield-app}
@@ -141,7 +141,7 @@ networks:
     internal: true
     driver_opts: {com.docker.network.bridge.name: gmshield-data}
     ipam: {config: [{subnet: 172.30.3.0/24, gateway: 172.30.3.1}]}
-  work:                # backend, worker -> redis, qdrant; worker -> backend
+  work:                # backend, worker -> redis, qdrant; worker -> backend (HTTPS on 8443, as on app)
     name: gmshield-work
     internal: true
     driver_opts: {com.docker.network.bridge.name: gmshield-work}

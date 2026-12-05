@@ -17,6 +17,11 @@
 #                                      /internal/v1 call)
 #   ~/gmshield-ci/secrets/frontend.env the backend's address on gmshield-app, and the same service credential
 #                                      as backend.env (Story 1.10: Authorization: Bearer on every /api/v1 call)
+# The backend's address in worker.env and frontend.env (L9 part A) follows what the deployed backend serves:
+# https://gmshield-backend:8443, verified against the private authority, once the gmshield-backend container
+# declares GMSHIELD_HTTPS_PORT=8443; until then http://gmshield-backend:8080. A rerun after that backend's release
+# moves the old address to HTTPS; the frontend and the worker take it when their container is created again (their
+# next release). An address edited by hand is kept.
 #   ~/stack/redis-users.acl            Redis accounts with SHA-256 hashes of the passwords above
 # Every secret is 32 random bytes (64 hex characters; the two vault keys in Base64, as the backend reads
 # them), written once with mode 600, never printed. A value already present is kept, even if it differs
@@ -32,7 +37,10 @@ SECRETS=$CI_HOME/secrets
 STACK_ENV=$STACK/.env
 ACL=$STACK/redis-users.acl
 CA=/run/gmshield/certs/ca.crt
-BACKEND_URL=http://gmshield-backend:8080
+BACKEND_HTTP=http://gmshield-backend:8080
+BACKEND_HTTPS_PORT=8443
+BACKEND_HTTPS=https://gmshield-backend:$BACKEND_HTTPS_PORT
+BACKEND_CONTAINER=gmshield-backend
 STREAMS=(gmshield:work:interactive gmshield:work:ingestion)
 
 [ $# -eq 0 ] || { echo "Usage: $0   (no arguments)" >&2; exit 2; }
@@ -76,7 +84,29 @@ copied() {   # copied <from file> <from key> <to file> <to key>: the same secret
   elif [ "$dst" = "$src" ]; then echo "    $4: already done"
   else die "$4 in $3 differs from $2 in $1; remove the wrong one and rerun"; fi
 }
+# Whether the deployed backend serves HTTPS: its container was created with the port. The container's settings are
+# only searched, never printed.
+backend_serves_https() {
+  command -v docker >/dev/null || return 1
+  docker inspect "$BACKEND_CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+    grep -qx "GMSHIELD_HTTPS_PORT=$BACKEND_HTTPS_PORT"
+}
+backend_address() {   # backend_address <file>: GMSHIELD_BACKEND_URL as the deployed backend serves it
+  local f=$1 key=GMSHIELD_BACKEND_URL cur tmp; cur=$(value "$1" "$key")
+  if [ -z "$cur" ]; then put "$f" "$key" "$BACKEND_URL"; echo "    $key: written ($BACKEND_SCHEME)"
+  elif [ "$cur" = "$BACKEND_URL" ]; then echo "    $key: already done ($BACKEND_SCHEME)"
+  elif [ "$cur" = "$BACKEND_HTTP" ]; then
+    tmp=$(mktemp "$f.XXXXXX"); chmod 600 "$tmp"
+    sed "s|^$key=.*|$key=$BACKEND_URL|" "$f" > "$tmp"; mv "$tmp" "$f"
+    echo "    $key: moved to HTTPS (used when the container is created again, at its next release)"
+  elif [ "$cur" = "$BACKEND_HTTPS" ]; then
+    echo "    $key: kept (HTTPS), but the deployed backend does not serve HTTPS: release a backend with GMSHIELD_HTTPS_PORT=$BACKEND_HTTPS_PORT before this container is created again"
+  else echo "    $key: kept (edited by hand)"; fi
+}
 hash_of() { printf '%s' "$(value "$1" "$2")" | sha256sum | cut -d' ' -f1; }
+
+if backend_serves_https; then BACKEND_URL=$BACKEND_HTTPS; BACKEND_SCHEME=HTTPS
+else BACKEND_URL=$BACKEND_HTTP; BACKEND_SCHEME="HTTP: the deployed backend does not serve HTTPS yet"; fi
 
 echo "==> 1/5 The stack's own secrets ($STACK_ENV)"
 secret "$STACK_ENV" POSTGRES_PASSWORD
@@ -112,7 +142,7 @@ secret "$B" GMSHIELD_WORKER_CREDENTIAL
 
 W=$SECRETS/worker.env
 echo "==> 3/5 The worker ($W)"
-setting "$W" GMSHIELD_BACKEND_URL "$BACKEND_URL"
+backend_address "$W"
 setting "$W" GMSHIELD_REDIS_HOST redis
 setting "$W" GMSHIELD_REDIS_PORT 6379
 setting "$W" GMSHIELD_REDIS_USERNAME worker
@@ -126,7 +156,7 @@ copied "$B" GMSHIELD_WORKER_CREDENTIAL "$W" GMSHIELD_WORKER_CREDENTIAL
 
 F=$SECRETS/frontend.env
 echo "==> 4/5 The frontend ($F)"
-setting "$F" GMSHIELD_BACKEND_URL "$BACKEND_URL"
+backend_address "$F"
 copied "$B" GMSHIELD_FRONTEND_CREDENTIAL "$F" GMSHIELD_FRONTEND_CREDENTIAL
 
 echo "==> 5/5 The Redis accounts ($ACL)"

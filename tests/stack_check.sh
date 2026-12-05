@@ -240,6 +240,40 @@ for c in gmshield-backend gmshield-frontend gmshield-worker; do
   fi
 done
 
+section "The backend's HTTPS listener (L9 part A): verified from its two callers' networks"
+# Only once the deployed backend was created with the port (its release after deploy/certs.sh issued the leaf).
+# The container's settings are searched, never printed.
+if docker inspect gmshield-backend --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+     grep -qx "GMSHIELD_HTTPS_PORT=8443"; then
+  HEALTH=https://gmshield-backend:8443/actuator/health
+  for pair in "app:frontend" "work:worker"; do
+    n=${pair%%:*}; client=${pair##*:}
+    [ "$(curl_on "$n" "$CERTS/$client/ca.crt" "$HEALTH")" = 200 ] &&
+      pass "backend: HTTPS health with the $client's authority file, from gmshield-$n" ||
+      fail "backend: HTTPS health with the $client's authority file, from gmshield-$n"
+    [ "$(curl_on "$n" "$TMP/other.crt" "$HEALTH")" = 000 ] &&
+      pass "backend: another authority is refused, from gmshield-$n" ||
+      fail "backend: another authority was not refused, from gmshield-$n"
+  done
+  # TLS 1.3 only, and the same filters as on 8080: no credential, no /api/v1 or /internal/v1.
+  rc=$(docker run --rm --network "${NET}app" -v "$CA:/ca.crt:ro" --entrypoint curl "$CURL_IMAGE" \
+         -sS -o /dev/null -m 8 --cacert /ca.crt --tls-max 1.2 "$HEALTH" >/dev/null 2>&1; echo $?)
+  [ "$rc" != 0 ] && pass "backend: TLS 1.2 is refused" || fail "backend: TLS 1.2 was accepted"
+  [ "$(curl_on app "$CA" https://gmshield-backend:8443/api/v1/version)" = 401 ] &&
+    pass "backend: /api/v1 over HTTPS needs the frontend's credential" ||
+    fail "backend: /api/v1 over HTTPS without a credential was not a 401"
+  [ "$(curl_on work "$CA" https://gmshield-backend:8443/internal/v1/version)" = 401 ] &&
+    pass "backend: /internal/v1 over HTTPS needs the worker's credential" ||
+    fail "backend: /internal/v1 over HTTPS without a credential was not a 401"
+  for client in frontend worker; do
+    url=$(value "$CI_HOME/secrets/$client.env" GMSHIELD_BACKEND_URL)
+    [ "$url" = https://gmshield-backend:8443 ] && pass "$client.env: the backend's address is HTTPS" ||
+      fail "$client.env: the backend's address is not HTTPS yet (rerun deploy/data-credentials.sh)"
+  done
+else
+  skip "the deployed backend does not serve HTTPS yet (no GMSHIELD_HTTPS_PORT=8443): its HTTPS rows"
+fi
+
 echo
 echo "$PASSES passed, $FAILS failed, $SKIPS skipped"
 [ "$FAILS" = 0 ]

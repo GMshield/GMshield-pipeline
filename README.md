@@ -792,9 +792,29 @@ XREADGROUP XACK XAUTOCLAIM XCLAIM XPENDING` on the two work streams (the backend
 
 **Certificates.** `bash deploy/certs.sh issue` creates the private authority in `~/gmshield-ci/ca/`
 (mode 700, mounted nowhere) and a 365-day leaf for `postgres`, `redis` and `qdrant` in
-`~/gmshield-ci/certs/<service>/` (`tls.crt`, `tls.key`, `ca.crt`); `backend` and `worker` get `ca.crt`
+`~/gmshield-ci/certs/<service>/` (`tls.crt`, `tls.key`, `ca.crt`); `worker` and `frontend` get `ca.crt`
 only. Clients verify the chain and the host name. `issue --renew` replaces the leaves (then `stack.sh
 up` again); `check` warns about anything expiring within 30 days and always exits 0.
+
+**The backend's HTTPS listener (L9 part A).** `certs.sh issue` also puts a 365-day leaf named
+`gmshield-backend` in `~/gmshield-ci/certs/backend/`. Its key is mode 644: the backend runs as uid 10001
+with no capability and reads the file as mounted, and on the host the folder `certs/` is mode 700, so only
+roberto and root reach it. A backend whose contract sets `GMSHIELD_HTTPS_PORT=8443` serves HTTPS (TLS 1.3)
+on that port beside HTTP on 8080, and refuses to start without the leaf. The frontend and the worker call
+`https://gmshield-backend:8443` and verify it against their `ca.crt`. In order:
+
+1. `bash deploy/certs.sh issue`, before the release of the first backend that sets the port (without the
+   leaf that deploy fails and rolls back).
+2. After that backend's release: `bash deploy/data-credentials.sh`. It moves `GMSHIELD_BACKEND_URL` in
+   `frontend.env` and `worker.env` to HTTPS only when the `gmshield-backend` container declares the port;
+   before that it changes nothing. An address edited by hand is kept.
+3. The frontend and the worker take the new address when their container is created again, at their next
+   release (a container keeps the settings it was created with). A rollback restores the previous
+   container with the address it had.
+4. `bash tests/stack_check.sh` then checks the listener from `gmshield-app` and `gmshield-work`.
+
+Renewing the backend's leaf (`issue --renew`) takes effect at the backend's next start:
+`docker restart gmshield-backend`. HTTP on 8080 stays until part B removes it.
 
 **Ollama (AD-29).** `sudo bash deploy/secure-ollama.sh plan|apply|status` (after `stack.sh up`, since
 it needs `gmshield-model`): removes `qwen3.5:4b`, lets only `172.30.5.0/24` reach `172.30.5.1:11434` in
