@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import e2e, github, gitops, housekeeping, leak, report, sonar, stages
+from . import approval, e2e, github, gitops, housekeeping, leak, report, sonar, stages
 from .config import RUNNER_DIR, Contract, ContractError, Repo, Settings, default_service, load_contract
 from .dockerops import Docker, capture, cleanup_label, inspect, prune_images, sh
 
@@ -64,6 +64,7 @@ class Run:
         self.result = "running"
         self.notes: list[str] = []
         self.release_tag: str | None = None
+        self.awaiting_approval = False      # main, blocked before anything ran: retried once its tag is valid
 
     # names derived from the contract
     @property
@@ -184,6 +185,42 @@ def develop_flow(run: Run) -> None:
         promos.setdefault(run.repo.name, {})[run.tree] = {"sha": run.sha, "run": run.id, "at": now().isoformat()}
         _write(run.s.state_dir / "promotions.json", promos)
         run.notes.append("Quality gate passed: this exact code may now be merged to main.")
+
+
+def _approval(run: Run):
+    """Security report F18: Dalton's signed approval tag for this commit, before any of its code is read."""
+    v = approval.verdict(run.s.home, run.s.state_dir, run.repo.name, run.mirror, run.sha)
+    m = {"approval": v.state, "tag": approval.tag_name(run.sha)}
+    if v.state == approval.APPROVED:
+        approval.record_approved(run.s.state_dir, run.repo.name, run.sha)
+        return "ok", m, [], v.detail
+    if v.state == approval.NOT_ENFORCED:
+        m["warnings"] = [f"{v.detail}: any commit merged into main runs here. Put Dalton's public key in "
+                         f"{approval.signers_file(run.s.home)} (README, \"Approving main\")."]
+        return "ok", m, [], v.detail
+    return "error", {**m, "error": f"awaiting approval: {v.detail}"}, [], f"awaiting approval: {v.detail}"
+
+
+def approved(run: Run) -> bool:
+    """The approval stage of a run of main. A run without a valid tag is `blocked`: nothing else of it runs."""
+    run.commit = gitops.commit_info(run.mirror, run.sha)       # for the summary: git reads the commit, runs nothing
+    [rec] = stages.execute(run, "approval", "Approval (signed tag)", None, _approval)
+    if rec.status == "passed":
+        if rec.metrics.get("approval") == approval.NOT_ENFORCED:
+            run.notes.append(f"Approval not enforced: no {approval.SIGNERS} on this server.")
+        return True
+    run.result = "blocked"
+    run.awaiting_approval = True
+    tag = approval.tag_name(run.sha)
+    detail = rec.detail.removeprefix("awaiting approval: ")
+    state = {approval.MISSING: f"the tag {tag} is missing",
+             approval.UNCHECKED: f"the tag {tag} could not be checked ({detail})",
+             approval.NOT_DESCENDANT: f"this commit is not a descendant of the last approved commit ({detail})",
+             }.get(rec.metrics.get("approval"), f"the tag {tag} or its signature is invalid ({detail})")
+    run.notes.append(f"Awaiting approval: {state}. Nothing of this commit "
+                     f"was built, deployed or run; production and the runner are unchanged. To approve it, on your "
+                     f"own machine: {approval.command(run.repo.name)}. The next poll then runs it.")
+    return False
 
 
 def main_flow(run: Run) -> None:
@@ -309,8 +346,11 @@ def execute_run(s: Settings, repo: Repo, branch: str, sha: str, mirror: Path, mo
     if report_status:
         github.status(s.org, repo.name, sha, "pending", context, f"roberto-server pipeline running ({run.id})")
     try:
-        [res] = stages.execute(run, "resolve", "Resolve flow", None, _resolve)
-        if res.status != "passed":
+        # Main (not a redeploy, whose release came from an approved run): the approval comes before the commit's
+        # files are even exported.
+        if branch == "main" and mode != REDEPLOY and not approved(run):
+            pass                              # blocked: approved() gave the result and the note
+        elif stages.execute(run, "resolve", "Resolve flow", None, _resolve)[0].status != "passed":
             run.result = "failed"
             if mode == REDEPLOY:
                 run.notes.append("Redeploy stopped before the deploy stage (the release's files or its contract "
@@ -381,10 +421,18 @@ def poll(s: Settings) -> int:
                     continue
                 for branch in s.branches:
                     sha = gitops.head(mirror, branch)
-                    last = state.get(repo.name, {}).get(branch, {}).get("sha")
-                    if not sha or sha == last:
+                    entry = state.get(repo.name, {}).get(branch, {})
+                    last = entry.get("sha")
+                    if not sha:
                         continue
-                    log(f"{repo.name}/{branch}: {last[:8] if last else 'new'} -> {sha[:8]}")
+                    if sha == last:
+                        # A head blocked for its approval runs again once its tag is there: no new commit needed.
+                        if not (entry.get("awaiting_approval")
+                                and approval.verdict(s.home, s.state_dir, repo.name, mirror, sha).passes):
+                            continue
+                        log(f"{repo.name}/{branch}: {sha[:8]} approved since its blocked run")
+                    else:
+                        log(f"{repo.name}/{branch}: {last[:8] if last else 'new'} -> {sha[:8]}")
                     run = process(s, repo, branch, mirror, last, sha)
                     _record(state, state_file, run)
             housekeeping.maybe_run(s)         # daily in the quiet window, or when the disk runs low; never raises
@@ -394,8 +442,10 @@ def poll(s: Settings) -> int:
 
 
 def _record(state: dict, state_file: Path, run: Run) -> None:
-    state.setdefault(run.repo.name, {})[run.branch] = {"sha": run.sha, "run": run.id, "result": run.result,
-                                                       "at": now().isoformat()}
+    entry = {"sha": run.sha, "run": run.id, "result": run.result, "at": now().isoformat()}
+    if run.awaiting_approval:
+        entry["awaiting_approval"] = True
+    state.setdefault(run.repo.name, {})[run.branch] = entry
     _write(state_file, state)
 
 

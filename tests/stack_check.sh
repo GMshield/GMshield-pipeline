@@ -5,6 +5,7 @@
 #                                         the step between `stack.sh up` and `redeploy` of a rotation
 #   bash tests/stack_check.sh left        only the rows of secrets left behind (security report F10): the
 #                                         authority's key and old copies of the env files, in a second
+#   bash tests/stack_check.sh approvals   only the row of the approvers of main (security report F18)
 # Each check prints PASS, FAIL or SKIP; the exit status is 1 when any check fails. Nothing secret is
 # printed or put on a command line: passwords reach the check containers through the environment.
 # Side effects: the backend's consumer group `workers` exists on both work streams afterwards (the backend
@@ -25,6 +26,8 @@
 # The rows of security report F10 fail while the authority's key (~/gmshield-ci/ca/ca.key) or a temporary copy of
 # it is on the server, while an old copy (*.bak, *.old, *.orig, *.save, *~) is in ~/gmshield-ci/secrets or ~/stack,
 # or when one of those folders cannot be read. With the key away every certificate row passes as before.
+# The row of security report F18 fails while ~/gmshield-ci/allowed_signers is missing (the runner then runs any
+# commit merged into main), lists no key, cannot be read, can be written by group or others, or is not the user's.
 #
 # tests/stack_trial.sh runs it against a throwaway copy of the stack with these overrides:
 #   STACK_CHECK_PREFIX  container-name prefix (default none)    STACK_CHECK_NETS  network prefix (default gmshield-)
@@ -34,8 +37,8 @@
 set -uo pipefail
 umask 077
 ONLY=${1:-}
-if [ $# -gt 1 ] || { [ -n "$ONLY" ] && [ "$ONLY" != replaced ] && [ "$ONLY" != left ]; }; then
-  echo "Usage: $0 [replaced|left]" >&2; exit 2
+if [ $# -gt 1 ] || { [ -n "$ONLY" ] && [ "$ONLY" != replaced ] && [ "$ONLY" != left ] && [ "$ONLY" != approvals ]; }; then
+  echo "Usage: $0 [replaced|left|approvals]" >&2; exit 2
 fi
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -62,6 +65,25 @@ expect() {   # expect <ok|refused> <description> <command...>: ok = exit 0, refu
 section() { echo; echo "== $*"; }
 value() { [ -f "$1" ] && sed -n "s/^$2=//p" "$1" | tail -n 1 || true; }
 image_of() { sed -n "s/^ *image: *\(.*$1.*@sha256:[0-9a-f]*\).*/\1/p" "$COMPOSE" | head -n 1; }
+
+# The approvers of main (security report F18): the runner runs a commit of main only with an approval tag signed by a
+# key of ~/gmshield-ci/allowed_signers. Without the file it is not enforced: any merged commit runs. Names only.
+approvers() {
+  local f=$CI_HOME/allowed_signers n
+  section "Approval of main (security report F18)"
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+    fail "no $f: the runner runs any commit merged into main, approved or not (README, \"Approving main\")"
+  elif [ ! -f "$f" ] || [ ! -r "$f" ]; then
+    fail "$f cannot be read as a file: every run of main is blocked"
+  elif [ -n "$(find -L "$f" \( -perm /022 -o ! -user "$(id -u)" \) 2>/dev/null)" ]; then
+    fail "$f can be written by group or others, or is not $(id -un)'s: the runner refuses every tag (chmod 600 $f)"
+  elif n=$(grep -cvE '^[[:space:]]*(#|$)' "$f"); [ "$n" -gt 0 ]; then
+    pass "$f lists $n approver key(s): a commit of main runs only with its signed approval tag"
+  else
+    fail "$f lists no key: every run of main is blocked"
+  fi
+}
+if [ "$ONLY" = approvals ]; then approvers; echo; echo "$PASSES passed, $FAILS failed, $SKIPS skipped"; [ "$FAILS" = 0 ]; exit $?; fi
 
 [ -f "$COMPOSE" ] || { echo "no $COMPOSE: deploy the stack first (bash deploy/stack.sh up)"; exit 1; }
 PG_IMAGE=$(image_of postgres); REDIS_IMAGE=$(image_of redis)
@@ -392,6 +414,7 @@ out=$(GMSHIELD_HOME=$CI_HOME bash "$REPO/deploy/certs.sh" check 2>&1)
 grep -q WARNING <<<"$out" && fail "the live certificates: $out" || pass "the live certificates: $out"
 
 left_behind
+approvers
 
 section "Rerun scripts: kept, reported already done"
 sums() { find "$CI_HOME/ca" "$CI_HOME/certs" "$CI_HOME/secrets" "$STACK/.env" "$STACK/redis-users.acl" -type f -print0 2>/dev/null |
