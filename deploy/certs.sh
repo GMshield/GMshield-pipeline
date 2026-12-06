@@ -8,6 +8,19 @@
 #   bash deploy/certs.sh pending          changes nothing: one line for each thing `issue` would create or
 #                                         replace (exit 1), or that nothing is pending (exit 0). It asks what
 #                                         `issue` asks; the modes `issue` also sets are not looked at
+#   bash deploy/certs.sh authority-off    takes the authority's key off the server (security report F10): reads
+#                                         back, without echo, the copy Dalton stored in his password manager, and
+#                                         deletes ca/ca.key only when that copy is the same key; otherwise exit 1
+#                                         and the key stays. Only from a terminal: `authority-off < ca/ca.key` would
+#                                         prove nothing about the stored copy (GMSHIELD_CERTS_PASTE_FROM_STDIN=1 lets
+#                                         the tests and tests/stack_trial.sh feed it standard input)
+#   bash deploy/certs.sh authority-on     puts the key back from a paste (without echo) for a renewal or a new
+#                                         leaf, only when its public key is ca.crt's; written mode 600
+#
+# The key away: ca.crt is there and ca.key is not. `check`, `pending` and an `issue` with nothing to sign work as
+# before; an `issue` that must sign (`--renew`, a missing or foreign leaf) stops before writing anything and names
+# `authority-on`. A missing key never makes `issue` create a new authority while ca.crt exists. A pasted key is
+# compared by digest in pipes (never printed, logged or put on a command line).
 #
 # Layout (GMSHIELD_HOME, default ~/gmshield-ci):
 #   ca/ca.key, ca/ca.crt                  the authority (folder 700, key 600); mounted into no container
@@ -34,11 +47,11 @@ SERVERS=(postgres redis qdrant)      # a leaf each; host names: the service, loc
 APPS=(backend)                       # a leaf each, named gmshield-<app> (the container), key readable by its user
 CLIENTS=(worker frontend)            # the authority's certificate only
 
-usage() { echo "Usage: $0 {issue [--renew]|check|pending}" >&2; exit 2; }
+usage() { echo "Usage: $0 {issue [--renew]|check|pending|authority-off|authority-on}" >&2; exit 2; }
 CMD=${1:-}; RENEW=0
 case $CMD in
   issue) [ $# -le 2 ] || usage; [ "${2:-}" = "" ] || [ "${2:-}" = --renew ] || usage; [ "${2:-}" = --renew ] && RENEW=1 ;;
-  check|pending) [ $# -eq 1 ] || usage ;;
+  check|pending|authority-off|authority-on) [ $# -eq 1 ] || usage ;;
   *) usage ;;
 esac
 
@@ -47,7 +60,11 @@ EC=(-newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc)
 
 # What `issue` asks before it writes anything. `pending` asks the same and writes nothing.
 ca_ok() { [ -s "$CA_DIR/ca.key" ] && [ -s "$CA_DIR/ca.crt" ]; }
+# The key away (authority-off): a readable certificate and no key file at all. An unreadable ca.crt, or an empty
+# key file, is still half an authority.
+ca_away() { [ ! -e "$CA_DIR/ca.key" ] && [ -s "$CA_DIR/ca.crt" ] && openssl x509 -in "$CA_DIR/ca.crt" -noout 2>/dev/null; }
 ca_half() { [ -e "$CA_DIR/ca.key" ] || [ -e "$CA_DIR/ca.crt" ]; }
+ON="bash $0 authority-on"
 make_ca() {
   install -d -m 700 "$CA_DIR"
   openssl req -x509 "${EC[@]}" -keyout "$CA_DIR/ca.key.tmp" -out "$CA_DIR/ca.crt.tmp" -days "$CA_DAYS" \
@@ -91,11 +108,23 @@ copy_ca() {   # prints whether the folder's ca.crt changed
   install -m 644 "$CA_DIR/ca.crt" "$d/ca.crt.tmp"; mv "$d/ca.crt.tmp" "$d/ca.crt"
 }
 
+# What must be signed: a renewal, or a leaf that is missing, foreign or under another name. One name per line.
+to_sign() {
+  local svc
+  for svc in "${SERVERS[@]}"; do if [ "$RENEW" = 1 ] || ! leaf_ok "$svc"; then echo "$svc"; fi; done
+  for svc in "${APPS[@]}"; do if [ "$RENEW" = 1 ] || ! app_leaf_ok "$svc"; then echo "$svc"; fi; done
+}
+
 cmd_issue() {
-  local svc n=0 total=$((1 + ${#SERVERS[@]} + ${#APPS[@]} + ${#CLIENTS[@]}))
+  local svc n=0 total=$((1 + ${#SERVERS[@]} + ${#APPS[@]} + ${#CLIENTS[@]})) sign
   command -v openssl >/dev/null || die "openssl is missing"
+  if ca_away; then              # before anything is written: never half a renewal, never a new authority
+    sign=$(to_sign | xargs)
+    [ -z "$sign" ] || die "the authority's key is off the server, and these leaves need it: $sign. Put it back first: $ON (then issue again, then authority-off)"
+  fi
   n=$((n + 1)); echo "==> $n/$total The authority ($CA_DIR, $CA_DAYS days)"
   if ca_ok; then echo "    already done"
+  elif ca_away; then echo "    already done (its key is off the server: $ON puts it back for a renewal)"
   elif ca_half; then die "$CA_DIR holds half an authority; move it aside and rerun"
   else make_ca; echo "    created"; fi
   chmod 700 "$CA_DIR"
@@ -130,7 +159,7 @@ cmd_pending() {
   local svc
   PENDING=0
   command -v openssl >/dev/null || die "openssl is missing"
-  if ca_ok; then :
+  if ca_ok || ca_away; then :
   elif ca_half; then die "$CA_DIR holds half an authority: issue would stop there; move it aside"
   else would "create the authority: $CA_DIR/ca.key and ca.crt"; fi
   for svc in "${SERVERS[@]}"; do
@@ -145,7 +174,94 @@ cmd_pending() {
     ca_copied "$svc" || would "write $CERTS/$svc/ca.crt"
   done
   if [ "$PENDING" = 0 ]; then echo "nothing is pending: issue would change nothing"; return 0; fi
+  if ca_away && [ -n "$(to_sign)" ]; then echo "note: the authority's key is off the server: $ON before issue"; fi
   return 1
+}
+
+# ---- the authority's key off the server and back (security report F10)
+# read_key: the key Dalton pastes, from standard input, without echo on a terminal, into $PASTED. Lines up to the
+# PEM end line (or the end of the input); nothing of it is ever printed.
+read_key() {
+  local line count=0
+  PASTED=""
+  echo "Paste the authority's key as you stored it (nothing is shown), then press Enter. If nothing happens, the END line is missing: press Ctrl-D." >&2
+  while IFS= read -r -s line || [ -n "$line" ]; do
+    PASTED+="${line%$'\r'}"$'\n'; count=$((count + 1))
+    case $line in
+      *"-----END "*"PRIVATE KEY-----"*) break ;;
+    esac
+    [ "$count" -lt 200 ] || break
+  done
+  if [ -t 0 ]; then
+    # What was pasted after the END line would otherwise run in the shell afterwards: read it away, unseen.
+    count=0
+    while [ "$count" -lt 1000 ] && IFS= read -r -s -t 0.3 line; do count=$((count + 1)); done
+    line=""
+    echo >&2
+  fi
+  return 0
+}
+# key_digest: the SHA-256 of the hexadecimal text of the private key's DER form, the key read from standard input
+# (the same key in another PEM layout, or with CRLF line ends, gives the same digest); pub_digest: the same for its
+# public key. A key that openssl cannot read (not a key, a line missing, a passphrase) gives no DER: the digest is
+# then empty, never that of nothing.
+der_digest() { local der; der=$(openssl "$@" -outform DER 2>/dev/null | od -An -v -tx1 | tr -d ' \n') || true
+               [ -z "$der" ] || printf '%s' "$der" | openssl dgst -sha256 -r 2>/dev/null | cut -d' ' -f1; }
+key_digest() { der_digest pkey -passin pass:; }
+pub_digest() { der_digest pkey -passin pass: -pubout; }
+crt_pub_digest() { openssl x509 -in "$CA_DIR/ca.crt" -noout -pubkey 2>/dev/null | der_digest pkey -pubin; }
+
+cmd_authority_off() {
+  local stored pasted
+  command -v openssl >/dev/null || die "openssl is missing"
+  if ca_away; then echo "already done: the authority's key is off the server ($CA_DIR/ca.key is gone)"; return 0; fi
+  ca_ok || die "$CA_DIR holds no complete authority: nothing to take off"
+  if [ ! -t 0 ] && [ "${GMSHIELD_CERTS_PASTE_FROM_STDIN:-}" != 1 ]; then
+    die "authority-off reads the stored copy from a terminal only: run it in a terminal and paste the copy from the password manager (a file on standard input would prove nothing about that copy)"
+  fi
+  stored=$(key_digest < "$CA_DIR/ca.key")
+  [ -n "$stored" ] && [ "$(pub_digest < "$CA_DIR/ca.key")" = "$(crt_pub_digest)" ] ||
+    die "$CA_DIR/ca.key is not the key of ca.crt; nothing was changed"
+  read_key
+  pasted=$(printf '%s' "$PASTED" | key_digest); PASTED=""
+  if [ -z "$pasted" ] || [ "$pasted" != "$stored" ]; then
+    die "the pasted key is not the one in $CA_DIR/ca.key (or not a whole key): the key stays on the server. Store the whole file, from its BEGIN line to its END line, and run authority-off again"
+  fi
+  rm -f "$CA_DIR/ca.key"
+  echo "the pasted copy is the same key: $CA_DIR/ca.key removed; ca.crt stays"
+  echo "A renewal (issue --renew, each year before the leaves expire; the monitor warns 30 days ahead) or a new leaf needs it back first: $ON, then issue, then authority-off again"
+}
+
+cmd_authority_on() {
+  local want got tmp
+  command -v openssl >/dev/null || die "openssl is missing"
+  [ -s "$CA_DIR/ca.crt" ] && openssl x509 -in "$CA_DIR/ca.crt" -noout 2>/dev/null ||
+    die "$CA_DIR/ca.crt is missing or unreadable: there is no authority to put a key back into"
+  want=$(crt_pub_digest)
+  [ -n "$want" ] || die "cannot read the public key of $CA_DIR/ca.crt"
+  if [ -e "$CA_DIR/ca.key" ]; then
+    [ "$(pub_digest < "$CA_DIR/ca.key")" = "$want" ] || die "$CA_DIR/ca.key is there and is not the key of ca.crt; nothing was changed"
+    echo "already done: $CA_DIR/ca.key is there and is the key of ca.crt"; return 0
+  fi
+  read_key
+  got=$(printf '%s' "$PASTED" | pub_digest)
+  if [ -z "$got" ] || [ "$got" != "$want" ]; then
+    PASTED=""
+    die "the pasted key is not the key of $CA_DIR/ca.crt (or not a whole key): nothing was written"
+  fi
+  tmp=$(mktemp "$CA_DIR/.ca.key.XXXXXX")
+  KEY_TMP=$tmp
+  trap 'rm -f "$KEY_TMP"' EXIT    # an interrupted run leaves no copy of the key beside ca.key
+  chmod 600 "$tmp"
+  if ! printf '%s' "$PASTED" | openssl pkey -passin pass: -out "$tmp" 2>/dev/null ||
+     [ "$(pub_digest < "$tmp")" != "$want" ]; then
+    PASTED=""; rm -f "$tmp"; die "openssl could not write the key; nothing was written"
+  fi
+  PASTED=""
+  mv "$tmp" "$CA_DIR/ca.key"
+  chmod 700 "$CA_DIR"
+  echo "the key is the one of ca.crt: $CA_DIR/ca.key written (mode 600)"
+  echo "When the renewal is done: bash $0 authority-off"
 }
 
 cmd_check() {
@@ -174,4 +290,6 @@ case $CMD in
   issue) cmd_issue ;;
   check) cmd_check ;;
   pending) cmd_pending ;;
+  authority-off) cmd_authority_off ;;
+  authority-on) cmd_authority_on ;;
 esac
