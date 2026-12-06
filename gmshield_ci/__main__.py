@@ -16,6 +16,8 @@
   python3 -m gmshield_ci sample-library --file F # set the sample library up with the SRD 5.2.1 PDF (Story 10.4)
   python3 -m gmshield_ci backup                  # the nightly backup, local and off-site (Story 10.6 part B)
   python3 -m gmshield_ci restore-test            # the newest backup restored into a throwaway and checked (10.6 B)
+  python3 -m gmshield_ci backup-password begin   # a new backup password: a key in every repository, then backup.env
+  python3 -m gmshield_ci backup-password finish  # once the new password is stored: the old keys removed (F5 part B)
   python3 -m gmshield_ci monitor [--dry-run]     # the checks and alerts of roberto-server, once (Story 10.7)
 """
 from __future__ import annotations
@@ -159,6 +161,10 @@ def main(argv: list[str] | None = None) -> int:
                                   "(gmshield_ci/backups.py)")
     sub.add_parser("restore-test", help="the newest backup restored into a throwaway and checked by the backend "
                                         "(gmshield_ci/backups.py)")
+    bp = sub.add_parser("backup-password", help="replace the backup password in two steps (gmshield_ci/backups.py)")
+    bp.add_argument("step", choices=["begin", "finish"],
+                    help="begin: a key for a new password in every repository, then backup.env; finish: once the new "
+                         "password is stored, the old keys removed")
     mon = sub.add_parser("monitor", help="the checks of roberto-server and their alerts, once (gmshield_ci/monitor.py)")
     mon.add_argument("--once", action="store_true", help="one run, then exit (the default; what the timer runs)")
     mon.add_argument("--dry-run", action="store_true", help="the checks only: one line per check, no mail, no state")
@@ -193,6 +199,9 @@ def main(argv: list[str] | None = None) -> int:
         return backups.backup(backups.Context(load_settings()))
     if a.cmd == "restore-test":
         return backups.restore_test(backups.Context(load_settings()))
+    if a.cmd == "backup-password":
+        ctx = backups.Context(load_settings())
+        return backups.password_begin(ctx) if a.step == "begin" else backups.password_finish(ctx)
     if a.cmd == "monitor":
         return monitor.run(monitor.Context(load_settings(), dry_run=a.dry_run))
     if a.cmd == "sample-library":

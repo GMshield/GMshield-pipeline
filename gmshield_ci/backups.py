@@ -6,6 +6,9 @@ Run on roberto-server, in ~/gmshield-ci/runner, as roberto; every night the unit
     python3 -m gmshield_ci backup          # dump, files and manifest into the encrypted repository, then off-site
     python3 -m gmshield_ci restore-test    # the newest backup restored into a throwaway copy, checked by the backend
 
+Dalton replaces the repositories' password by hand with `backup-password begin`, then `finish` (security report F5
+part B, at the end of this module).
+
 **backup.** restic (tools.toml `restic`, run from its pinned image: nothing is installed on the host) keeps one
 repository in the Docker volume `gmshield-backup-repo`, on the encrypted volume. Each backup is two snapshots tagged
 `gmshield-backup` and `run-<run id>`:
@@ -308,9 +311,15 @@ class Restic:
         return cmd, env, name
 
     def run(self, args: list[str], *, offsite: bool = False, mounts: list[str] = (), caps: tuple[str, ...] = (),
-            labels: list[str] = (), timeout: int = 3600) -> Result:
-        cmd, env, _ = self._base(offsite=offsite, mounts=mounts, caps=caps, labels=labels)
-        return self.shell.run([*cmd, self.image, *args], env=env, timeout=timeout)
+            labels: list[str] = (), timeout: int = 3600, input: bytes | None = None) -> Result:
+        """`input` goes to restic's standard input (`-i`): how a new password reaches `key add`, never argv."""
+        cmd, env, _ = self._base(offsite=offsite, mounts=mounts, caps=caps, labels=labels,
+                                 interactive=input is not None)
+        return self.shell.run([*cmd, self.image, *args], env=env, timeout=timeout, input=input)
+
+    def with_password(self, password: str) -> "Restic":
+        """The same restic, opening the repositories with another password (the backup password's replacement)."""
+        return Restic(self.image, self.shell, self.ci_slice, {**self.secrets, PASSWORD: password}, f"{self.run_id}-new")
 
     def ensure(self, *, offsite: bool = False) -> None:
         """The repository, created when missing (off-site: with the local one's chunker parameters)."""
@@ -794,3 +803,272 @@ def cleanup(shell: Shell, test: str | None) -> list[str]:
         if n:
             left.append(f"{kind}:{n}")
     return left
+
+
+# ------------------------------------------------------------------ the backup password's replacement (F5 part B)
+#
+#   python3 -m gmshield_ci backup-password begin    # a new password: a key for it in every repository, then backup.env
+#   python3 -m gmshield_ci backup-password finish   # once Dalton has stored it: the old keys removed
+#
+# restic keeps a list of keys per repository; each opens it. `begin` stages a new password (secrets/backup-password.new,
+# mode 600), and for each repository (local; off-site when backup.env configures it) records the old password's key
+# id, adds a key for the new password (`key add`, the password on standard input) and proves that it opens the
+# repository. Only then are the old key ids written to state/backups/backup-password.json (ids, no value) and the new
+# password put into backup.env (whole file, beside, flushed, renamed); the staged copy goes last. Every repository
+# stays readable with the password backup.env holds at every moment, and a stopped `begin` is completed by running it
+# again: it reuses the staged password and skips a repository the new password already opens. `finish` removes the
+# recorded keys only, never the current one; run again, it skips what is gone. The old key stays until `finish` because
+# the copy in Dalton's password manager is the way back to the off-site backups after a lost server: removed before he
+# stored the new password, that copy would open nothing. Both hold backup.lock (no backup or restore test meanwhile),
+# refuse root (backup.env would be closed to roberto), and never print, log or pass a password on a command line.
+
+STAGED_PASSWORD = "backup-password.new"         # secrets folder: the new password until backup.env holds it
+PASSWORD_STATE = "backup-password.json"         # state/backups: the old key ids between begin and finish
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+READ_PASSWORD = "sed -n 's/^GMSHIELD_BACKUP_PASSWORD=//p' ~/gmshield-ci/secrets/backup.env"
+
+
+def _say(ctx: Context, text: str) -> None:
+    print(text, file=ctx.out, flush=True)
+
+
+def write_whole(path: Path, text: str) -> None:
+    """The file written whole beside itself (mode 600), flushed to the disk, then renamed over the original."""
+    tmp = path.with_name(path.name + ".writing")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileNotFoundError):
+        tmp.unlink()                            # what a killed run left: never in use
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    dfd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _with_password(text: str, password: str) -> str:
+    """backup.env's text with the password line replaced (a repeated line dropped); every other line kept."""
+    out, seen = [], False
+    for line in text.splitlines():
+        if line.split("=", 1)[0].strip() == PASSWORD and "=" in line and not line.lstrip().startswith("#"):
+            if not seen:
+                out.append(f"{PASSWORD}={password}")
+                seen = True
+            continue
+        out.append(line)
+    if not seen:
+        raise Failure("secrets_missing", settings=PASSWORD)
+    return "\n".join(out) + "\n"
+
+
+def _repositories(ctx: Context, values: dict[str, str]) -> list[tuple[str, bool]]:
+    if offsite_configured(values):
+        return [("local", False), ("offsite", True)]
+    _say(ctx, "    off-site: not configured in backup.env, skipped")
+    return [("local", False)]
+
+
+def _opens(restic: Restic, offsite: bool) -> int:
+    """restic's exit for `cat config`: 0 opens, 12 wrong password, 10 no repository, anything else unreachable."""
+    return restic.run(["cat", "config"], offsite=offsite, timeout=STEP).rc
+
+
+def _keys(restic: Restic, offsite: bool, name: str) -> list[dict]:
+    r = restic.run(["key", "list", "--json"], offsite=offsite, timeout=STEP)
+    try:
+        keys = json.loads(r.out) if r.rc == 0 else None
+    except json.JSONDecodeError:
+        keys = None
+    if not isinstance(keys, list) or not all(isinstance(k, dict) and k.get("id") for k in keys):
+        raise Failure("keys_unreadable", repository=name, exit=r.rc)
+    return keys
+
+
+def _unreadable(name: str, rc: int) -> Failure:
+    if rc == 12:
+        return Failure("password_refused", repository=name)
+    return Failure("repository_unreadable", repository=name, exit=rc)
+
+
+def _read_state(path: Path) -> dict | None:
+    try:
+        state = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError):
+        raise Failure("state_unreadable") from None
+    if not isinstance(state, dict) or not isinstance(state.get("oldKeys"), dict):
+        raise Failure("state_unreadable")
+    return state
+
+
+def _password_command(ctx: Context, step: str, work) -> int:
+    if os.geteuid() == 0:
+        _say(ctx, "FAILED: run as roberto, not as root (no sudo): backup.env would be closed to the backups; "
+                  "nothing was changed")
+        return EXIT_FAILED
+    with file_lock(ctx.s.state_dir / "backup.lock") as ok:
+        if not ok:
+            ctx.journal.line("backup_password.busy", step=step, reason="a backup or restore test is running")
+            _say(ctx, "FAILED: a backup or restore test is running, try later; nothing was changed")
+            return EXIT_BUSY
+        try:
+            return work(ctx)
+        except Exception as e:                  # noqa: BLE001 - a line and a message, never a traceback with values
+            f = _as_failure(e)
+            ctx.journal.line("backup_password.failed", step=step, code=f.code, **f.details)
+            where = f" (repository: {f.details['repository']})" if "repository" in f.details else ""
+            if "note" in f.details:
+                _say(ctx, f"FAILED: {f.code}: {f.details['note']}; nothing was changed.")
+            else:
+                _say(ctx, f"FAILED: {f.code}{where}. backup.env still holds a password that opens every repository. "
+                          f"Once the cause is fixed, run `backup-password {step}` again: it goes on where it stopped.")
+            return EXIT_FAILED
+
+
+def password_begin(ctx: Context) -> int:
+    return _password_command(ctx, "begin", _begin)
+
+
+def password_finish(ctx: Context) -> int:
+    return _password_command(ctx, "finish", _finish)
+
+
+def _begin(ctx: Context) -> int:
+    env_path = ctx.s.secrets_dir / BACKUP_ENV
+    staged = ctx.s.secrets_dir / STAGED_PASSWORD
+    state_path = ctx.s.state_dir / "backups" / PASSWORD_STATE
+    values = _secrets(ctx)
+    current = values[PASSWORD]
+    state = _read_state(state_path)
+    new = staged.read_text().strip() if staged.exists() else ""
+    if new and not _HEX64.fullmatch(new):
+        raise Failure("staged_password_invalid")
+    if not new and state:
+        _say(ctx, "Already begun: backup.env holds the new password and the old keys wait for `finish`.")
+        _say(ctx, f"Store the new password (read it with: {READ_PASSWORD}), then run `backup-password finish`.")
+        return EXIT_OK
+    if new and new == current:                  # stopped after the swap, before the staged copy was removed
+        if not state:
+            raise Failure("state_missing")
+        staged.unlink()
+        return _begun(ctx, state)
+    if not new:
+        new = secrets.token_hex(32)
+        write_whole(staged, new + "\n")
+        _say(ctx, f"    a new password staged in {staged} (mode 600)")
+    else:
+        _say(ctx, "    the new password staged by an earlier begin is used again")
+    run = _run_id()
+    old = Restic(ctx.restic_image, ctx.shell, ctx.s.ci_slice, values, f"pw-{run}")
+    fresh = old.with_password(new)
+    recorded: dict[str, list[str]] = {}
+    for name, offsite in _repositories(ctx, values):
+        rc = _opens(old, offsite)
+        if rc == 10:
+            _say(ctx, f"    {name}: no repository yet; the next backup creates it with the new password")
+            recorded[name] = []
+            continue
+        if rc != 0:
+            raise _unreadable(name, rc)
+        recorded[name] = [k["id"] for k in _keys(old, offsite, name) if k.get("current")]
+        rc = _opens(fresh, offsite)
+        if rc == 0:
+            _say(ctx, f"    {name}: the new password opens it already (an earlier begin added its key)")
+            continue
+        if rc != 12:
+            raise _unreadable(name, rc)
+        old.run(["unlock", "--remove-all"], offsite=offsite, timeout=STEP)   # we hold backup.lock: locks are stale
+        r = old.run(["key", "add", "--new-password-file", "/dev/stdin"], offsite=offsite, timeout=STEP,
+                    input=(new + "\n").encode())
+        if r.rc != 0:
+            raise Failure("key_add_failed", repository=name, exit=r.rc)
+        rc = _opens(fresh, offsite)
+        if rc != 0:
+            raise Failure("new_key_unproven", repository=name, exit=rc)
+        _say(ctx, f"    {name}: a key for the new password added, and it opens the repository")
+    state = {"version": 1, "began": now_iso(), "run": run, "oldKeys": recorded}
+    write_whole(state_path, json.dumps(state, indent=2) + "\n")
+    write_whole(env_path, _with_password(env_path.read_text(), new))
+    staged.unlink()
+    return _begun(ctx, state)
+
+
+def _begun(ctx: Context, state: dict) -> int:
+    old_keys = state["oldKeys"]
+    ctx.journal.line("backup_password.begun", run=state.get("run"),
+                     oldKeys={n: [i[:8] for i in ids] for n, ids in old_keys.items()})
+    _say(ctx, "DONE: backup.env holds the new password; every repository opens with it, and with the old one until "
+              "`finish`. Nothing secret was printed.")
+    _say(ctx, "NEXT:")
+    _say(ctx, f"    1. In your own SSH session, read the new password: {READ_PASSWORD}")
+    _say(ctx, "       Then clear the terminal.")
+    _say(ctx, "       Store it in the password manager in place of the old one (INFRASTRUCTURE.md, \"Key copy\").")
+    _say(ctx, "    2. Then: (cd ~/gmshield-ci/runner && python3 -m gmshield_ci backup-password finish)")
+    return EXIT_OK
+
+
+def _finish(ctx: Context) -> int:
+    staged = ctx.s.secrets_dir / STAGED_PASSWORD
+    state_path = ctx.s.state_dir / "backups" / PASSWORD_STATE
+    if staged.exists():
+        raise Failure("begin_unfinished", note="run `backup-password begin` again first")
+    state = _read_state(state_path)
+    if not state:
+        raise Failure("not_begun", note="run `backup-password begin` first")
+    values = _secrets(ctx)
+    restic = Restic(ctx.restic_image, ctx.shell, ctx.s.ci_slice, values, f"pw-{_run_id()}")
+    if state["oldKeys"].get("offsite") and not offsite_configured(values):
+        # Skipping it would leave the old password opening R2 with no record left of its key.
+        raise Failure("offsite_not_configured", note="the off-site repository still holds the old key; put the "
+                      "off-site settings back in backup.env, then run `backup-password finish` again")
+    left: dict[str, int] = {}
+    others: dict[str, list[str]] = {}
+    for name, ids in state["oldKeys"].items():
+        offsite = name == "offsite"
+        if not ids:
+            _say(ctx, f"    {name}: no old key to remove")
+            continue
+        rc = _opens(restic, offsite)
+        if rc != 0:
+            raise _unreadable(name, rc)
+        keys = _keys(restic, offsite, name)
+        if any(k.get("current") and k["id"] in ids for k in keys):
+            raise Failure("current_key_recorded", repository=name)      # never the key backup.env opens it with
+        present = {k["id"] for k in keys}
+        restic.run(["unlock", "--remove-all"], offsite=offsite, timeout=STEP)
+        for key_id in ids:
+            if key_id in present:
+                r = restic.run(["key", "remove", key_id], offsite=offsite, timeout=STEP)
+                if r.rc != 0:
+                    raise Failure("key_remove_failed", repository=name, exit=r.rc)
+        keys = _keys(restic, offsite, name)
+        if any(k["id"] in ids for k in keys):
+            raise Failure("key_remove_failed", repository=name)
+        rc = _opens(restic, offsite)
+        if rc != 0:
+            raise _unreadable(name, rc)
+        left[name] = len(keys)
+        _say(ctx, f"    {name}: the old key removed; {len(keys)} key(s) left, and backup.env's password opens it")
+        extra = [k["id"][:8] for k in keys if not k.get("current")]
+        if extra:
+            others[name] = extra
+            _say(ctx, f"    {name}: {len(extra)} other key(s) besides the current one: {', '.join(extra)}. "
+                      "Remove it by hand if you do not know it.")
+    state_path.unlink()
+    ctx.journal.line("backup_password.finished", keysLeft=left, **({"otherKeys": others} if others else {}))
+    _say(ctx, "DONE: the recorded old keys are removed: the old backup password opens no repository any more"
+              + (" (other keys remain, see above)" if others else "") + ". The next backup and restore test use "
+              "the new one.")
+    return EXIT_OK

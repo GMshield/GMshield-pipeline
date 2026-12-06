@@ -3,9 +3,12 @@
 # Run as roberto, no sudo: bash /home/roberto/gmshield-ci/runner/deploy/backup-secrets.sh [--offsite]
 #
 #   GMSHIELD_BACKUP_PASSWORD                   the restic repositories' password (local and off-site: one password),
-#                                              32 random bytes, generated once and never replaced: without it no
-#                                              backup can be read. Copy it off the server (INFRASTRUCTURE.md,
-#                                              "Key copy")
+#                                              32 random bytes, generated once; this script never replaces it:
+#                                              without it no backup can be read. To replace it, run
+#                                              `python3 -m gmshield_ci backup-password begin`, then `finish`
+#                                              (README.md, "The backup password"): a key for the new password goes
+#                                              into every repository before this file changes. Copy it off the
+#                                              server (INFRASTRUCTURE.md, "Key copy")
 #   GMSHIELD_BACKUP_OFFSITE_REPOSITORY         s3:<R2 S3 endpoint>/<bucket>/gmshield (asked: the endpoint, the bucket)
 #   GMSHIELD_BACKUP_OFFSITE_ACCESS_KEY_ID      the R2 API token's access key id (asked)
 #   GMSHIELD_BACKUP_OFFSITE_SECRET_ACCESS_KEY  the R2 API token's secret access key (asked, not echoed)
@@ -68,7 +71,7 @@ echo "==> $FILE"
 prepare
 
 if has "$PASSWORD"; then
-  echo "    $PASSWORD: already done (never replaced)"
+  echo "    $PASSWORD: already done (kept; to replace it: python3 -m gmshield_ci backup-password begin)"
 else
   put "$PASSWORD" "$(openssl rand -hex 32)"
   echo "    $PASSWORD: generated. Copy it off the server now (INFRASTRUCTURE.md, \"Key copy\")"

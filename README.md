@@ -439,8 +439,9 @@ ids and counts of its line, never a key, a password, a username, an email addres
 mail that cannot be sent is the line `alert.not_sent`.
 
 **Install** (once, after this repo is on the server): `bash deploy/backup-secrets.sh` (as roberto, no
-sudo) writes `~/gmshield-ci/secrets/backup.env` (mode 600: a generated `GMSHIELD_BACKUP_PASSWORD`, never
-replaced, and the alert address); then `sudo bash deploy/install-backups.sh` (the service, the timer, the
+sudo) writes `~/gmshield-ci/secrets/backup.env` (mode 600: a generated `GMSHIELD_BACKUP_PASSWORD`, which
+this script never replaces: `backup-password begin` and `finish` do, "The backup password" under "Replacing
+secrets"; and the alert address); then `sudo bash deploy/install-backups.sh` (the service, the timer, the
 pinned restic image; `--remove` takes the units away and keeps the repository). Copy the vault keys and
 `GMSHIELD_BACKUP_PASSWORD` off the server as `INFRASTRUCTURE.md` ("Key copy") says: without them no backup
 can be read. How to restore: `INFRASTRUCTURE.md`, "Restore from a backup".
@@ -1171,18 +1172,22 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
 2. `bash deploy/data-credentials.sh` (rerun it after pulling a version that adds a secret, such as
    Story 1.10's `GMSHIELD_FRONTEND_CREDENTIAL` or Story 1.12's `GMSHIELD_WORKER_CREDENTIAL`, before
    deploying the backend that needs it)
-3. Add `GMSHIELD_AZURE_OPENAI_API_KEY=<key>` and
+3. Put the Azure key in with `bash deploy/data-credentials.sh set GMSHIELD_AZURE_OPENAI_API_KEY` (it asks for
+   the value without showing it; "Replacing secrets", "A provider's secret"), and add
    `GMSHIELD_AZURE_OPENAI_BASE_URL=https://<resource>.openai.azure.com/openai/v1/` by hand to
-   `~/gmshield-ci/secrets/worker.env` (mode 600 stays). From Story 2.10 each model provider's key is optional
+   `~/gmshield-ci/secrets/worker.env` (mode 600 stays). On a first deploy, ignore the NEXT lines `set` prints:
+   there is no container to redeploy yet, and the deploy creates each one with its env file. From Story 2.10 each model provider's key is optional
    (`GMSHIELD_ANTHROPIC_API_KEY` and `GMSHIELD_OPENAI_API_KEY` are the others), the worker refuses to start
    without at least one, and an Azure key without its base URL is refused; the backend's
    `GMSHIELD_MODEL_PROVIDER` (default `azure-openai`) chooses the provider. Remove a placeholder key the worker
-   does not really hold: the worker states every provider it has a key for. Fill `GMSHIELD_GOOGLE_CLIENT_ID` and
-   `GMSHIELD_GOOGLE_CLIENT_SECRET` by hand in `~/gmshield-ci/secrets/backend.env`, from a Google OAuth
+   does not really hold: the worker states every provider it has a key for. Fill `GMSHIELD_GOOGLE_CLIENT_ID` by
+   hand in `~/gmshield-ci/secrets/backend.env`, and `GMSHIELD_GOOGLE_CLIENT_SECRET` with
+   `bash deploy/data-credentials.sh set GMSHIELD_GOOGLE_CLIENT_SECRET`, from a Google OAuth
    client whose redirect URI is the backend contract's `GMSHIELD_PUBLIC_URL` followed by
    `/auth/google/callback` (`http://localhost:3000/auth/google/callback`, through the SSH tunnel to the
    frontend); the backend refuses to start without them. Before turning on password sign-up
-   (`GMSHIELD_PASSWORD_SIGN_UP=true`, Story 8.1), fill `GMSHIELD_MAIL_APP_PASSWORD` the same way with an app
+   (`GMSHIELD_PASSWORD_SIGN_UP=true`, Story 8.1), fill `GMSHIELD_MAIL_APP_PASSWORD` the same way
+   (`set GMSHIELD_MAIL_APP_PASSWORD`) with an app
    password of `resenhasecretarpg@gmail.com` (Google account, 2-Step Verification, App passwords; the spaces
    Gmail shows may stay); the backend mails through `smtp.gmail.com:587` (STARTTLS) and refuses to start with
    sign-up on and no app password.
@@ -1230,9 +1235,11 @@ gmshield-backend):8080/actuator/health`), or from the workstation forward to tha
 ## Replacing secrets (security report F5)
 
 Part A: the credentials `deploy/data-credentials.sh` writes. Two commands replace one, with no hand edit and
-no release. On roberto-server they are for Dalton to run (an AI session never rotates or redeploys there),
-as roberto (never with sudo: the script refuses root, whose files would be closed to roberto), with the full
-paths below.
+no release. Part B, after them: the secrets a provider issues ("A provider's secret"), the backup password
+("The backup password") and the tunnel token (`docs/LAUNCH-READINESS.md`, "Tunnel token"). On roberto-server
+they are all for Dalton to run (an AI session never rotates or redeploys there), as roberto (never with sudo:
+the commands refuse root, whose files would be closed to roberto), with the full paths below. The one exception
+is the tunnel token: its file belongs to the `cloudflared` image's user, so its rotation writes it with `sudo tee`.
 
 - `bash ~/gmshield-ci/runner/deploy/data-credentials.sh rotate <name>` writes one new random value into
   every file that holds the credential, and the Redis account list with it, then prints the commands that
@@ -1250,12 +1257,14 @@ paths below.
 
 | Exposed | Rotate | Not replaced here |
 |---|---|---|
-| `~/gmshield-ci/secrets/backend.env` | `db-password`, `redis-backend`, `frontend-credential`, `worker-credential` | The vault's master and index keys (security report F6: what they protect would be lost); the Google client secret and the Gmail app password (part B, at the provider) |
-| `~/gmshield-ci/secrets/worker.env` | `redis-worker`, `qdrant-key`, `worker-credential` | The model provider's key (part B, at the provider) |
+| `~/gmshield-ci/secrets/backend.env` | `db-password`, `redis-backend`, `frontend-credential`, `worker-credential` | The vault's master and index keys (security report F6: what they protect would be lost). The Google client secret and the Gmail app password are replaced at the provider, then `set` ("A provider's secret") |
+| `~/gmshield-ci/secrets/worker.env` | `redis-worker`, `qdrant-key`, `worker-credential` | The Azure key is replaced at the provider, then `set` ("A provider's secret") |
 | `~/gmshield-ci/secrets/frontend.env` | `frontend-credential` | |
 | `~/stack/.env` | `redis-probe`, `qdrant-key` | The Postgres superuser's password: it has no network login |
 | `~/stack/redis-users.acl` | `redis-backend`, `redis-worker`, `redis-probe` | The file holds SHA-256 hashes of 32 random bytes, not the passwords; rotate when the folder was exposed, not for the hashes alone |
-| `~/gmshield-ci/secrets/backup.env`, `~/stack/cloudflared.token`, `~/gmshield-ci/ca/ca.key` | | Part B |
+| `~/gmshield-ci/secrets/backup.env` | | `backup-password begin`, then `finish` ("The backup password"); the R2 token, when the off-site copy is set: a new token in Cloudflare, `bash ~/gmshield-ci/runner/deploy/backup-secrets.sh --offsite`, then the old token deleted |
+| `~/stack/cloudflared.token` | | Cloudflare's "Rotate token" (`docs/LAUNCH-READINESS.md`, "Tunnel token") |
+| `~/gmshield-ci/ca/ca.key` | | Not yet: replacing the private authority has a spec of its own |
 
 **Pause CI first.** `redeploy` takes the pipeline's lock without waiting, and the poller takes it every minute:
 a run of `develop` that starts between two steps makes the next redeploy answer "try again" while the app is
@@ -1385,9 +1394,85 @@ was tried against the workstation's Docker with a throwaway app, never against p
   within the hour give one `security.events:request.refused` mail, held for 24 hours. During a rotation of
   `frontend-credential` or `worker-credential` that mail is this rotation's.
 
+### A provider's secret (part B)
+
+Three secrets are issued by a provider, not generated here. `bash ~/gmshield-ci/runner/deploy/data-credentials.sh
+set <NAME>` puts a new value into its env file: it asks for the value without showing it (type or paste it, then
+Enter), never takes it from an argument or an environment variable, and never prints it. The line is replaced
+(or added), the file written whole beside itself, flushed and renamed, mode 600; every other line stays. An empty
+value or an unknown name changes nothing. It then prints the redeploy to run. The running app keeps the old
+value until that redeploy, and the old value works until it is revoked at the provider, so nothing is down but
+the redeploy itself. CI need not be paused: a redeploy that answers "try again" is simply run again.
+
+The order is always: a new value at the provider beside the old one, `set`, `redeploy`, the check, and only then
+the old value revoked. Revoked first, the app would fail until its redeploy.
+
+| `set <NAME>` | File | At the provider, first | Then | The check | Revoke the old one |
+|---|---|---|---|---|---|
+| `GMSHIELD_AZURE_OPENAI_API_KEY` | `worker.env` | Azure portal, the OpenAI resource, "Keys and Endpoint": two keys are always valid; take the one the worker does not hold (KEY 2 when it holds KEY 1) | `redeploy worker` (questions and ingestion wait while it is created again) | Ask one question in the app: an answer comes, not "AI service unavailable" | "Regenerate" the key the worker held before: the old value stops working at once |
+| `GMSHIELD_GOOGLE_CLIENT_SECRET` | `backend.env` | Google Cloud console, the OAuth client, "Add secret": the client then has two | `redeploy backend` (the site is down while it is created again, about half a minute) | Sign in with Google: it ends signed in (a wrong secret fails at the callback) | Disable the old secret on the same page, then delete it |
+| `GMSHIELD_MAIL_APP_PASSWORD` | `backend.env` | `resenhasecretarpg@gmail.com`, Google account, Security, App passwords: create a new one (each app password is separate; the spaces Gmail shows may stay) | `redeploy backend` | A mail the backend sends (a password recovery to your own account, when password sign-in is on). The backups' and the monitor's alerts read the file at each mail and need no redeploy | Delete the old app password in the same list |
+
+Production uses Azure only. If `GMSHIELD_ANTHROPIC_API_KEY` or `GMSHIELD_OPENAI_API_KEY` is ever filled, replace
+it by hand in `worker.env` (mode 600 stays), then `redeploy worker`.
+
+When the old value has leaked, the same steps apply; revoke it as soon as the check passes. If the check fails,
+the old value is still valid: `set` it back (it is shown at the provider for Azure only; for Google and Gmail
+create another) and redeploy again.
+
+### The backup password (part B)
+
+`GMSHIELD_BACKUP_PASSWORD` in `backup.env` opens both restic repositories (the local one and, when it is set,
+the off-site one). Changing the file alone would make every backup unreadable, so the password is replaced
+through restic's keys, in two steps, in `~/gmshield-ci/runner`, as roberto:
+
+1. `python3 -m gmshield_ci backup-password begin`. A new random password is staged in
+   `~/gmshield-ci/secrets/backup-password.new` (mode 600). For each repository it adds a key for the new
+   password and proves that the new password opens it; only then does `backup.env` get the new password (whole
+   file, flushed, renamed) and the old keys' ids go to `~/gmshield-ci/state/backups/backup-password.json` (ids,
+   no value). The old password still opens every repository until step 3. The off-site repository is handled
+   when `backup.env` configures it, and skipped, with a line saying so, when not; a repository that does not
+   exist yet is left to the next backup, which creates it with the new password.
+2. In your own SSH session, read the new password
+   (`sed -n 's/^GMSHIELD_BACKUP_PASSWORD=//p' ~/gmshield-ci/secrets/backup.env`) and store it in the password
+   manager in place of the old one (INFRASTRUCTURE.md, "Key copy"), then clear the terminal. That copy is the way back to the off-site
+   backups after a lost server: until it holds the new password, the old key must stay.
+3. `python3 -m gmshield_ci backup-password finish`. It removes the recorded old keys only, never the key the
+   current password opens, and checks that each repository still opens. Its output gives the keys left in each
+   repository: one, unless a key it did not record is there too (left by a lost staged password, or added by
+   hand); it names such a key by the first 8 characters of its id: remove it by hand if you do not know it. The
+   old password then opens none. If `backup.env` no longer configures the off-site repository while its old key
+   is recorded, `finish` refuses and changes nothing: put the off-site settings back, then run it again.
+
+Both steps hold the backups' lock: while a backup or a restore test runs they stop at once with "a backup or
+restore test is running, try later" (the nightly unit starts at 03:30 São Paulo time; `systemctl status gmshield-backup`). They
+refuse root. Nothing is down: the backups go on with whichever password `backup.env` holds, and the next nightly
+backup and restore test use the new one; read their lines the next morning
+(`tail -n 4 ~/gmshield-ci/state/backups/history.jsonl`: `backup.done`, `backup.offsite_done` when it is set,
+`restore_test.passed`).
+
+*When a step stops.* Every repository opens with the password in `backup.env` at every moment. A `begin` that
+fails (the off-site repository unreachable, for instance: it names the repository and leaves `backup.env` as it
+was) or is killed is completed by running `begin` again: it reuses the staged password, skips a repository the
+new password already opens (a key added before the stop stays, harmless) and goes on. `finish` refuses before a
+complete `begin` ("run begin again first"), and a `finish` that stops is completed by running it again. A second
+`begin` after a complete one changes nothing and points to `finish`.
+
+*What was rehearsed.* On the workstation, with the pinned restic image and two throwaway repositories (a second
+volume stood for the off-site one): `begin` killed with SIGKILL right after its first key add, and again right
+before `backup.env` changed; each time both repositories still opened with `backup.env`'s password and a
+snapshot read back, the rerun completed, and after `finish` each repository held one key, the new password opened
+it and the old one was refused. The off-site repository was never a real R2 bucket.
+
+### The tunnel token
+
+After launch, `~/stack/cloudflared.token` lets whoever holds it run the tunnel. Its replacement is part of the
+launch plan (`docs/LAUNCH-READINESS.md`, "Tunnel token"): Cloudflare's "Rotate token" with "Also disconnect
+existing replicas", the new token into the file, `cloudflared` restarted, and exactly one connector checked.
+
 **Not here.** The vault's master and index keys cannot be replaced yet (security report F6). The Postgres
-superuser's password is never replaced: it has no network login. The backup password, the providers'
-secrets (Azure, Google, Gmail), the tunnel token and the private authority are part B.
+superuser's password is never replaced: it has no network login. Replacing the private authority
+(`~/gmshield-ci/ca/ca.key`) has a spec of its own.
 
 ## Setup
 

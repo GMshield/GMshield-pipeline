@@ -3,6 +3,7 @@
 # Run as roberto, no sudo:
 #   bash deploy/data-credentials.sh                  creates what is missing; replaces nothing
 #   bash deploy/data-credentials.sh rotate <name>    replaces one credential (security report F5), see below
+#   bash deploy/data-credentials.sh set <NAME>       puts a provider's new secret into its env file (F5 part B)
 #
 # Writes, creating only what is missing (a rerun changes nothing and says "already done"):
 #   ~/stack/.env                       the stack's own secrets: POSTGRES_PASSWORD (superuser rpg, local
@@ -47,7 +48,16 @@
 # rename changes nothing. A run killed between two renames (a kill -9, a power cut) leaves files that differ; the
 # same rotation run again writes a newer value into all of them. The value is never printed and never part of a
 # command line: this shell alone writes it.
-# Never as root (its files would be closed to roberto), and never two runs at once: every run, plain or rotate,
+# set <NAME> (security report F5 part B) puts a new value of a secret that a provider issues into its env file:
+#   GMSHIELD_AZURE_OPENAI_API_KEY   worker.env    the Azure OpenAI resource's key (Keys and Endpoint)
+#   GMSHIELD_GOOGLE_CLIENT_SECRET   backend.env   the Google OAuth client's secret (Google Cloud console)
+#   GMSHIELD_MAIL_APP_PASSWORD      backend.env   the Gmail app password of the mail sender (the Google account)
+# The value is read from the terminal without echo (or from standard input when it is not a terminal), never from an
+# argument or an environment variable; it is never printed. Its line is replaced (or added), the file written whole
+# beside itself, flushed and renamed, as a rotation's. An empty value is refused and the file left as it was. Then
+# the printed steps: `redeploy` of the app that reads it, the check, and only then the old value revoked at the
+# provider (README.md, "Replacing secrets").
+# Never as root (its files would be closed to roberto), and never two runs at once: every run, plain, rotate or set,
 # holds a lock on the secrets folder and a second one stops with "another run is in progress".
 set -euo pipefail
 umask 077
@@ -68,24 +78,40 @@ B=$SECRETS/backend.env
 W=$SECRETS/worker.env
 F=$SECRETS/frontend.env
 ROTATABLE=(frontend-credential worker-credential db-password redis-backend redis-worker redis-probe qdrant-key)
+SETTABLE=(GMSHIELD_AZURE_OPENAI_API_KEY GMSHIELD_GOOGLE_CLIENT_SECRET GMSHIELD_MAIL_APP_PASSWORD)
 
 usage() {   # the argument itself is never repeated: it may be anything, a secret pasted by mistake included
   {
     echo "Usage: $0                  create what is missing (a rerun changes nothing)"
     echo "       $0 rotate <name>    replace one credential in every file that holds it"
-    echo "Names: ${ROTATABLE[*]}"
+    echo "       $0 set <NAME>       put a provider's new secret into its env file (the value is asked, not shown)"
+    echo "rotate names: ${ROTATABLE[*]}"
+    echo "set names:    ${SETTABLE[*]}"
   } >&2
   exit 2
 }
 ROTATE=""
+SET=""
 case $# in
   0) ;;
   2)
-    [ "$1" = rotate ] || usage
-    for n in "${ROTATABLE[@]}"; do
-      if [ "$n" = "$2" ]; then ROTATE=$n; fi
-    done
-    [ -n "$ROTATE" ] || { echo "Unknown credential name; nothing was changed." >&2; usage; }
+    case $1 in
+      rotate)
+        for n in "${ROTATABLE[@]}"; do
+          if [ "$n" = "$2" ]; then ROTATE=$n; fi
+        done
+        [ -n "$ROTATE" ] || { echo "Unknown credential name; nothing was changed." >&2; usage; }
+        ;;
+      set)
+        for n in "${SETTABLE[@]}"; do
+          if [ "$n" = "$2" ]; then SET=$n; fi
+        done
+        [ -n "$SET" ] || { echo "Unknown name for set; nothing was changed." >&2; usage; }
+        ;;
+      *)
+        usage
+        ;;
+    esac
     ;;
   *) usage ;;
 esac
@@ -95,7 +121,7 @@ command -v openssl >/dev/null || die "openssl is missing"
 command -v sha256sum >/dev/null || die "sha256sum is missing"
 command -v flock >/dev/null || die "flock is missing"
 # One run at a time: a rotation's staged files are another run's leftovers, and two rotations would interleave.
-if [ -n "$ROTATE" ] && [ ! -d "$SECRETS" ]; then
+if { [ -n "$ROTATE" ] || [ -n "$SET" ]; } && [ ! -d "$SECRETS" ]; then
   die "there is no $SECRETS: run $0 without arguments first; nothing was changed"
 fi
 install -d -m 700 "$SECRETS"
@@ -307,7 +333,63 @@ rotate() {   # rotate <name>
   echo "DONE: nothing secret was printed. The running containers and the data service still hold the old value."
   next_steps "$name"
 }
+
+# ---------------------------------------------------------------- set <NAME> (security report F5 part B)
+set_value() {   # set_value <NAME>: a provider's new value, asked, into its env file
+  local name=$1 file app line seen=0 new="" old
+  case $name in
+    GMSHIELD_AZURE_OPENAI_API_KEY) file=$W; app=worker ;;
+    GMSHIELD_GOOGLE_CLIENT_SECRET) file=$B; app=backend ;;
+    GMSHIELD_MAIL_APP_PASSWORD) file=$B; app=backend ;;
+    *) die "no such name" ;;
+  esac
+  [ -f "$file" ] || die "there is no $file: run $0 without arguments first; nothing was changed"
+  echo "==> Set $name in $file"
+  if [ -t 0 ]; then
+    IFS= read -r -s -p "New value of $name (typed or pasted, not shown): " new || true
+    echo >&2
+  else
+    IFS= read -r new || true
+  fi
+  if [[ $new =~ ^[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]]; then   # surrounding blanks dropped (a paste brings them)
+    new=${BASH_REMATCH[1]}
+  else
+    new=""
+  fi
+  BASH_REMATCH=()
+  [ -n "$new" ] || die "the value is empty; $file was not changed"
+  old=$(value "$file" "$name")
+  trap unstage EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  leftovers
+  stage_to "$file"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line == "$name="* ]]; then
+      if [ "$seen" = 0 ]; then printf '%s=%s\n' "$name" "$new"; seen=1; fi   # a repeated line is dropped
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "$file" > "$STAGING"
+  if [ "$seen" = 0 ]; then printf '%s=%s\n' "$name" "$new" >> "$STAGING"; fi
+  sync "${STAGED[@]}" || die "cannot flush the staged file to the disk; nothing was changed"
+  trap '' INT TERM HUP
+  put_in_place "$name"
+  if [ "$old" = "$new" ]; then echo "    $name: the same value as before (nothing new to apply)"
+  else echo "    $name: replaced in $file"; fi
+  unset new old
+  echo "DONE: nothing secret was printed. The running $app still holds the old value."
+  echo "NEXT (README.md, \"Replacing secrets\"):"
+  echo "    1. (cd $RUNNER && python3 -m gmshield_ci redeploy $app)"
+  if [ "$app" = backend ]; then echo "       The site is down while the backend is created again (until its health check passes)."
+  else echo "       Questions and ingestion wait while the worker is created again."; fi
+  echo "       A failed health check brings the old container back; \"try again\" means a pipeline run holds the lock."
+  echo "    2. Check that the new value works (the README's check for $name)."
+  echo "    3. Only then revoke the old value at the provider."
+}
 if [ -n "$ROTATE" ]; then rotate "$ROTATE"; exit 0; fi
+if [ -n "$SET" ]; then set_value "$SET"; exit 0; fi
 
 if backend_serves_https; then BACKEND_URL=$BACKEND_HTTPS; BACKEND_SCHEME=HTTPS
 else BACKEND_URL=$BACKEND_HTTP; BACKEND_SCHEME="HTTP: the deployed backend does not serve HTTPS yet"; fi

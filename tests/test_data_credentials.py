@@ -673,6 +673,101 @@ class DataCredentialsTest(unittest.TestCase):
                 self.assertIn(f"user worker on #{now} ", (self.base / ACL).read_text())
                 self.assertEqual(self.staged(), [])
 
+    # ---------- set <NAME> (security report F5 part B) ----------
+
+    def set_value(self, name, typed: str, **extra):
+        env = {**os.environ, "GMSHIELD_HOME": str(self.base / "gmshield-ci"),
+               "GMSHIELD_STACK": str(self.base / "stack"), "LC_ALL": "C",
+               "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "DEPLOYED": str(self.deployed), **extra}
+        return subprocess.run(["bash", str(SCRIPT), "set", name], input=typed, capture_output=True, text=True,
+                              env=env, timeout=60)
+
+    def test_set_puts_a_providers_new_value_into_its_file_and_prints_the_redeploy(self):
+        self.ok()
+        log = self.wrap_tools()
+        for name, rel, app in (("GMSHIELD_AZURE_OPENAI_API_KEY", WORKER, "worker"),
+                               ("GMSHIELD_GOOGLE_CLIENT_SECRET", BACKEND, "backend"),
+                               ("GMSHIELD_MAIL_APP_PASSWORD", BACKEND, "backend")):
+            with self.subTest(name):
+                value = f"  {name.lower()}-NEW-value-0123456789 \n"
+                others = {r: env_file(self.base / r) for r in (BACKEND, WORKER, FRONTEND)}
+                res = self.set_value(name, value)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                held = env_file(self.base / rel)
+                self.assertEqual(held[name], value.strip())
+                self.assertEqual({k: v for k, v in held.items() if k != name},
+                                 {k: v for k, v in others[rel].items() if k != name})
+                self.assertEqual(list(env_file(self.base / rel)).count(name), 1)
+                for r in (BACKEND, WORKER, FRONTEND):
+                    if r != rel:
+                        self.assertEqual(env_file(self.base / r), others[r])
+                self.assertEqual((self.base / rel).stat().st_mode & 0o777, 0o600)
+                self.assertIn(f"python3 -m gmshield_ci redeploy {app})", res.stdout)
+                self.assertIn("revoke the old value at the provider", res.stdout)
+                self.assertNotIn(value.strip(), res.stdout + res.stderr)
+                self.assertNotIn(value.strip(), log.read_text())          # on no command line
+                self.assertEqual(self.staged(), [])
+        self.assertIn("redeploy worker)", self.set_value("GMSHIELD_AZURE_OPENAI_API_KEY", "x\n").stdout)
+
+    def test_set_replaces_a_placeholder_and_a_value_and_keeps_comments_and_a_last_line_without_a_newline(self):
+        self.ok()
+        worker = self.base / WORKER
+        worker.write_text(worker.read_text() + "# a comment\nGMSHIELD_AZURE_OPENAI_API_KEY=old-key\n"
+                          "GMSHIELD_AZURE_OPENAI_BASE_URL=https://r.openai.azure.com/openai/v1/")
+        self.assertEqual(self.set_value("GMSHIELD_AZURE_OPENAI_API_KEY", "new-key\n").returncode, 0)
+        text = worker.read_text()
+        self.assertIn("# a comment\nGMSHIELD_AZURE_OPENAI_API_KEY=new-key\n", text)
+        self.assertTrue(text.endswith("GMSHIELD_AZURE_OPENAI_BASE_URL=https://r.openai.azure.com/openai/v1/\n"))
+        self.assertNotIn("old-key", text)
+        self.assertEqual(env_file(self.base / BACKEND)["GMSHIELD_MAIL_APP_PASSWORD"], "")     # the placeholder
+        self.assertEqual(self.set_value("GMSHIELD_MAIL_APP_PASSWORD", "abcd efgh ijkl mnop\n").returncode, 0)
+        self.assertEqual(env_file(self.base / BACKEND)["GMSHIELD_MAIL_APP_PASSWORD"], "abcd efgh ijkl mnop")
+        res = self.set_value("GMSHIELD_MAIL_APP_PASSWORD", "abcd efgh ijkl mnop\n")
+        self.assertIn("the same value as before", res.stdout)
+
+    def test_set_refuses_an_empty_value_or_an_unknown_name_and_changes_nothing(self):
+        self.ok()
+        before = self.digests()
+        for typed in ("", "\n", "   \n"):
+            with self.subTest(typed=typed):
+                res = self.set_value("GMSHIELD_GOOGLE_CLIENT_SECRET", typed)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("the value is empty", res.stderr)
+                self.assertEqual(self.digests(), before)
+        for name in ("GMSHIELD_VAULT_MASTER_KEY", "GMSHIELD_DB_PASSWORD", "pasted-SECRET-by-mistake", "frontend-credential"):
+            with self.subTest(name=name):
+                res = self.set_value(name, "x\n")
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("Unknown name for set; nothing was changed.", res.stderr)
+                if name.startswith("GMSHIELD") or "SECRET" in name:
+                    self.assertNotIn(name, res.stderr)                  # an argument is never repeated
+                self.assertEqual(self.digests(), before)
+        self.assertEqual(self.staged(), [])
+
+    def test_set_reads_no_argument_or_environment_value(self):
+        self.ok()
+        res = self.run_script("set", "GMSHIELD_AZURE_OPENAI_API_KEY", "the-value")    # a third argument: usage
+        self.assertEqual(res.returncode, 2)
+        res = self.set_value("GMSHIELD_AZURE_OPENAI_API_KEY", "", GMSHIELD_AZURE_OPENAI_API_KEY="from-env",
+                             value="from-env", new="from-env")
+        self.assertEqual(res.returncode, 1)
+        self.assertNotIn("from-env", (self.base / WORKER).read_text())
+
+    def test_set_before_the_first_run_is_refused_and_creates_nothing(self):
+        res = self.set_value("GMSHIELD_GOOGLE_CLIENT_SECRET", "x\n")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("nothing was changed", res.stderr)
+        self.assertFalse((self.base / "gmshield-ci").exists())
+
+    def test_set_stopped_before_its_rename_changes_nothing(self):
+        self.ok()
+        before = self.digests()
+        res = self.set_value("GMSHIELD_GOOGLE_CLIENT_SECRET", "x\n", **self.kill_at("sync", 1, "TERM"))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual({k: v for k, v in self.digests().items() if not k.startswith("bin/") and not k.endswith(".count")},
+                         {k: v for k, v in before.items() if not k.startswith("bin/")})
+        self.assertEqual(self.staged(), [])
+
 
 def load_tests(loader, tests, pattern):
     return parallel.Suite(tests)                 # each test runs the script in its own temporary folder
