@@ -690,6 +690,7 @@ class SecureHostTest(unittest.TestCase):
     def test_dumps_already_there_are_listed_and_left(self):
         self.s.write("var/crash/_usr_bin_python3.1000.crash", "a report\n", 0o640)
         self.s.write("var/crash/202612041228/dump.202612041228", "a kernel dump\n", 0o600)
+        self.s.write("var/crash/kdump_lock", "", 0o644)
         for cmd in ("plan", "status", "apply", "status", "remove"):
             res = self.s.run(cmd)
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -698,6 +699,7 @@ class SecureHostTest(unittest.TestCase):
                 self.assertIn("this script deletes nothing", listing)
                 self.assertEqual([x.strip() for x in listing.splitlines()[1:3]], ["202612041228", "_usr_bin_python3.1000.crash"])
                 self.assertNotIn("kexec_cmd", listing)
+                self.assertNotIn("kdump_lock", listing)
             self.assertEqual(self.s.read("var/crash/_usr_bin_python3.1000.crash"), "a report\n")
             self.assertEqual(self.s.read("var/crash/202612041228/dump.202612041228"), "a kernel dump\n")
 
