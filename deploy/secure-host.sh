@@ -98,6 +98,12 @@ BOOT_CHANGED=$STATE/boot.changed                  # exists when apply changed th
 CORE_BEFORE=$STATE/core-settings.before           # the kernel's core settings before apply, as sysctl reads them
 TOOLS=(sshd ssh systemctl getent id gpasswd update-grub sysctl)     # and kexec, while a crash kernel is loaded
 
+# This script's own folder, by the shell alone (apply refuses a missing tool by its own step, not here): the
+# commands it prints then run from any folder.
+HERE=${BASH_SOURCE[0]}
+if [[ $HERE == */* ]]; then HERE=${HERE%/*}; else HERE=.; fi
+HERE=$(cd "$HERE" && pwd)
+
 CMD=""
 case ${1:-} in
   plan|apply|status|remove) CMD=$1 ;;
@@ -577,7 +583,7 @@ cmd_apply() {
   report_crash_dir
   echo "Before closing this session, open a second one (ssh roberto-server) to see that the key still signs in."
   echo "If it does not, from this session: sudo rm $DROPIN && sudo systemctl reload ssh (SSH alone),"
-  echo "or sudo bash deploy/secure-host.sh remove (everything apply changed). Then: bash tests/stack_check.sh"
+  echo "or sudo bash $HERE/secure-host.sh remove (everything apply changed). Then: bash ${HERE%/*}/tests/stack_check.sh"
 }
 
 cmd_remove() {

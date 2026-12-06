@@ -521,9 +521,15 @@ def _nfr1(c: Contract, t: dict) -> None:
     c.nfr1 = True
 
 
+def default_service(repo_name: str) -> str:
+    """The service name a repository has unless its contract sets [service].name: the production container is
+    gmshield-<service>. `redeploy` finds the container by this name before it can read any contract."""
+    return re.sub(r"^gmshield-", "", repo_name.lower())
+
+
 def load_contract(src: Path, repo_name: str) -> Contract:
     """Raises ContractError when the contract asks for something the pipeline refuses."""
-    c = Contract(service=re.sub(r"^gmshield-", "", repo_name.lower()))
+    c = Contract(service=default_service(repo_name))
     path = src / ".gmshield" / "pipeline.toml"
     if path.is_file():
         try:

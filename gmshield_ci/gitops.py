@@ -12,6 +12,9 @@ class GitError(RuntimeError):
     pass
 
 
+ARCHIVE_SECONDS = 300     # for `git archive` to end once its whole output is read
+
+
 def git(*args: str, timeout: int = 300) -> str:
     try:
         p = subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout)
@@ -44,6 +47,15 @@ def head(mirror: Path, branch: str) -> str | None:
         return None
 
 
+def has_commit(mirror: Path, sha: str) -> bool:
+    """Whether the mirror exists and holds that commit."""
+    if not (mirror / "HEAD").exists():
+        return False
+    p = subprocess.run(["git", "-C", str(mirror), "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True,
+                       timeout=120)
+    return p.returncode == 0
+
+
 def tree(mirror: Path, sha: str) -> str:
     return git("-C", str(mirror), "rev-parse", f"{sha}^{{tree}}")
 
@@ -71,12 +83,17 @@ def commit_info(mirror: Path, sha: str) -> dict:
 def export(mirror: Path, sha: str, dest: Path) -> None:
     """Plain copy of the commit's files (no .git), so scanners and builds see exactly that commit."""
     dest.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(["git", "-C", str(mirror), "archive", "--format=tar", sha],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdout is not None
-    # Reviewed: the archive comes from `git archive` (git trees cannot hold ".." or absolute
-    # paths) and filter="data" rejects traversal, links outside dest and device files.
-    with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:  # nosemgrep: trailofbits.python.tarfile-extractall-traversal.tarfile-extractall-traversal
-        tar.extractall(dest, filter="data")
-    if proc.wait(timeout=300) != 0:
-        raise GitError(f"git archive {sha[:12]} failed: {proc.stderr.read().decode()[:300] if proc.stderr else ''}")
+    with subprocess.Popen(["git", "-C", str(mirror), "archive", "--format=tar", sha],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:     # closes both pipes
+        try:
+            assert proc.stdout is not None
+            # Reviewed: the archive comes from `git archive` (git trees cannot hold ".." or absolute
+            # paths) and filter="data" rejects traversal, links outside dest and device files.
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:  # nosemgrep: trailofbits.python.tarfile-extractall-traversal.tarfile-extractall-traversal
+                tar.extractall(dest, filter="data")
+            if proc.wait(timeout=ARCHIVE_SECONDS) != 0:
+                raise GitError(f"git archive {sha[:12]} failed: "
+                               f"{proc.stderr.read().decode()[:300] if proc.stderr else ''}")
+        except BaseException:
+            proc.kill()     # leaving the `with` waits for git without a limit: never for one that is stuck
+            raise

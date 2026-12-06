@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # GMshield on roberto-server: one credential per client of the data services (AD-23, Story 1.6).
-# Run as roberto, no sudo: bash deploy/data-credentials.sh
+# Run as roberto, no sudo:
+#   bash deploy/data-credentials.sh                  creates what is missing; replaces nothing
+#   bash deploy/data-credentials.sh rotate <name>    replaces one credential (security report F5), see below
 #
 # Writes, creating only what is missing (a rerun changes nothing and says "already done"):
 #   ~/stack/.env                       the stack's own secrets: POSTGRES_PASSWORD (superuser rpg, local
@@ -28,6 +30,25 @@
 # from what this script would write: a vault key must never change, or what it protects is lost.
 # Keep backend.env out of reach and intact; copy the vault keys off the server once (Story 10.6 part B:
 # INFRASTRUCTURE.md, "Key copy"), or a backup cannot be read.
+#
+# rotate <name> (security report F5) writes a new random value for one credential into every file that holds it,
+# and prints what to run next: until then the data service and the running containers keep the old value.
+#   frontend-credential   GMSHIELD_FRONTEND_CREDENTIAL in backend.env and frontend.env
+#   worker-credential     GMSHIELD_WORKER_CREDENTIAL in backend.env and worker.env
+#   db-password           GMSHIELD_DB_PASSWORD in backend.env (the role gmshield_backend)
+#   redis-backend         GMSHIELD_REDIS_PASSWORD in backend.env, and the account list
+#   redis-worker          GMSHIELD_REDIS_PASSWORD in worker.env, and the account list
+#   redis-probe           REDIS_PROBE_PASSWORD in ~/stack/.env, and the account list
+#   qdrant-key            QDRANT_API_KEY in ~/stack/.env and GMSHIELD_QDRANT_API_KEY in worker.env
+# Nothing else is ever replaced: not the vault keys (what they protect would be lost), not the superuser's
+# password (it has no network login), not a value entered by hand. Each file is first written whole beside
+# itself (<file>.rotating, mode 600), flushed to the disk, and only then renamed over the original, the files of
+# one credential one right after the other: a file is never half written, and a run that stops before the first
+# rename changes nothing. A run killed between two renames (a kill -9, a power cut) leaves files that differ; the
+# same rotation run again writes a newer value into all of them. The value is never printed and never part of a
+# command line: this shell alone writes it.
+# Never as root (its files would be closed to roberto), and never two runs at once: every run, plain or rotate,
+# holds a lock on the secrets folder and a second one stops with "another run is in progress".
 set -euo pipefail
 umask 077
 
@@ -42,11 +63,44 @@ BACKEND_HTTPS_PORT=8443
 BACKEND_HTTPS=https://gmshield-backend:$BACKEND_HTTPS_PORT
 BACKEND_CONTAINER=gmshield-backend
 STREAMS=(gmshield:work:interactive gmshield:work:ingestion)
+RUNNER=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+B=$SECRETS/backend.env
+W=$SECRETS/worker.env
+F=$SECRETS/frontend.env
+ROTATABLE=(frontend-credential worker-credential db-password redis-backend redis-worker redis-probe qdrant-key)
 
-[ $# -eq 0 ] || { echo "Usage: $0   (no arguments)" >&2; exit 2; }
+usage() {   # the argument itself is never repeated: it may be anything, a secret pasted by mistake included
+  {
+    echo "Usage: $0                  create what is missing (a rerun changes nothing)"
+    echo "       $0 rotate <name>    replace one credential in every file that holds it"
+    echo "Names: ${ROTATABLE[*]}"
+  } >&2
+  exit 2
+}
+ROTATE=""
+case $# in
+  0) ;;
+  2)
+    [ "$1" = rotate ] || usage
+    for n in "${ROTATABLE[@]}"; do
+      if [ "$n" = "$2" ]; then ROTATE=$n; fi
+    done
+    [ -n "$ROTATE" ] || { echo "Unknown credential name; nothing was changed." >&2; usage; }
+    ;;
+  *) usage ;;
+esac
 die() { echo "FAILED: $*" >&2; exit 1; }
+[ "$(id -u)" -ne 0 ] || die "run as roberto, not as root (no sudo): root's files would be closed to roberto; nothing was changed"
 command -v openssl >/dev/null || die "openssl is missing"
 command -v sha256sum >/dev/null || die "sha256sum is missing"
+command -v flock >/dev/null || die "flock is missing"
+# One run at a time: a rotation's staged files are another run's leftovers, and two rotations would interleave.
+if [ -n "$ROTATE" ] && [ ! -d "$SECRETS" ]; then
+  die "there is no $SECRETS: run $0 without arguments first; nothing was changed"
+fi
+install -d -m 700 "$SECRETS"
+exec 9< "$SECRETS"        # the lock is on the folder itself: no file is added to it
+flock -n 9 || die "another run of this script is in progress; nothing was changed"
 
 # value <file> <key>: the value of KEY=..., empty when absent. Never printed by the callers.
 value() { [ -f "$1" ] && sed -n "s/^$2=//p" "$1" | tail -n 1 || true; }
@@ -77,12 +131,12 @@ placeholder() {  # placeholder <file> <key> [why]: a secret entered by hand; an 
   elif [ -f "$1" ] && grep -q "^$2=" "$1"; then echo "    $2: still empty; enter it by hand ($why)"
   else put "$1" "$2" ""; echo "    $2: placeholder added; enter it by hand ($why)"; fi
 }
-copied() {   # copied <from file> <from key> <to file> <to key>: the same secret in two places
+copied() {   # copied <from file> <from key> <to file> <to key> <its rotation>: the same secret in two places
   local src dst; src=$(value "$1" "$2"); dst=$(value "$3" "$4")
   [ -n "$src" ] || die "$2 is missing in $1"
   if [ -z "$dst" ]; then put "$3" "$4" "$src"; echo "    $4: copied from $1"
   elif [ "$dst" = "$src" ]; then echo "    $4: already done"
-  else die "$4 in $3 differs from $2 in $1; remove the wrong one and rerun"; fi
+  else die "$4 in $3 differs from $2 in $1; remove the wrong one and rerun, or, after an interrupted rotation, run it again: bash $0 rotate $5"; fi
 }
 # Whether the deployed backend serves HTTPS: its container was created with the port. The container's settings are
 # only searched, never printed.
@@ -103,17 +157,167 @@ backend_address() {   # backend_address <file>: GMSHIELD_BACKEND_URL as the depl
     echo "    $key: kept (HTTPS), but the deployed backend does not serve HTTPS: release a backend with GMSHIELD_HTTPS_PORT=$BACKEND_HTTPS_PORT before this container is created again"
   else echo "    $key: kept (edited by hand)"; fi
 }
-hash_of() { printf '%s' "$(value "$1" "$2")" | sha256sum | cut -d' ' -f1; }
+hash_value() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }   # printf is the shell's own: no command line
+hash_of() { hash_value "$(value "$1" "$2")"; }
+acl_text() {   # acl_text <backend hash> <worker hash> <probe hash>: the Redis account list
+  local keys="" s
+  for s in "${STREAMS[@]}"; do keys="$keys ~$s"; done
+  printf '%s\n' \
+    "user default off resetkeys resetchannels -@all" \
+    "user backend on #$1 resetkeys ~gmshield:* resetchannels &gmshield:* +@all -@admin -@dangerous +info" \
+    "user worker on #$2 resetkeys$keys resetchannels -@all +auth +hello +ping +xreadgroup +xack +xautoclaim +xclaim +xpending" \
+    "user probe on #$3 resetkeys resetchannels -@all +ping"
+}
+
+# ---------------------------------------------------------------- rotate <name> (security report F5)
+STAGED=()    # the staged copies of this run, and the files they replace
+TARGETS=()
+unstage() {
+  if [ "${#STAGED[@]}" -gt 0 ]; then rm -f "${STAGED[@]}"; fi
+}
+leftovers() {   # staged copies a killed rotation left behind: they hold a value that was never put in place
+  local f found=0
+  for f in "$B" "$W" "$F" "$STACK_ENV" "$ACL"; do
+    if [ -e "$f.rotating" ]; then rm -f "$f.rotating"; found=1; fi
+  done
+  if [ "$found" = 1 ]; then echo "    removed what an interrupted rotation had staged (never in use)"; fi
+}
+stage_to() {   # stage_to <file>: an empty staged copy of <file>, mode 600; its path in $STAGING
+  STAGING=$1.rotating
+  rm -f "$STAGING"
+  install -m 600 /dev/null "$STAGING"
+  STAGED+=("$STAGING"); TARGETS+=("$1")
+}
+stage_value() {   # stage_value <file> <key> <value>: the file with KEY=value in place of its KEY= line
+  local line seen=0
+  stage_to "$1"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line == "$2="* ]]; then
+      if [ "$seen" = 0 ]; then printf '%s=%s\n' "$2" "$3"; seen=1; fi   # a repeated line is dropped
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "$1" > "$STAGING"
+  [ "$seen" = 1 ] || die "$2 is missing in $1; nothing was changed"
+}
+put_in_place() {   # put_in_place <name>: every staged copy over its file, one right after the other
+  local i placed=0
+  for i in "${!STAGED[@]}"; do
+    if ! mv -f "${STAGED[$i]}" "${TARGETS[$i]}"; then
+      [ "$placed" -gt 0 ] || die "cannot replace ${TARGETS[$i]}; nothing was changed"
+      die "cannot replace ${TARGETS[$i]}, and $placed file(s) hold the new value already: the files of $1 now differ. Once the cause is fixed, run the same rotation again: bash $0 rotate $1"
+    fi
+    placed=$((placed + 1))
+  done
+  STAGED=(); TARGETS=()
+}
+next_steps() {   # next_steps <name>: what makes the data service and the containers use the new value
+  # The words for what is down are the README's ("Replacing secrets", the table): keep the two alike.
+  local up="bash $RUNNER/deploy/stack.sh up" check="bash $RUNNER/tests/stack_check.sh" app="" first="" down=""
+  local at_up="" n=1
+  case $1 in
+    frontend-credential) app=frontend; first=backend
+      down="the site is down: the backend restarts, then refuses the frontend until it is created again" ;;
+    worker-credential) app=worker; first=backend
+      down="the site is down while the backend restarts; then questions and ingestion fail until the worker is back: the backend refuses its calls" ;;
+    db-password) app=backend
+      down="Postgres refuses every new connection of the running backend, so more and more requests fail; then the site is down while the backend is created again" ;;
+    redis-backend) app=backend
+      down="the site is down: up creates Redis again and restarts the backend, which Redis refuses until it is created again" ;;
+    redis-worker) app=worker; at_up="The site is down while up restarts the backend (Redis is created again)."
+      down="questions and ingestion wait until the worker is back: Redis refuses it" ;;
+    qdrant-key) app=worker; at_up="The site is down while up restarts the backend (Qdrant is created again)."
+      down="indexing and search fail until the worker is back: Qdrant refuses it" ;;
+    redis-probe) at_up="The site is down while up restarts the backend (Redis is created again). No app holds this one: Redis's own health check does." ;;
+    *) die "no such credential" ;;
+  esac
+  echo "NEXT, in this order and without a pause (README.md, \"Replacing secrets\"; for several rotations at once, its"
+  echo "\"Several at once\": these steps are for this rotation alone):"
+  echo "    0. touch $CI_HOME/PAUSED"
+  echo "       Pause CI first, and wait until \`systemctl is-active gmshield-ci\` says inactive."
+  if [ -n "$app" ]; then
+    echo "       A pipeline run that starts between two steps makes a redeploy answer \"try again\" while the app is refused."
+  else
+    echo "       No pipeline run or release should start meanwhile."
+  fi
+  if [ -n "$first" ]; then echo "    1. (cd $RUNNER && python3 -m gmshield_ci redeploy $first)"
+  else echo "    1. $up"; fi
+  if [ -n "$at_up" ]; then echo "       $at_up"; fi
+  if [ -n "$app" ]; then
+    echo "       From here to step 3, $down."
+    echo "    2. $check replaced"
+    echo "       Optional, a few seconds: the value the $app still holds must be refused."
+    echo "    3. (cd $RUNNER && python3 -m gmshield_ci redeploy $app)"
+    n=4
+  else
+    n=2
+  fi
+  echo "    $n. $check"
+  echo "    $((n + 1)). rm $CI_HOME/PAUSED"
+  echo "    A step that fails can be run again. A rollback is no way back: a previous container holds the old value."
+}
+rotate() {   # rotate <name>
+  local name=$1 new pairs=() redis="" i f k hb hw hp
+  case $name in
+    frontend-credential) pairs=("$B" GMSHIELD_FRONTEND_CREDENTIAL "$F" GMSHIELD_FRONTEND_CREDENTIAL) ;;
+    worker-credential) pairs=("$B" GMSHIELD_WORKER_CREDENTIAL "$W" GMSHIELD_WORKER_CREDENTIAL) ;;
+    db-password) pairs=("$B" GMSHIELD_DB_PASSWORD) ;;      # 64 hex characters: letters and digits, as stack.sh requires
+    redis-backend) pairs=("$B" GMSHIELD_REDIS_PASSWORD); redis=backend ;;
+    redis-worker) pairs=("$W" GMSHIELD_REDIS_PASSWORD); redis=worker ;;
+    redis-probe) pairs=("$STACK_ENV" REDIS_PROBE_PASSWORD); redis=probe ;;
+    qdrant-key) pairs=("$STACK_ENV" QDRANT_API_KEY "$W" GMSHIELD_QDRANT_API_KEY) ;;
+    *) die "no such credential" ;;
+  esac
+  echo "==> Rotate $name"
+  # Refused before anything changes: a rotation replaces a value, it never creates one.
+  for ((i = 0; i < ${#pairs[@]}; i += 2)); do
+    has "${pairs[$i]}" "${pairs[$((i + 1))]}" ||
+      die "${pairs[$((i + 1))]} is missing in ${pairs[$i]}: run $0 without arguments first; nothing was changed"
+  done
+  if [ -n "$redis" ]; then
+    has "$B" GMSHIELD_REDIS_PASSWORD && has "$W" GMSHIELD_REDIS_PASSWORD && has "$STACK_ENV" REDIS_PROBE_PASSWORD ||
+      die "a Redis password is missing: run $0 without arguments first; nothing was changed"
+  fi
+  new=$(openssl rand -hex 32)
+  [[ $new =~ ^[0-9a-f]{64}$ ]] || die "openssl gave no random value; nothing was changed"
+  trap unstage EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  leftovers
+  for ((i = 0; i < ${#pairs[@]}; i += 2)); do stage_value "${pairs[$i]}" "${pairs[$((i + 1))]}" "$new"; done
+  if [ -n "$redis" ]; then
+    hb=$(hash_of "$B" GMSHIELD_REDIS_PASSWORD); hw=$(hash_of "$W" GMSHIELD_REDIS_PASSWORD)
+    hp=$(hash_of "$STACK_ENV" REDIS_PROBE_PASSWORD)
+    case $redis in
+      backend) hb=$(hash_value "$new") ;;
+      worker) hw=$(hash_value "$new") ;;
+      probe) hp=$(hash_value "$new") ;;
+    esac
+    stage_to "$ACL"
+    acl_text "$hb" "$hw" "$hp" > "$STAGING"
+  fi
+  # Every copy is complete; on the disk too, so that a power cut right after a rename finds a whole file.
+  sync "${STAGED[@]}" || die "cannot flush the staged files to the disk; nothing was changed"
+  # From here to the last rename nothing may stop this run but a kill -9 or a power cut.
+  trap '' INT TERM HUP
+  put_in_place "$name"
+  for ((i = 0; i < ${#pairs[@]}; i += 2)); do echo "    ${pairs[$((i + 1))]}: replaced in ${pairs[$i]}"; done
+  if [ -n "$redis" ]; then echo "    account $redis: replaced in $ACL"; fi
+  echo "DONE: nothing secret was printed. The running containers and the data service still hold the old value."
+  next_steps "$name"
+}
+if [ -n "$ROTATE" ]; then rotate "$ROTATE"; exit 0; fi
 
 if backend_serves_https; then BACKEND_URL=$BACKEND_HTTPS; BACKEND_SCHEME=HTTPS
 else BACKEND_URL=$BACKEND_HTTP; BACKEND_SCHEME="HTTP: the deployed backend does not serve HTTPS yet"; fi
+leftovers
 
 echo "==> 1/5 The stack's own secrets ($STACK_ENV)"
 secret "$STACK_ENV" POSTGRES_PASSWORD
 secret "$STACK_ENV" REDIS_PROBE_PASSWORD
 secret "$STACK_ENV" QDRANT_API_KEY
 
-B=$SECRETS/backend.env
 echo "==> 2/5 The backend ($B)"
 setting "$B" GMSHIELD_DB_URL "jdbc:postgresql://postgres:5432/gmshield?sslmode=verify-full&sslrootcert=$CA"
 setting "$B" GMSHIELD_DB_USER gmshield_backend
@@ -140,7 +344,6 @@ secret "$B" GMSHIELD_FRONTEND_CREDENTIAL
 # goes into worker.env below (copied dies when the two differ).
 secret "$B" GMSHIELD_WORKER_CREDENTIAL
 
-W=$SECRETS/worker.env
 echo "==> 3/5 The worker ($W)"
 backend_address "$W"
 setting "$W" GMSHIELD_REDIS_HOST redis
@@ -148,24 +351,19 @@ setting "$W" GMSHIELD_REDIS_PORT 6379
 setting "$W" GMSHIELD_REDIS_USERNAME worker
 secret "$W" GMSHIELD_REDIS_PASSWORD
 setting "$W" GMSHIELD_QDRANT_URL https://qdrant:6333
-copied "$STACK_ENV" QDRANT_API_KEY "$W" GMSHIELD_QDRANT_API_KEY
-copied "$B" GMSHIELD_WORKER_CREDENTIAL "$W" GMSHIELD_WORKER_CREDENTIAL
+copied "$STACK_ENV" QDRANT_API_KEY "$W" GMSHIELD_QDRANT_API_KEY qdrant-key
+copied "$B" GMSHIELD_WORKER_CREDENTIAL "$W" GMSHIELD_WORKER_CREDENTIAL worker-credential
 # Story 2.10: the model provider's key, entered by hand. Azure OpenAI is the active provider: its key comes with the
 # resource's v1 URL. The worker refuses to start without at least one provider's key, and an Azure key without its URL.
 { has "$W" GMSHIELD_AZURE_OPENAI_API_KEY && has "$W" GMSHIELD_AZURE_OPENAI_BASE_URL; } || echo "    note: GMSHIELD_AZURE_OPENAI_API_KEY and GMSHIELD_AZURE_OPENAI_BASE_URL (https://<resource>.openai.azure.com/openai/v1/) are not both set; add them by hand"
 
-F=$SECRETS/frontend.env
 echo "==> 4/5 The frontend ($F)"
 backend_address "$F"
-copied "$B" GMSHIELD_FRONTEND_CREDENTIAL "$F" GMSHIELD_FRONTEND_CREDENTIAL
+copied "$B" GMSHIELD_FRONTEND_CREDENTIAL "$F" GMSHIELD_FRONTEND_CREDENTIAL frontend-credential
 
 echo "==> 5/5 The Redis accounts ($ACL)"
-keys=""; for s in "${STREAMS[@]}"; do keys="$keys ~$s"; done
-acl=$(printf '%s\n' \
-  "user default off resetkeys resetchannels -@all" \
-  "user backend on #$(hash_of "$B" GMSHIELD_REDIS_PASSWORD) resetkeys ~gmshield:* resetchannels &gmshield:* +@all -@admin -@dangerous +info" \
-  "user worker on #$(hash_of "$W" GMSHIELD_REDIS_PASSWORD) resetkeys$keys resetchannels -@all +auth +hello +ping +xreadgroup +xack +xautoclaim +xclaim +xpending" \
-  "user probe on #$(hash_of "$STACK_ENV" REDIS_PROBE_PASSWORD) resetkeys resetchannels -@all +ping")
+acl=$(acl_text "$(hash_of "$B" GMSHIELD_REDIS_PASSWORD)" "$(hash_of "$W" GMSHIELD_REDIS_PASSWORD)" \
+  "$(hash_of "$STACK_ENV" REDIS_PROBE_PASSWORD)")
 if [ -f "$ACL" ] && [ "$(cat "$ACL")" = "$acl" ]; then echo "    already done"
 else
   install -d -m 700 "$STACK"
