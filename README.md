@@ -1036,7 +1036,8 @@ the key: the second session, below, is the proof that the key signs in. Its six 
    machine, the containers included, and a pipe is not subject to a process's core-file limit: Docker's
    `daemon.json` is not changed and no container is recreated.
 
-`plan`, `apply` and `status` list what is in `/var/crash` besides kdump's `kexec_cmd`. A dump holds
+`plan`, `apply` and `status` list what is in `/var/crash` besides kdump's `kexec_cmd` and an empty `kdump_lock` (kdump's udev rule runs
+`kdump-config try-reload` at every boot, service off or not; with no memory reserved it loads nothing). A dump holds
 memory, the encrypted volume's key included, and `/var/crash` is on the root volume, which is not
 encrypted: delete what is listed (`sudo rm`), the script never does.
 

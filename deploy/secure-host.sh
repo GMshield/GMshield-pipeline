@@ -190,10 +190,10 @@ reserved_mb() {   # the memory reserved for a crash kernel, in MB; 0 when there 
 }
 setting() { sysctl -n "$1" 2>/dev/null || true; }
 groups_of_user() { id -nG "$SSH_USER" 2>/dev/null; }
-crash_files() {   # what is in /var/crash, kdump's own note of its command left out
+crash_files() {   # what is in /var/crash, kdump's note of its command and its empty lock left out
   local d; d=$(p "$CRASH_DIR")
   [ -d "$d" ] || return 0
-  find "$d" -mindepth 1 -maxdepth 1 ! -name kexec_cmd -printf '%f\n' 2>/dev/null | sort
+  find "$d" -mindepth 1 -maxdepth 1 ! -name kexec_cmd ! \( -name kdump_lock -empty \) -printf '%f\n' 2>/dev/null | sort
 }
 key_reason() {   # adds to REASONS when the user has no key that opens a session, or sshd reads its keys elsewhere
   local home file keys read_from

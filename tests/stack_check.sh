@@ -506,7 +506,8 @@ SSH_DROPIN=/etc/ssh/sshd_config.d/00-gmshield.conf
 SSH_LOADED=/var/lib/gmshield/secure-host/ssh-dropin.loaded     # the drop-in sshd was last reloaded with
 CORE_FILE=/etc/sysctl.d/99-gmshield-no-core-dumps.conf
 BOOT_FILE=/etc/default/grub.d/zz-gmshield-no-crashkernel.cfg
-dumps() { find /var/crash -mindepth 1 -maxdepth 1 ! -name kexec_cmd -printf '%f\n' 2>/dev/null | sort | xargs; }
+# kdump's udev rule (50-kdump-tools.rules) runs kdump-config at every boot, which leaves an empty kdump_lock.
+dumps() { find /var/crash -mindepth 1 -maxdepth 1 ! -name kexec_cmd ! \( -name kdump_lock -empty \) -printf '%f\n' 2>/dev/null | sort | xargs; }
 if [ ! -e "$SSH_DROPIN" ] && [ ! -e "$CORE_FILE" ] && [ ! -e "$BOOT_FILE" ]; then
   skip "SSH and crash-dump rows: deploy/secure-host.sh apply has not run on this machine (none of its three files is there)"
 else
