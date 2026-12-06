@@ -49,11 +49,12 @@ def write_run(run: "Run") -> None:
         fh.write(json.dumps({k: data[k] for k in ("run", "mode", "result", "sha", "started", "seconds", "release",
                                                   "warnings")}
                             | {"subject": run.commit.get("subject", "")}) + "\n")
-    latest = branch_dir / "latest"
-    tmp = branch_dir / ".latest.tmp"
-    tmp.unlink(missing_ok=True)
-    tmp.symlink_to(run.id)
-    os.replace(tmp, latest)
+    if run.mode != "redeploy":       # `latest` stays the newest run of the code: a redeploy tests nothing
+        latest = branch_dir / "latest"
+        tmp = branch_dir / ".latest.tmp"
+        tmp.unlink(missing_ok=True)
+        tmp.symlink_to(run.id)
+        os.replace(tmp, latest)
     write_index(run.s.artifacts)
 
 
@@ -62,6 +63,8 @@ def _markdown(run: "Run", d: dict) -> str:
     verdict = {"passed": "PASSED", "failed": "FAILED", "blocked": "BLOCKED"}.get(run.result, run.result.upper())
     warnings = warnings_of(run.records)
     verdict = _warned(verdict, len(warnings))
+    if run.mode == "redeploy":
+        verdict = f"REDEPLOY {verdict}"
     lines = [f"# {run.repo.name} · {run.branch} · `{run.short}` · {verdict}", "",
              "| | |", "|---|---|",
              f"| Commit | `{run.sha}` {c.get('subject', '')} ({c.get('author', '')}, {c.get('date', '')}) |",

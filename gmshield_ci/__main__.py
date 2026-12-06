@@ -2,6 +2,7 @@
 
   python3 -m gmshield_ci poll                    # what the systemd timer runs every minute
   python3 -m gmshield_ci run backend develop     # re-run a branch by hand (e.g. after a hotspot review)
+  python3 -m gmshield_ci redeploy backend        # the production container again, same image, env file as it is now
   python3 -m gmshield_ci status                  # last result per repo and branch
   python3 -m gmshield_ci dashboard [--once]      # live status screen (runs on tty1, see deploy/)
   python3 -m gmshield_ci selftest                # is the server ready?
@@ -114,6 +115,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("repo", help="GMshield-backend or just backend")
     r.add_argument("branch", choices=["develop", "main"])
     r.add_argument("--sha")
+    rd = sub.add_parser("redeploy", help="create an app's production container again from the image it runs, with "
+                                         "its env file and certificates as they are now; no build, no release")
+    rd.add_argument("repo", help="GMshield-backend or just backend")
     sub.add_parser("status")
     db = sub.add_parser("dashboard")
     db.add_argument("--once", action="store_true", help="print one frame and exit")
@@ -163,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
         return pipeline.poll(load_settings())
     if a.cmd == "run":
         return pipeline.manual_run(load_settings(), a.repo, a.branch, a.sha)
+    if a.cmd == "redeploy":
+        return pipeline.redeploy(load_settings(), a.repo)
     if a.cmd == "status":
         return status()
     if a.cmd == "dashboard":

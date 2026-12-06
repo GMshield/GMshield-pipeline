@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Story 1.6: every row of the I/O matrix against the live data stack on roberto-server. Run as roberto:
-#   bash tests/stack_check.sh
+#   bash tests/stack_check.sh             every row
+#   bash tests/stack_check.sh replaced    only the rows of replaced credentials (security report F5), in seconds:
+#                                         the step between `stack.sh up` and `redeploy` of a rotation
 # Each check prints PASS, FAIL or SKIP; the exit status is 1 when any check fails. Nothing secret is
 # printed or put on a command line: passwords reach the check containers through the environment.
 # Side effects: the backend's consumer group `workers` exists on both work streams afterwards (the backend
@@ -21,9 +23,15 @@
 #
 # tests/stack_trial.sh runs it against a throwaway copy of the stack with these overrides:
 #   STACK_CHECK_PREFIX  container-name prefix (default none)    STACK_CHECK_NETS  network prefix (default gmshield-)
+#   STACK_CHECK_BACKEND  where the rows of replaced credentials ask the backend (default: GMSHIELD_BACKEND_URL of
+#                        the client's env file); the trial names its stand-in for the backend
 #   GMSHIELD_HOME, GMSHIELD_STACK  as in deploy/*.sh
 set -uo pipefail
 umask 077
+ONLY=${1:-}
+if [ $# -gt 1 ] || { [ -n "$ONLY" ] && [ "$ONLY" != replaced ]; }; then
+  echo "Usage: $0 [replaced]" >&2; exit 2
+fi
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(dirname "$HERE")
@@ -40,6 +48,7 @@ PASSES=0; FAILS=0; SKIPS=0
 pass() { echo "PASS  $*"; PASSES=$((PASSES + 1)); }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS + 1)); }
 skip() { echo "SKIP  $*"; SKIPS=$((SKIPS + 1)); }
+note() { echo "NOTE  $*"; }           # worth knowing, judged by no row
 expect() {   # expect <ok|refused> <description> <command...>: ok = exit 0, refused = non-zero exit
   local want=$1 what=$2; shift 2
   if "$@" >/dev/null 2>&1; then [ "$want" = ok ] && pass "$what" || fail "$what (it succeeded)"
@@ -77,11 +86,17 @@ psql_on() { docker run --rm --network "$NET$1" -e PGPASSWORD -v "$2:/ca.crt:ro" 
 rcli() { local ca=$1; shift; docker run --rm --network "${NET}work" -e REDISCLI_AUTH -v "$ca:/ca.crt:ro" \
            "$REDIS_IMAGE" redis-cli --no-auth-warning -h redis "$@"; }
 reply_has() { local want=$1; shift; "$@" 2>&1 | grep -q -- "$want"; }
-# curl_on <network> <ca file> <url> [with-key]: HTTP status code; the key comes from $QAPI inside
+# curl_on <network> <ca file> <url> [with-key|with-bearer]: HTTP status code. The key comes from $QAPI inside the
+# container, and curl reads the header from its standard input (-H @-), written by the shell's own printf: the
+# value is on no command line, not curl's either (the host's process list shows a container's processes).
 curl_on() {
-  local hdr=""; [ "${4:-}" = with-key ] && hdr='-H "api-key: $QAPI"'
+  local hdr=""
+  case ${4:-} in
+    with-key) hdr="printf 'api-key: %s\n' \"\$QAPI\" | " ;;
+    with-bearer) hdr="printf 'Authorization: Bearer %s\n' \"\$QAPI\" | " ;;
+  esac
   docker run --rm --network "$NET$1" -e QAPI -v "$2:/ca.crt:ro" --entrypoint sh "$CURL_IMAGE" \
-    -c "curl -sS -o /dev/null -w '%{http_code}' -m 8 --cacert /ca.crt $hdr '$3'" 2>/dev/null
+    -c "${hdr}curl -sS -o /dev/null -w '%{http_code}' -m 8 --cacert /ca.crt ${hdr:+-H @-} '$3'" 2>/dev/null
 }
 PGI="host=postgres port=5432 dbname=gmshield user=gmshield_backend sslmode=verify-full"
 B_DB=$(value "$BACKEND_ENV" GMSHIELD_DB_PASSWORD)
@@ -89,6 +104,119 @@ B_REDIS=$(value "$BACKEND_ENV" GMSHIELD_REDIS_PASSWORD)
 W_REDIS=$(value "$WORKER_ENV" GMSHIELD_REDIS_PASSWORD)
 Q_KEY=$(value "$STACK/.env" QDRANT_API_KEY)
 SUPER=$(value "$STACK/.env" POSTGRES_PASSWORD)
+
+finish() { echo; echo "$PASSES passed, $FAILS failed, $SKIPS skipped"; [ "$FAILS" = 0 ]; }
+
+section "Replaced credentials (security report F5): what each app's container holds, and what the files hold"
+# A container keeps the env file it was created with. After `deploy/data-credentials.sh rotate <name>` an app's
+# container holds the old value until `python3 -m gmshield_ci redeploy <app>`. While it does, the service must
+# refuse that old value and accept the file's new one (two PASS rows), and the container is reported as still
+# to be redeployed (a FAIL row, with the command). Values are read from `docker inspect` and from the files
+# into this shell, and reach the probe containers through the environment: never printed, never a command line.
+FRONTEND_ENV=$CI_HOME/secrets/frontend.env
+held() {   # held <container> <key>: the value the container was created with (searched, never printed)
+  docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n "s/^$2=//p" | tail -n 1
+}
+ask_backend() {   # ask_backend <network> <client's env file> <path>, with $QAPI: 0 accepted, 1 refused, 2 no answer
+  local url=${STACK_CHECK_BACKEND:-$(value "$2" GMSHIELD_BACKEND_URL)} code
+  code=$(curl_on "$1" "$CA" "$url$3" with-bearer)
+  case $code in
+    200) return 0 ;;
+    401) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+# accepts <kind> <value>: 0 the service takes the value now, 1 it refuses that value, 2 it gave no such answer
+# (down, unreachable): a service that is down is never counted as refusing.
+accepts() {
+  local out
+  case $1 in
+    postgres)
+      PGPASSWORD=$2
+      out=$(psql_on data "$CA" "$PGI" "select 1" 2>&1) && return 0
+      case $out in *"password authentication failed"*) return 1 ;; esac
+      return 2
+      ;;
+    redis-backend|redis-worker)
+      REDISCLI_AUTH=$2
+      if [ "$1" = redis-backend ]; then out=$(rcli "$CA" --tls --cacert /ca.crt --user backend PING 2>&1)
+      else out=$(rcli "$CERTS/worker/ca.crt" --tls --cacert /ca.crt --user worker PING 2>&1); fi
+      case $out in
+        *PONG*) return 0 ;;
+        *WRONGPASS*) return 1 ;;
+      esac
+      return 2
+      ;;
+    qdrant)
+      QAPI=$2
+      case $(curl_on work "$CERTS/worker/ca.crt" https://qdrant:6333/collections with-key) in
+        200) return 0 ;;
+        401) return 1 ;;
+      esac
+      return 2
+      ;;
+    frontend) QAPI=$2; ask_backend app "$FRONTEND_ENV" /api/v1/version ;;
+    worker) QAPI=$2; ask_backend work "$WORKER_ENV" /internal/v1/version ;;
+  esac
+}
+# replaced_row <app> <key> <env file> <kind> <who checks it> <what makes the checker take the file's value>
+# kind "held": nothing checks the value over the network (the backend's own copy of a service credential).
+replaced_row() {
+  local app=$1 key=$2 file=$3 kind=$4 svc=$5 apply=$6 c=${PFX}gmshield-$1 old new rc
+  local redeploy="(cd $REPO && python3 -m gmshield_ci redeploy $app)" name; name=$(basename "$file")
+  if ! docker inspect "$c" >/dev/null 2>&1; then skip "$c is not deployed here: its $key"; return; fi
+  old=$(held "$c" "$key"); new=$(value "$file" "$key")
+  if [ -z "$new" ]; then fail "$key is missing in $name"; return; fi
+  if [ -z "$old" ]; then skip "$c was created without $key"; return; fi
+  if [ "$old" = "$new" ]; then
+    if [ "$kind" = held ]; then pass "$c holds the $key of $name"; return; fi
+    accepts "$kind" "$new"; rc=$?
+    case $rc in
+      0) pass "$svc accepts the $key that $c and $name hold" ;;
+      1) fail "$svc refuses the $key that $c and $name hold: $apply" ;;
+      *) fail "$svc cannot be asked about the $key that $c and $name hold (is it running?)" ;;
+    esac
+    return
+  fi
+  if [ "$kind" != held ]; then
+    accepts "$kind" "$old"; rc=$?
+    case $rc in
+      1) pass "$svc refuses the replaced $key that $c still holds" ;;
+      0) fail "$svc still accepts the replaced $key that $c holds: $apply" ;;
+      *) fail "$svc cannot be asked about the replaced $key that $c holds (is it running?)" ;;
+    esac
+    accepts "$kind" "$new"; rc=$?
+    case $rc in
+      0) pass "$svc accepts the new $key of $name" ;;
+      1) fail "$svc does not accept the new $key of $name yet: $apply" ;;
+      *) fail "$svc cannot be asked about the new $key of $name (is it running?)" ;;
+    esac
+  fi
+  fail "$c still holds a replaced $key: $redeploy"
+}
+UP="bash $REPO/deploy/stack.sh up"
+BACKEND_FIRST="(cd $REPO && python3 -m gmshield_ci redeploy backend)"
+replaced_row backend GMSHIELD_DB_PASSWORD "$BACKEND_ENV" postgres postgres "$UP"
+replaced_row backend GMSHIELD_REDIS_PASSWORD "$BACKEND_ENV" redis-backend redis "$UP"
+replaced_row worker GMSHIELD_REDIS_PASSWORD "$WORKER_ENV" redis-worker redis "$UP"
+replaced_row worker GMSHIELD_QDRANT_API_KEY "$WORKER_ENV" qdrant qdrant "$UP"
+replaced_row backend GMSHIELD_FRONTEND_CREDENTIAL "$BACKEND_ENV" held "" ""
+replaced_row frontend GMSHIELD_FRONTEND_CREDENTIAL "$FRONTEND_ENV" frontend "the backend" "$BACKEND_FIRST"
+replaced_row backend GMSHIELD_WORKER_CREDENTIAL "$BACKEND_ENV" held "" ""
+replaced_row worker GMSHIELD_WORKER_CREDENTIAL "$WORKER_ENV" worker "the backend" "$BACKEND_FIRST"
+# A redeploy (or a release) gives a container its whole env file as it is now, not one value: name every line of
+# the file that the container was not created with (a value replaced or added since: the credential just rotated,
+# an address waiting for a release, a hand edit), so that nothing rides along unnoticed. Only that is compared:
+# not a key removed from the file, the certificates or the container's options. Names only; the lines are
+# compared in pipes, sorted and compared in one locale.
+for app in backend worker frontend; do
+  c=${PFX}gmshield-$app; f=$CI_HOME/secrets/$app.env
+  docker inspect "$c" >/dev/null 2>&1 && [ -f "$f" ] || continue
+  differ=$(LC_ALL=C comm -13 <(docker inspect "$c" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | LC_ALL=C sort) \
+                    <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$f" | LC_ALL=C sort) | sed 's/=.*//' | xargs)
+  if [ -n "$differ" ]; then note "creating $c again (a redeploy or a release) gives it, from $app.env, a value it was not created with: $differ"; fi
+done
+if [ "$ONLY" = replaced ]; then finish; exit $?; fi
 
 section "Right client: its own credential over verified TLS"
 PGPASSWORD=$B_DB
@@ -554,6 +682,4 @@ else
   skip "the deployed backend does not serve HTTPS yet (no GMSHIELD_HTTPS_PORT=8443): its HTTPS rows"
 fi
 
-echo
-echo "$PASSES passed, $FAILS failed, $SKIPS skipped"
-[ "$FAILS" = 0 ]
+finish

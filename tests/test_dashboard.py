@@ -68,6 +68,16 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual([r[2]["run"] for r in snap.recent],
                          ["20261110-110500-cccc", "20261110-110000-bbbb", "20261110-100000-aaaa"])
 
+    def test_a_redeploy_is_a_recent_run_and_never_the_branch_result(self):
+        _run(self.home, "GMshield-backend", "main", "20261110-100000-aaaa", "passed", "2026-11-10T10:00:00+00:00",
+             release="r2026.11.10-1000-aaaa")
+        _run(self.home, "GMshield-backend", "main", "20261110-110000-aaaa", "failed", "2026-11-10T11:00:00+00:00",
+             mode="redeploy")
+        snap = dashboard.collect(self.s, timer=False)
+        self.assertEqual(snap.latest[("GMshield-backend", "main")]["run"], "20261110-100000-aaaa")
+        self.assertEqual(snap.release[1]["release"], "r2026.11.10-1000-aaaa")
+        self.assertRegex(self.frame(snap), r"redeploy +FAILED")          # its own column, apart from the result
+
     def test_warnings_of_the_latest_run_are_shown(self):
         _run(self.home, "GMshield-backend", "main", "20261114-100000-aaaa", "passed", "2026-11-14T10:00:00+00:00",
              stages=[{"key": "deploy", "title": "Deploy (prd)", "status": "passed", "reasons": [],

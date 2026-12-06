@@ -3,13 +3,17 @@
 Run: python3 -m unittest tests.test_data_credentials -v
 """
 import base64
+import fcntl
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+from tests import parallel
 
 REPO = Path(__file__).resolve().parent.parent
 HTTP = "http://gmshield-backend:8080"
@@ -21,6 +25,41 @@ SECRET_KEYS = {
                                         "GMSHIELD_WORKER_CREDENTIAL"],
     "gmshield-ci/secrets/worker.env": ["GMSHIELD_REDIS_PASSWORD", "GMSHIELD_QDRANT_API_KEY", "GMSHIELD_WORKER_CREDENTIAL"],
 }
+BACKEND, WORKER, FRONTEND = (f"gmshield-ci/secrets/{n}.env" for n in ("backend", "worker", "frontend"))
+STACK_ENV, ACL = "stack/.env", "stack/redis-users.acl"
+# rotate <name>: the files and keys that hold the credential, its Redis account, and the commands it must print
+ROTATIONS = {
+    "frontend-credential": ([(BACKEND, "GMSHIELD_FRONTEND_CREDENTIAL"), (FRONTEND, "GMSHIELD_FRONTEND_CREDENTIAL")],
+                            None, ["redeploy backend)", "stack_check.sh replaced", "redeploy frontend)"]),
+    "worker-credential": ([(BACKEND, "GMSHIELD_WORKER_CREDENTIAL"), (WORKER, "GMSHIELD_WORKER_CREDENTIAL")],
+                          None, ["redeploy backend)", "stack_check.sh replaced", "redeploy worker)"]),
+    "db-password": ([(BACKEND, "GMSHIELD_DB_PASSWORD")], None,
+                    ["stack.sh up", "stack_check.sh replaced", "redeploy backend)"]),
+    "redis-backend": ([(BACKEND, "GMSHIELD_REDIS_PASSWORD")], "backend",
+                      ["stack.sh up", "stack_check.sh replaced", "redeploy backend)"]),
+    "redis-worker": ([(WORKER, "GMSHIELD_REDIS_PASSWORD")], "worker",
+                     ["stack.sh up", "stack_check.sh replaced", "redeploy worker)"]),
+    "redis-probe": ([(STACK_ENV, "REDIS_PROBE_PASSWORD")], "probe", ["stack.sh up", "stack_check.sh"]),
+    "qdrant-key": ([(STACK_ENV, "QDRANT_API_KEY"), (WORKER, "GMSHIELD_QDRANT_API_KEY")], None,
+                   ["stack.sh up", "stack_check.sh replaced", "redeploy worker)"]),
+}
+# What is down meanwhile, in the words the rotation prints and the README's table uses.
+DOWN = {
+    "frontend-credential": ["the backend restarts, then refuses the frontend until it is created again"],
+    "worker-credential": ["questions and ingestion fail until the worker is back: the backend refuses its calls"],
+    "db-password": ["Postgres refuses every new connection of the running backend"],
+    "redis-backend": ["creates Redis again and restarts the backend, which Redis refuses until it is created again"],
+    "redis-worker": ["restarts the backend (Redis is created again)",
+                     "questions and ingestion wait until the worker is back: Redis refuses it"],
+    "redis-probe": ["restarts the backend (Redis is created again)",
+                    "No app holds this one: Redis's own health check does"],
+    "qdrant-key": ["restarts the backend (Qdrant is created again)",
+                   "indexing and search fail until the worker is back: Qdrant refuses it"],
+}
+README = " ".join((Path(__file__).resolve().parent.parent / "README.md").read_text().split())
+# Every program the script starts. A test that wraps them sees each command line the script ever built.
+TOOLS = ["openssl", "sha256sum", "sed", "tail", "install", "chmod", "dirname", "mktemp", "mv", "cat", "cut", "grep",
+         "rm", "id", "flock", "sync"]
 
 
 def env_file(path: Path) -> dict:
@@ -44,10 +83,10 @@ class DataCredentialsTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_script(self, *args):
+    def run_script(self, *args, **extra):
         env = {**os.environ, "GMSHIELD_HOME": str(self.base / "gmshield-ci"),
                "GMSHIELD_STACK": str(self.base / "stack"), "LC_ALL": "C",
-               "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "DEPLOYED": str(self.deployed)}
+               "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "DEPLOYED": str(self.deployed), **extra}
         return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=60)
 
     def ok(self):
@@ -324,6 +363,319 @@ class DataCredentialsTest(unittest.TestCase):
 
     def test_usage(self):
         self.assertEqual(self.run_script("--force").returncode, 2)
+
+    # ---------- rotate <name> (security report F5) ----------
+
+    def rotate(self, name, **extra):
+        res = self.run_script("rotate", name, **extra)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        return res
+
+    def secrets(self) -> set:
+        """Every secret value the files hold now."""
+        found = set()
+        for rel in (BACKEND, WORKER, FRONTEND, STACK_ENV):
+            f = self.base / rel
+            if f.exists():
+                found |= {v for k, v in env_file(f).items() if v and re.search("PASSWORD|CREDENTIAL|KEY|SECRET", k)}
+        return found
+
+    def staged(self) -> list:
+        return sorted(str(f.relative_to(self.base)) for f in self.base.rglob("*.rotating"))
+
+    def wrap_tools(self) -> Path:
+        """Each program the script starts, behind a wrapper that writes its arguments down first."""
+        log = self.base / "argv.log"
+        for tool in TOOLS:
+            real = shutil.which(tool)
+            self.assertTrue(real, tool)
+            w = self.bin / tool
+            w.write_text(f'#!/bin/sh\nprintf \'%s\\n\' "{tool} $*" >> "{log}"\nexec "{real}" "$@"\n')
+            w.chmod(0o755)
+        return log
+
+    def kill_at(self, tool: str, call: int, signal: str) -> dict:
+        """A stand-in for `tool` that sends the script a signal instead of running, at its call number `call`."""
+        real, count = shutil.which(tool), self.base / f"{tool}.count"
+        (self.bin / tool).write_text(
+            f'#!/bin/sh\nn=$(($(cat "{count}" 2>/dev/null || echo 0) + 1)); echo "$n" > "{count}"\n'
+            f'if [ "$n" = "$KILL_AT" ]; then kill -{signal} "$PPID"; exit 1; fi\nexec "{real}" "$@"\n')
+        (self.bin / tool).chmod(0o755)
+        return {"KILL_AT": str(call)}
+
+    def signal_at(self, tool: str, call: int, signal: str) -> dict:
+        """A stand-in for `tool` that sends the script a signal at its call number `call`, and then runs."""
+        real, count = shutil.which(tool), self.base / f"{tool}.count"
+        (self.bin / tool).write_text(
+            f'#!/bin/sh\nn=$(($(cat "{count}" 2>/dev/null || echo 0) + 1)); echo "$n" > "{count}"\n'
+            f'if [ "$n" = "$KILL_AT" ]; then kill -{signal} "$PPID"; sleep 0.2; fi\nexec "{real}" "$@"\n')
+        (self.bin / tool).chmod(0o755)
+        return {"KILL_AT": str(call)}
+
+    def test_a_signal_between_the_renames_does_not_stop_them(self):
+        """From the first rename to the last, INT, TERM and HUP are ignored: no file is left behind the others."""
+        for signal in ("TERM", "HUP", "INT"):
+            for call in (1, 2):
+                with self.subTest(signal=signal, call=call):
+                    shutil.rmtree(self.base / "gmshield-ci", ignore_errors=True)
+                    shutil.rmtree(self.base / "stack", ignore_errors=True)
+                    (self.base / "mv.count").unlink(missing_ok=True)
+                    (self.bin / "mv").unlink(missing_ok=True)
+                    self.ok()
+                    old = env_file(self.base / BACKEND)["GMSHIELD_FRONTEND_CREDENTIAL"]
+                    res = self.run_script("rotate", "frontend-credential", **self.signal_at("mv", call, signal))
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    both = {env_file(self.base / rel)["GMSHIELD_FRONTEND_CREDENTIAL"] for rel in (BACKEND, FRONTEND)}
+                    self.assertEqual(len(both), 1)                       # both renamed
+                    self.assertNotIn(old, both)
+                    self.assertEqual(self.staged(), [])
+                    self.assertIn("NEXT, in this order", res.stdout)
+
+    def test_a_rename_that_fails_after_another_says_the_files_differ_and_names_the_rotation(self):
+        self.ok()
+        res = self.run_script("rotate", "frontend-credential", **self.kill_at("mv", 2, "0"))   # fails, signals nothing
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("1 file(s) hold the new value already: the files of frontend-credential now differ", res.stderr)
+        self.assertIn(f"run the same rotation again: bash {SCRIPT} rotate frontend-credential", res.stderr)
+        self.assertNotIn("NEXT", res.stdout)
+        self.assertEqual(self.staged(), [])
+        (self.base / "mv.count").unlink()
+        res = self.run_script("rotate", "frontend-credential", **self.kill_at("mv", 1, "0"))   # the first one fails
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("nothing was changed", res.stderr)
+        self.assertNotIn("now differ", res.stderr)
+
+    def test_one_run_at_a_time(self):
+        """Every run holds a lock on the secrets folder: a second one, plain or rotate, stops and changes nothing."""
+        self.ok()
+        before = self.digests()
+        fd = os.open(self.base / "gmshield-ci" / "secrets", os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)                       # as a run in progress holds it
+        for args in (["rotate", "frontend-credential"], []):
+            with self.subTest(args):
+                res = self.run_script(*args)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("another run of this script is in progress; nothing was changed", res.stderr)
+                self.assertEqual(self.digests(), before)
+                self.assertEqual(self.staged(), [])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.rotate("frontend-credential")                   # the lock is free again
+        self.assertEqual(sorted(f.name for f in (self.base / "gmshield-ci" / "secrets").iterdir()),
+                         ["backend.env", "frontend.env", "worker.env"])       # and it added no file
+
+    def test_root_is_refused(self):
+        """Root's files would be closed to roberto, who runs the pipeline. `id` is replaced: no test runs as root."""
+        (self.bin / "id").write_text("#!/bin/sh\necho 0\n")
+        (self.bin / "id").chmod(0o755)
+        for args in ([], ["rotate", "db-password"]):
+            with self.subTest(args):
+                res = self.run_script(*args)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("run as roberto, not as root", res.stderr)
+                self.assertFalse((self.base / "gmshield-ci").exists())
+
+    def test_the_staged_files_are_flushed_before_the_first_rename(self):
+        self.ok()
+        log = self.wrap_tools()
+        self.rotate("frontend-credential")
+        calls = [l.split()[0] for l in log.read_text().splitlines() if l.split()[0] in ("sync", "mv")]
+        self.assertEqual(calls, ["sync", "mv", "mv"])
+        [flushed] = [l for l in log.read_text().splitlines() if l.startswith("sync ")]
+        self.assertEqual(flushed.split()[1:], [str(self.base / BACKEND) + ".rotating", str(self.base / FRONTEND) + ".rotating"])
+
+    def test_rotate_writes_one_new_value_into_every_file_that_holds_it_and_prints_the_next_steps(self):
+        self.ok()
+        log = self.wrap_tools()
+        for name, (places, account, steps) in ROTATIONS.items():
+            with self.subTest(name):
+                before = {rel: (self.base / rel).read_text() for rel in (BACKEND, WORKER, FRONTEND, STACK_ENV, ACL)}
+                old = {env_file(self.base / rel)[key] for rel, key in places}
+                known = self.secrets()
+                res = self.rotate(name)
+                new = {env_file(self.base / rel)[key] for rel, key in places}
+                self.assertEqual(len(new), 1, "the copies differ")                 # equal in every file
+                [value] = new
+                self.assertRegex(value, r"^[0-9a-f]{64}$")                          # letters and digits: Postgres too
+                self.assertNotIn(value, known)                                     # new, and no other secret's value
+                # Nothing else changed: every other line of every file is what it was, in its place.
+                changed = {rel for rel, _ in places} | ({ACL} if account else set())
+                for rel, text in before.items():
+                    now = (self.base / rel).read_text()
+                    if rel not in changed:
+                        self.assertEqual(now, text, rel)
+                        continue
+                    self.assertEqual((self.base / rel).stat().st_mode & 0o777, 0o600, rel)
+                    key = dict(places).get(rel)
+                    differ = [(a, b) for a, b in zip(text.splitlines(), now.splitlines(), strict=True) if a != b]
+                    self.assertEqual(len(differ), 1, rel)
+                    if key:
+                        self.assertEqual(differ[0][1], f"{key}={value}")
+                    else:                                                          # the account list: a hash, one line
+                        digest = hashlib.sha256(value.encode()).hexdigest()
+                        self.assertEqual(differ[0][1].split()[:4], ["user", account, "on", f"#{digest}"])
+                        for o in old:
+                            self.assertNotIn(hashlib.sha256(o.encode()).hexdigest(), now)
+                self.assertEqual(self.staged(), [])
+                # The next steps, in order, with the full path of this checkout.
+                at = [res.stdout.find(s) for s in steps]
+                self.assertTrue(all(i >= 0 for i in at) and at == sorted(at), res.stdout)
+                self.assertIn(str(REPO / "deploy" / "stack.sh") if "stack.sh up" in steps else str(REPO), res.stdout)
+                self.assertEqual("gmshield_ci redeploy" in res.stdout, any("redeploy" in s for s in steps))
+                self.assertIn("A rollback is no way back", res.stdout)
+                paused = str(self.base / "gmshield-ci" / "PAUSED")
+                first, last = res.stdout.find(f"0. touch {paused}"), res.stdout.find(f". rm {paused}")
+                self.assertTrue(0 <= first < at[0] and last > at[-1], res.stdout)   # CI paused first, resumed last
+                for words in DOWN[name]:
+                    self.assertIn(words, res.stdout)
+                    self.assertIn(words, README)                                   # one wording, in both places
+                # No value, old or new, in the output or on any command line.
+                shown = res.stdout + res.stderr + log.read_text()
+                for secret in known | self.secrets():
+                    self.assertNotIn(secret, shown)
+        self.assertGreater(len(log.read_text().splitlines()), 50)                  # the wrappers did see the commands
+
+    def test_rotate_leaves_everything_it_does_not_cover_alone(self):
+        self.ok()
+        kept = {rel: {k: v for k, v in env_file(self.base / rel).items()
+                      if k not in {key for places, _, _ in ROTATIONS.values() for r, key in places if r == rel}}
+                for rel in (BACKEND, WORKER, FRONTEND, STACK_ENV)}
+        for name in ROTATIONS:
+            self.rotate(name)
+        for rel, values in kept.items():
+            now = env_file(self.base / rel)
+            self.assertEqual({k: now[k] for k in values}, values, rel)
+        for key in ("GMSHIELD_VAULT_MASTER_KEY", "GMSHIELD_VAULT_INDEX_KEY"):       # never replaced
+            self.assertIn(key, kept[BACKEND])
+        self.assertIn("POSTGRES_PASSWORD", kept[STACK_ENV])                         # the superuser's: no network login
+
+    def test_a_plain_rerun_after_a_rotation_replaces_nothing(self):
+        self.ok()
+        for name in ROTATIONS:
+            self.rotate(name)
+        before = self.digests()
+        res = self.ok()
+        self.assertEqual(self.digests(), before)
+        self.assertNotIn("generated", res.stdout)
+        self.assertNotIn("written", res.stdout)
+        self.assertNotIn("copied", res.stdout)
+
+    def test_rotate_keeps_comments_hand_entered_values_and_a_last_line_without_a_newline(self):
+        self.ok()
+        b = self.base / BACKEND
+        text = b.read_text().replace("GMSHIELD_MAIL_APP_PASSWORD=\n", "GMSHIELD_MAIL_APP_PASSWORD=wxyz wxyz wxyz wxyz\n")
+        b.write_text("# entered by Dalton\n\n" + text + "GMSHIELD_DB_PASSWORD=an-older-line\nGMSHIELD_LAST=no newline")
+        lines = b.read_text().split("\n")
+        res = self.rotate("db-password")
+        now = b.read_text()
+        self.assertEqual(now.count("GMSHIELD_DB_PASSWORD="), 1)                    # the repeated line is gone
+        self.assertNotIn("an-older-line", now)
+        value = env_file(b)["GMSHIELD_DB_PASSWORD"]
+        expected = [l if not l.startswith("GMSHIELD_DB_PASSWORD=") else f"GMSHIELD_DB_PASSWORD={value}"
+                    for l in lines if l != "GMSHIELD_DB_PASSWORD=an-older-line"]
+        self.assertEqual(now, "\n".join(expected) + "\n")
+        self.assertNotIn("wxyz", res.stdout + res.stderr)
+        self.assertNotIn("an-older-line", res.stdout + res.stderr)
+
+    def test_rotate_an_unknown_name_changes_nothing_and_lists_the_names(self):
+        self.ok()
+        before = self.digests()
+        for args in (["rotate", "nonsense-typed-by-mistake"], ["rotate"], ["rotate", ""], ["rotate", "db-password", "x"],
+                     ["db-password"], ["rotate", "DB-PASSWORD"]):
+            with self.subTest(args):
+                res = self.run_script(*args)
+                self.assertEqual(res.returncode, 2)
+                for name in ROTATIONS:
+                    self.assertIn(name, res.stderr)
+                self.assertNotIn("nonsense-typed-by-mistake", res.stdout + res.stderr)   # an argument is never repeated
+                self.assertEqual(self.digests(), before)
+
+    def test_rotate_before_the_first_run_or_with_a_file_missing_is_refused_and_creates_nothing(self):
+        before = self.digests()
+        res = self.run_script("rotate", "db-password")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("without arguments first; nothing was changed", res.stderr)
+        self.assertEqual(self.digests(), before)
+        self.assertFalse((self.base / "gmshield-ci").exists())
+        self.ok()
+        (self.base / FRONTEND).unlink()
+        (self.base / WORKER).write_text(re.sub(r"GMSHIELD_REDIS_PASSWORD=.*\n", "", (self.base / WORKER).read_text()))
+        before = self.digests()
+        for name, missing in (("frontend-credential", "GMSHIELD_FRONTEND_CREDENTIAL is missing"),
+                              ("redis-worker", "GMSHIELD_REDIS_PASSWORD is missing"),
+                              ("redis-probe", "a Redis password is missing")):       # the list needs all three
+            with self.subTest(name):
+                res = self.run_script("rotate", name)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn(missing, res.stderr)
+                self.assertEqual(self.digests(), before)
+                self.assertEqual(self.staged(), [])
+
+    def test_a_rotation_stopped_before_its_first_rename_changes_nothing(self):
+        self.ok()
+        before = self.digests()
+        res = self.run_script("rotate", "worker-credential", **self.kill_at("install", 3, "TERM"))
+        self.assertEqual(res.returncode, 143)                # stopped while the second copy was being staged
+        after = {k: v for k, v in self.digests().items() if not k.endswith(".count") and not k.startswith("bin/")}
+        self.assertEqual(after, {k: v for k, v in before.items() if not k.startswith("bin/")})
+        self.assertEqual(self.staged(), [])                  # nothing staged is left behind
+
+    def test_a_rotation_killed_between_two_files_is_finished_by_running_it_again(self):
+        self.ok()
+        old = env_file(self.base / BACKEND)["GMSHIELD_FRONTEND_CREDENTIAL"]
+        others = {rel: {k: v for k, v in env_file(self.base / rel).items() if k != "GMSHIELD_FRONTEND_CREDENTIAL"}
+                  for rel in (BACKEND, FRONTEND)}
+        res = self.run_script("rotate", "frontend-credential", **self.kill_at("mv", 2, "KILL"))
+        self.assertEqual(res.returncode, -9)                 # killed after the first rename, before the second
+        (self.bin / "mv").unlink()
+        half = env_file(self.base / BACKEND)["GMSHIELD_FRONTEND_CREDENTIAL"]
+        self.assertNotEqual(half, old)
+        self.assertEqual(env_file(self.base / FRONTEND)["GMSHIELD_FRONTEND_CREDENTIAL"], old)
+        # Never half a file: each one is whole, with every key it had, either as before or as rotated.
+        for rel, kept in others.items():
+            now = env_file(self.base / rel)
+            self.assertRegex(now.pop("GMSHIELD_FRONTEND_CREDENTIAL"), r"^[0-9a-f]{64}$")
+            self.assertEqual(now, kept, rel)
+            self.assertTrue((self.base / rel).read_text().endswith("\n"))
+        self.assertEqual(self.staged(), [FRONTEND + ".rotating"])     # staged, never in use; the next run removes it
+        # A plain run does not guess which value is right: it names the way out, and prints neither.
+        res = self.run_script()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("GMSHIELD_FRONTEND_CREDENTIAL in", res.stderr)        # the key, and the rotation to run again
+        self.assertIn(f"after an interrupted rotation, run it again: bash {SCRIPT} rotate frontend-credential",
+                      res.stderr)
+        res = self.rotate("frontend-credential")
+        both = {env_file(self.base / rel)["GMSHIELD_FRONTEND_CREDENTIAL"] for rel in (BACKEND, FRONTEND)}
+        self.assertEqual(len(both), 1)                       # equal copies again
+        self.assertFalse(both & {old, half})
+        self.assertEqual(self.staged(), [])                  # what the killed run had staged is gone
+        for value in (old, half, *both):
+            self.assertNotIn(value, res.stdout + res.stderr)
+        self.assertIn("already done", self.ok().stdout)
+
+    def test_a_redis_rotation_killed_before_the_account_list_is_finished_by_either_command(self):
+        for finish in (["rotate", "redis-worker"], []):
+            with self.subTest(finish):
+                shutil.rmtree(self.base / "gmshield-ci", ignore_errors=True)
+                shutil.rmtree(self.base / "stack", ignore_errors=True)
+                self.ok()
+                res = self.run_script("rotate", "redis-worker", **self.kill_at("mv", 2, "KILL"))
+                self.assertEqual(res.returncode, -9)
+                (self.bin / "mv").unlink()
+                (self.base / "mv.count").unlink()
+                acl = (self.base / ACL).read_text()
+                half = hashlib.sha256(env_file(self.base / WORKER)["GMSHIELD_REDIS_PASSWORD"].encode()).hexdigest()
+                self.assertNotIn(half, acl)                  # worker.env is new, the list still has the old hash
+                self.assertEqual(len(acl.splitlines()), 4)   # and is whole
+                res = self.run_script(*finish)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                now = hashlib.sha256(env_file(self.base / WORKER)["GMSHIELD_REDIS_PASSWORD"].encode()).hexdigest()
+                self.assertIn(f"user worker on #{now} ", (self.base / ACL).read_text())
+                self.assertEqual(self.staged(), [])
+
+
+def load_tests(loader, tests, pattern):
+    return parallel.Suite(tests)                 # each test runs the script in its own temporary folder
 
 
 if __name__ == "__main__":

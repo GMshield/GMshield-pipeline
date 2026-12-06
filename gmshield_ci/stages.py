@@ -1066,6 +1066,43 @@ def deploy(run: "Run"):
     return outcome, metrics, files, detail
 
 
+def redeploy(run: "Run"):
+    """`redeploy <repo>` (security report F5): the production container created again from the image it already
+    runs, with the env file and the certificates as they are now. A container keeps the settings it was created
+    with, so this is how a replaced secret reaches an app without a release. Nothing is built, published or
+    tagged; the checks before anything changes, the health check, the previous container kept aside and the
+    rollback are the deploy stage's own (`deploy`)."""
+    c = run.contract
+    if not c.has_dockerfile:
+        return _error(f"{run.repo.name} has no Dockerfile, so no production container; nothing changed")
+    prev = _previous_name(run)
+    kept = inspect(prev, "{{.Config.Image}}")
+    current = inspect(run.prod_name, "{{.Config.Image}}")
+    if kept is not None:
+        # A deploy or a redeploy was interrupted after the container was set aside (a dropped SSH session
+        # is enough). Of this same release, the redeploy goes on from there: the deploy stage takes the
+        # kept container for the version to return to and removes a current one, which was never verified
+        # (_set_previous_aside). Of another release, which of the two stands is for a run of main to decide.
+        if kept != run.prod_image or current not in (None, run.prod_image):
+            return _error(f"{prev} exists and the two containers are of different releases ({prev}: {kept}; "
+                          f"{run.prod_name}: {current or 'none'}): a deploy was interrupted. Run main first "
+                          f"(python3 -m gmshield_ci run {c.service} main); nothing changed")
+    elif current is None:
+        return _error(f"no production container {run.prod_name} (the name is gmshield-<[service].name> of the "
+                      f"contract): {run.repo.name} was never released here; nothing changed")
+    elif current != run.prod_image:
+        return _error(f"{run.prod_name} runs {current}, not {run.prod_image}; nothing changed")
+    if image_id(run.prod_image) is None:
+        return _error(f"the image {run.prod_image} is no longer on this server; nothing changed")
+    run.image_built = True          # nothing was built: the image the deploy stage asks for is already here
+    outcome, metrics, files, detail = deploy(run)
+    if outcome == "ok":
+        detail = f"{run.prod_name} created again from {run.prod_image}"
+        if kept is not None:
+            detail += f" (continued from {prev}, left by an interrupted deploy)"
+    return outcome, {**metrics, "redeploy": True, "continued": kept is not None}, files, detail
+
+
 def _deploy(run: "Run"):
     c = run.contract
     log = run.dir / "deploy.log"

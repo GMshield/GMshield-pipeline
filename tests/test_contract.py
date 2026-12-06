@@ -1,14 +1,18 @@
 """The pipeline contract: every option, its validation, the docker arguments it produces, and the
 runtime behaviour around them (with Docker replaced by a recorder). Run: python3 -m unittest -v"""
+import contextlib
+import io
+import json
 import shutil
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from gmshield_ci import config, dockerops, pipeline, sonar, stages
+from gmshield_ci import config, dockerops, gitops, pipeline, sonar, stages
 from gmshield_ci.config import ContractError, container_args, load_contract
 
 FIX = Path(__file__).parent / "fixtures"
@@ -838,6 +842,95 @@ class RuntimeTest(unittest.TestCase):
         stages.discard_previous(run)
         self.assertEqual(len(self.cmds), n)
 
+    # -- redeploy (security report F5): the same image again, the env file as it is now
+    def redeploy_run(self, text='[service]\nport = 80\n'):
+        run = self.run_for(text)
+        run.image_built = False                                  # a redeploy builds nothing
+        run.repo = types.SimpleNamespace(url="file:///x", name="GMshield-api")
+        self.inspected[("gmshield-api", "{{.Config.Image}}")] = run.prod_image
+        return run
+
+    def test_redeploy_creates_the_container_again_from_its_own_image_with_the_env_file(self):
+        secrets = self.tmp / "home" / "secrets"
+        secrets.mkdir(parents=True)
+        (secrets / "api.env").write_text("GMSHIELD_X=new\n")
+        run = self.redeploy_run()
+        outcome, metrics, _, detail = stages.redeploy(run)
+        self.assertEqual(outcome, "ok", detail)
+        self.assertTrue(metrics["redeploy"])
+        self.assertTrue(run.deployed)
+        verbs = [c[:2] for c in self.prod_cmds()]
+        self.assertEqual(verbs, [["docker", "stop"], ["docker", "rename"], ["docker", "rm"], ["docker", "run"]])
+        created = self.docker_cmds("run")[0]
+        self.assertEqual(created[-1], run.prod_image)                       # the image it ran, not another
+        self.assertEqual(created[created.index("--env-file") + 1], str(secrets / "api.env"))
+        self.assertNotIn("GMSHIELD_X=new", " ".join(created))               # the file's path, never its text
+        self.assertIn(f"gmshield.sha={SHA}", created)                       # the same release label
+        self.assertTrue(run.previous_kept)                                  # kept until the flow discards it
+        for verb in ("build", "buildx", "tag", "push", "pull"):
+            self.assertEqual(self.docker_cmds(verb), [], verb)
+
+    def test_redeploy_unhealthy_brings_the_previous_container_back(self):
+        run = self.redeploy_run()
+        run.docker.rc = {"probe": 1}
+        outcome, _, files, detail = stages.redeploy(run)
+        self.assertEqual(outcome, "error")
+        self.assertIn(f"rolled back to {run.prod_image}", detail)
+        self.assertIn("deploy-app.log", files)
+        self.assertEqual(self.prod_cmds()[-3:], [["docker", "rm", "-f", "gmshield-api"],
+                                                 ["docker", "rename", "gmshield-api-previous", "gmshield-api"],
+                                                 ["docker", "start", "gmshield-api"]])
+        self.assertEqual((run.rolled_back, run.previous_kept, run.deployed), (True, False, False))
+
+    def test_redeploy_is_refused_before_anything_changes(self):
+        cases = {
+            "no production container gmshield-api": lambda run: self.inspected.clear(),
+            "a deploy was interrupted": lambda run: self.inspected.update(
+                {("gmshield-api-previous", "{{.Config.Image}}"): "localhost:5000/gmshield-api:good"}),
+            "runs localhost:5000/gmshield-api:other": lambda run: self.inspected.update(
+                {("gmshield-api", "{{.Config.Image}}"): "localhost:5000/gmshield-api:other"}),
+            "has no Dockerfile": lambda run: setattr(run.contract, "has_dockerfile", False),
+        }
+        for why, arrange in cases.items():
+            with self.subTest(why):
+                self.cmds.clear()
+                self.inspected = {("gmshield-api", "{{.State.Running}}"): "true"}
+                run = self.redeploy_run()
+                arrange(run)
+                outcome, _, _, detail = stages.redeploy(run)
+                self.assertEqual(outcome, "error")
+                self.assertIn(why, detail)
+                self.assertIn("nothing changed", detail)
+                self.assertEqual(self.prod_cmds(), [])
+                self.assertFalse(run.image_built)
+
+    def test_redeploy_goes_on_from_a_previous_container_of_the_same_release(self):
+        """A redeploy interrupted after the container was set aside: no current one, or one never verified."""
+        for current in (None, "same"):
+            with self.subTest(current=current):
+                self.cmds.clear()
+                self.inspected = {}
+                run = self.redeploy_run()
+                self.inspected = {("gmshield-api-previous", "{{.Config.Image}}"): run.prod_image}
+                if current:
+                    self.inspected[("gmshield-api", "{{.Config.Image}}")] = run.prod_image
+                outcome, metrics, _, detail = stages.redeploy(run)
+                self.assertEqual(outcome, "ok", detail)
+                self.assertTrue(metrics["continued"])
+                self.assertIn("continued from gmshield-api-previous", detail)
+                self.assertEqual([c[:2] for c in self.prod_cmds()],          # nothing stopped or renamed: the
+                                 [["docker", "rm"], ["docker", "rm"], ["docker", "run"]])   # kept one stays aside
+                self.assertNotIn(["docker", "rm", "-f", "gmshield-api-previous"], self.cmds)
+                self.assertTrue(run.previous_kept)
+
+    def test_redeploy_is_refused_when_the_image_is_gone(self):
+        run = self.redeploy_run()
+        with mock.patch.object(stages, "image_id", lambda ref: None):
+            outcome, _, _, detail = stages.redeploy(run)
+        self.assertEqual(outcome, "error")
+        self.assertIn("is no longer on this server; nothing changed", detail)
+        self.assertEqual(self.prod_cmds(), [])
+
     def test_missing_ca_is_a_deploy_error(self):
         self.certs(ca=False)
         run = self.run_for('[service]\nport = 443\nhealth_scheme = "https"\n[deploy]\ncerts = true\n')
@@ -1039,6 +1132,417 @@ class MainFlowTest(unittest.TestCase):
 
     def test_failed_dast_without_rollback_discards_it(self):
         self.assertEqual(self.flow("failed", rollback_on_fail=False), ["discard"])
+
+
+class FakeHost:
+    """Docker as `redeploy` meets it: containers by name, each with its image, its labels, whether it runs, and the
+    text its env file had when the container was created (a container keeps the settings it was created with)."""
+
+    def __init__(self):
+        self.containers, self.images, self.cmds, self.healthy = {}, set(), [], True
+        self.failing = []                                    # predicates: a matching command fails, changing nothing
+
+    def add(self, name, image, sha, env, running=True):
+        self.containers[name] = {"image": image, "labels": {"gmshield.sha": sha}, "running": running, "env": env}
+        self.images.add(image)
+
+    def sh(self, cmd, log=None, timeout=600, env=None, cwd=None):
+        self.cmds.append(cmd)
+        if log:                                              # as dockerops.sh: the command line goes to the log
+            with open(log, "a") as fh:
+                fh.write(f"\n$ {' '.join(cmd)}\n")
+        verb = cmd[1] if cmd[:1] == ["docker"] and len(cmd) > 1 else ""
+        if any(fails(cmd) for fails in self.failing):
+            return 1
+        if verb == "rm":
+            self.containers.pop(cmd[-1], None)
+        elif verb == "stop":
+            self.containers[cmd[2]]["running"] = False
+        elif verb == "start":
+            self.containers[cmd[2]]["running"] = True
+        elif verb == "rename":
+            if cmd[3] in self.containers or cmd[2] not in self.containers:      # as Docker: the name is taken
+                return 1
+            self.containers[cmd[3]] = self.containers.pop(cmd[2])
+        elif verb in ("run", "create"):
+            if "--rm" in cmd:                                # the health probe, a throwaway container
+                return 0 if self.healthy else 1
+            env_file = cmd[cmd.index("--env-file") + 1] if "--env-file" in cmd else None
+            labels = dict(cmd[i + 1].split("=", 1) for i, x in enumerate(cmd) if x == "--label")
+            self.containers[cmd[cmd.index("--name") + 1]] = {
+                "image": cmd[-1], "labels": labels, "running": verb == "run", "args": cmd,
+                "env": Path(env_file).read_text() if env_file else ""}
+        return 0
+
+    def capture(self, cmd, timeout=120):
+        self.cmds.append(cmd)
+        if cmd[:3] == ["docker", "inspect", "--format"]:
+            c = self.containers.get(cmd[4])
+            if c is None:
+                return 1, ""
+            return 0, {"{{.Config.Image}}": c["image"], "{{.State.Running}}": "true" if c["running"] else "false",
+                       pipeline.SHA_LABEL: c["labels"].get("gmshield.sha", "")}.get(cmd[3], "")
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return (0, "sha256:1") if cmd[-1] in self.images else (1, "")
+        return 0, ""
+
+    def changes(self):
+        """Every docker command that changes a container or an image."""
+        return [c for c in self.cmds if c[:1] == ["docker"] and c[1] in (
+            "rm", "stop", "start", "rename", "run", "create", "build", "buildx", "tag", "push", "pull", "rmi")
+            and "--rm" not in c]                             # but for the health probe
+
+
+class RedeployTest(unittest.TestCase):
+    """`python3 -m gmshield_ci redeploy <repo>` (security report F5) from the command to the record, against a
+    real mirror and a recorded Docker: the same image and release, the env file as it is now, the deploy stage's
+    health check and rollback, and an outcome recorded with the runs of main, marked as a redeploy."""
+    OLD, NEW = "old-" + "1" * 60, "new-" + "2" * 60          # the secret's two values; neither may ever be shown
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.s = settings(self.tmp / "home")
+        self.s.repos = [config.Repo("GMshield-api", "file:///nowhere")]      # never fetched: the mirror has the commit
+        work = self.tmp / "checkout"
+        (work / ".gmshield").mkdir(parents=True)
+        (work / "Dockerfile").write_text("FROM scratch\n")
+        self.released = self.commit(work, '[service]\nport = 80\n[deploy]\nenv = { GMSHIELD_RELEASE = "one" }\n')
+        self.head = self.commit(work, '[service]\nport = 80\n[deploy]\nenv = { GMSHIELD_RELEASE = "two" }\n')
+        self.s.mirrors.mkdir(parents=True)
+        subprocess.run(["git", "clone", "-q", "--bare", str(work), str(self.s.mirrors / "GMshield-api.git")], check=True)
+        self.env_file = self.s.secrets_dir / "api.env"
+        self.env_file.parent.mkdir(parents=True)
+        self.env_file.write_text(f"GMSHIELD_SECRET={self.NEW}\n")           # replaced since the container was created
+        self.image = f"localhost:5000/gmshield-api:{self.released}"
+        self.host = FakeHost()
+        self.host.add("gmshield-api", self.image, self.released, f"GMSHIELD_SECRET={self.OLD}\n")
+        for target, name, fake in ((dockerops, "sh", self.host.sh), (dockerops, "capture", self.host.capture),
+                                   (stages, "sh", self.host.sh), (stages, "capture", self.host.capture),
+                                   (pipeline, "sh", self.host.sh), (pipeline, "capture", self.host.capture)):
+            p = mock.patch.object(target, name, fake)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def commit(self, work, contract):
+        (work / ".gmshield" / "pipeline.toml").write_text(contract)
+        git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@localhost"]
+        if not (work / ".git").exists():
+            subprocess.run(["git", "init", "-q", str(work)], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "release"], check=True)
+        return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+    def redeploy(self, repo="api"):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = pipeline.redeploy(self.s, repo)
+        return rc, out.getvalue()
+
+    def runs(self):
+        hist = self.s.artifacts / "GMshield-api" / "main" / "history.jsonl"
+        return [json.loads(l) for l in hist.read_text().splitlines()] if hist.exists() else []
+
+    def shown(self, out):
+        """Everything a redeploy wrote: its output and every file of its record."""
+        files = [f for f in self.s.artifacts.rglob("*") if f.is_file()] if self.s.artifacts.exists() else []
+        return out + "".join(f.read_text(errors="replace") for f in files)
+
+    def test_healthy_the_new_container_holds_the_new_value_and_the_release_is_the_same(self):
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 0, out)
+        new = self.host.containers["gmshield-api"]
+        self.assertEqual(new["env"], f"GMSHIELD_SECRET={self.NEW}\n")       # the env file as it is now
+        self.assertEqual((new["image"], new["labels"]["gmshield.sha"], new["running"]),
+                         (self.image, self.released, True))                 # same image, same release
+        self.assertNotIn("gmshield-api-previous", self.host.containers)     # the previous one is discarded
+        self.assertIn("GMSHIELD_RELEASE=one", new["args"])                  # the running release's contract,
+        self.assertNotIn("GMSHIELD_RELEASE=two", new["args"])               # not the head of main's
+        verbs = [c[1] for c in self.host.changes()]
+        self.assertEqual(verbs, ["stop", "rename", "rm", "run", "rm"])       # nothing built, tagged or pushed
+        self.assertFalse((self.s.artifacts / "GMshield-api" / "releases").exists())     # no release
+        self.assertFalse((self.s.state_dir / "state.json").exists())        # the branch's result is not a redeploy's
+        self.assertFalse((self.s.state_dir / "promotions.json").exists())
+        [row] = self.runs()
+        self.assertEqual((row["mode"], row["result"], row["sha"], row["release"]),
+                         ("redeploy", "passed", self.released, None))
+        summary = (self.s.artifacts / "GMshield-api" / "main" / row["run"] / "summary.md").read_text()
+        self.assertIn("REDEPLOY PASSED", summary)
+        self.assertIn("Nothing was built or published; the release is the same.", summary)
+        self.assertIn("| redeploy |", (self.s.artifacts / "README.md").read_text())
+        self.assertIn("mode redeploy", out)
+        for value in (self.OLD, self.NEW):
+            self.assertNotIn(value, self.shown(out))
+
+    def test_unhealthy_the_previous_container_is_back_with_the_old_env(self):
+        self.host.healthy = False
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        back = self.host.containers["gmshield-api"]
+        self.assertEqual(back["env"], f"GMSHIELD_SECRET={self.OLD}\n")      # exactly the container that ran before
+        self.assertTrue(back["running"])
+        self.assertNotIn("gmshield-api-previous", self.host.containers)
+        self.assertIn("the previous container is running again, with the env file it was created with", out)
+        [row] = self.runs()
+        self.assertEqual((row["mode"], row["result"]), ("redeploy", "failed"))
+        data = json.loads((self.s.artifacts / "GMshield-api" / "main" / row["run"] / "summary.json").read_text())
+        self.assertTrue(data["rolled_back"])
+        self.assertIn("with the env file it was created with (the old values)", " ".join(data["notes"]))
+        for value in (self.OLD, self.NEW):
+            self.assertNotIn(value, self.shown(out))
+
+    def test_a_stopped_container_that_fails_comes_back_stopped(self):
+        self.host.containers["gmshield-api"]["running"] = False
+        self.host.healthy = False
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertFalse(self.host.containers["gmshield-api"]["running"])
+        self.assertIn("the previous container is back, stopped as it was", out)
+
+    def test_an_app_that_was_never_released_is_refused_and_nothing_changes(self):
+        self.host.containers.clear()
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("refused: there is no production container gmshield-api released by this pipeline", out)
+        self.assertIn("Nothing changed.", out)
+        self.assertEqual(self.host.changes(), [])
+        self.assertEqual(self.runs(), [])
+
+    def test_a_container_without_the_release_label_is_refused(self):
+        self.host.containers["gmshield-api"]["labels"] = {}                 # started by hand, not by the pipeline
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("refused", out)
+        self.assertEqual(self.host.changes(), [])
+
+    def test_during_a_run_it_says_try_again_and_nothing_changes(self):
+        with pipeline.single_instance(self.s) as ok:
+            self.assertTrue(ok)
+            rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("try again", out)
+        self.assertEqual(self.host.cmds, [])
+        self.assertEqual(self.runs(), [])
+        self.assertEqual(self.redeploy()[0], 0)                             # the lock is free again: it runs
+
+    def test_an_unknown_repo_is_exit_2(self):
+        rc, out = self.redeploy("nonsense")
+        self.assertEqual(rc, 2)
+        self.assertIn("unknown repo nonsense; known: GMshield-api", out)
+        self.assertEqual(self.host.cmds, [])
+
+    def test_a_previous_container_of_another_release_is_refused(self):
+        self.host.add("gmshield-api-previous", "localhost:5000/gmshield-api:good", "0" * 40, "GMSHIELD_SECRET=x\n",
+                      running=False)
+        before = json.dumps(self.host.containers, sort_keys=True)
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.dumps(self.host.containers, sort_keys=True), before)
+        self.assertIn("gmshield-api and gmshield-api-previous are of different releases", out)
+        self.assertIn("python3 -m gmshield_ci run api main", out)
+        self.assertIn("Nothing changed.", out)
+        self.assertEqual(self.host.changes(), [])
+        self.assertEqual(self.runs(), [])
+
+    def interrupted(self, unverified=False):
+        """What a redeploy leaves when it is stopped after the container was set aside (a dropped SSH session):
+        the last good container stopped under -previous, and no current one or one that was never verified."""
+        good = self.host.containers.pop("gmshield-api")
+        good["running"] = False
+        self.host.containers["gmshield-api-previous"] = good
+        if unverified:
+            self.host.add("gmshield-api", self.image, self.released, "GMSHIELD_SECRET=half\n")
+
+    def test_an_interrupted_redeploy_goes_on_and_the_new_container_stands(self):
+        for unverified in (False, True):
+            with self.subTest(unverified=unverified):
+                self.interrupted(unverified)
+                rc, out = self.redeploy()
+                self.assertEqual(rc, 0, out)
+                self.assertIn("Going on from it", out)
+                new = self.host.containers["gmshield-api"]
+                self.assertEqual((new["env"], new["image"], new["labels"]["gmshield.sha"], new["running"]),
+                                 (f"GMSHIELD_SECRET={self.NEW}\n", self.image, self.released, True))
+                self.assertIn("GMSHIELD_RELEASE=one", new["args"])           # the kept container's release
+                self.assertNotIn("gmshield-api-previous", self.host.containers)
+                self.assertEqual(self.runs()[-1]["result"], "passed")
+                self.host.containers["gmshield-api"]["env"] = f"GMSHIELD_SECRET={self.OLD}\n"   # for the next case
+
+    def test_an_interrupted_redeploy_that_is_unhealthy_brings_the_kept_container_back(self):
+        self.interrupted(unverified=True)
+        self.host.healthy = False
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        back = self.host.containers["gmshield-api"]
+        self.assertEqual((back["env"], back["running"]), (f"GMSHIELD_SECRET={self.OLD}\n", True))
+        self.assertNotIn("gmshield-api-previous", self.host.containers)
+        self.assertIn("Redeploy failed and was rolled back", out)
+
+    def test_a_previous_container_this_pipeline_did_not_create_is_refused(self):
+        self.interrupted()
+        self.host.containers["gmshield-api-previous"]["labels"] = {}
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("gmshield-api-previous exists and was not created by this pipeline", out)
+        self.assertEqual(self.host.changes(), [])
+
+    # -- a rollback that fails: the printed command fits what exists
+    def test_rollback_failed_at_the_rename_names_the_rename_and_the_start(self):
+        self.host.healthy = False
+        self.host.failing.append(lambda c: c[:3] == ["docker", "rename", "gmshield-api-previous"])
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("ROLLBACK FAILED: gmshield-api is down. The last good container is kept as "
+                      "gmshield-api-previous. Next: docker rename gmshield-api-previous gmshield-api && "
+                      "docker start gmshield-api\n", out)
+        self.assertNotIn("Redeploy refused", out)
+        [row] = self.runs()
+        self.assertEqual((row["mode"], row["result"]), ("redeploy", "failed"))
+
+    def test_rollback_failed_at_the_start_names_the_start_alone(self):
+        self.host.healthy = False
+        self.host.failing.append(lambda c: c[:2] == ["docker", "start"])
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertEqual(sorted(self.host.containers), ["gmshield-api"])    # renamed back, not running
+        self.assertFalse(self.host.containers["gmshield-api"]["running"])
+        self.assertIn("ROLLBACK FAILED: gmshield-api is down. The last good container has its name back "
+                      "(gmshield-api) but did not start. Next: docker start gmshield-api\n", out)
+        self.assertNotIn("docker rename", out)
+
+    def test_rollback_failed_with_the_new_container_still_there_removes_it_first(self):
+        self.host.healthy = False
+        self.host.failing.append(lambda c: c[:2] == ["docker", "rm"] and bool(self.host.cmds.count(c) > 1))
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("Next: docker rm -f gmshield-api && docker rename gmshield-api-previous gmshield-api && "
+                      "docker start gmshield-api\n", out)
+
+    def test_a_previous_container_that_cannot_be_removed_is_named(self):
+        self.host.failing.append(lambda c: c == ["docker", "rm", "-f", "gmshield-api-previous"])
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 0, out)                                        # the new container stands
+        self.assertIn("gmshield-api-previous could not be removed.", out)
+        self.assertIn("remove it by hand (docker rm -f gmshield-api-previous)", out)
+        self.assertEqual(self.host.containers["gmshield-api"]["env"], f"GMSHIELD_SECRET={self.NEW}\n")
+
+    def test_healthy_says_nothing_about_a_previous_container(self):
+        self.assertNotIn("could not be removed", self.redeploy()[1])
+
+    # -- stopped before the deploy stage, or crashed: a verdict on production either way
+    def test_stopped_before_the_deploy_stage_says_production_is_unchanged(self):
+        def refused(mirror, sha, dest):
+            raise gitops.GitError("git archive failed")
+        with mock.patch.object(pipeline.gitops, "export", refused):
+            rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("Redeploy stopped before the deploy stage", out)
+        self.assertIn("production is unchanged.", out)
+        self.assertEqual(self.host.changes(), [])
+        [row] = self.runs()
+        data = json.loads((self.s.artifacts / "GMshield-api" / "main" / row["run"] / "summary.json").read_text())
+        self.assertIn("stopped before the deploy stage", " ".join(data["notes"]))
+
+    def test_a_crash_says_to_look_at_docker(self):
+        def crash(run):
+            raise RuntimeError("boom")
+        with mock.patch.object(pipeline, "redeploy_flow", crash):
+            rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("Redeploy crashed: what it left is not known. Look at `docker ps -a", out)
+        self.assertEqual(self.runs()[0]["result"], "failed")
+
+    # -- the mirror: used as it is when it holds the commit, synced only when it does not
+    def origin(self):
+        self.s.repos[0] = config.Repo("GMshield-api", f"file://{self.tmp / 'checkout'}")
+
+    def test_without_a_mirror_the_commit_comes_from_the_origin(self):
+        shutil.rmtree(self.s.mirrors / "GMshield-api.git")
+        self.origin()
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("GMSHIELD_RELEASE=one", self.host.containers["gmshield-api"]["args"])
+
+    def test_a_mirror_that_cannot_be_synced_is_refused(self):
+        shutil.rmtree(self.s.mirrors / "GMshield-api.git")                  # and the origin is file:///nowhere
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("refused: cannot sync the mirror of GMshield-api", out)
+        self.assertIn("Nothing changed.", out)
+        self.assertEqual(self.host.changes(), [])
+        self.assertEqual(self.runs(), [])
+
+    def test_a_commit_the_repository_does_not_hold_is_refused(self):
+        self.origin()
+        self.host.containers["gmshield-api"]["labels"]["gmshield.sha"] = "a" * 40
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("refused: commit aaaaaaaa of gmshield-api is not in GMshield-api. Nothing changed.", out)
+        self.assertEqual(self.host.changes(), [])
+        self.assertEqual(self.runs(), [])
+
+    def test_a_mirror_that_holds_the_commit_is_not_synced(self):
+        with mock.patch.object(pipeline.gitops, "sync_mirror", side_effect=AssertionError("synced")):
+            self.assertEqual(self.redeploy()[0], 0)
+
+    def test_the_github_status_is_never_set(self):
+        self.s.repos[0] = config.Repo("GMshield-api", "https://github.com/GMshield/GMshield-api")
+        calls = []
+        with mock.patch.object(pipeline.github, "status", lambda *a, **k: calls.append(a)), \
+                mock.patch.object(pipeline.github, "create_release", lambda *a, **k: calls.append(a)):
+            for healthy in (True, False):
+                self.host.healthy = healthy
+                self.redeploy()
+        self.assertEqual(len(self.runs()), 2)                               # both ran: a GitHub repository
+        self.assertEqual(calls, [])
+
+    def test_an_image_that_is_gone_is_refused(self):
+        self.host.images.clear()
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.host.changes(), [])
+        self.assertIn("Redeploy refused: production is unchanged.", out)
+
+    def test_latest_stays_the_newest_run_of_the_code(self):
+        branch = self.s.artifacts / "GMshield-api" / "main"
+        branch.mkdir(parents=True)
+        (branch / "latest").symlink_to("20261123-013201-27a892cb")
+        self.assertEqual(self.redeploy()[0], 0)
+        self.assertEqual((branch / "latest").readlink().name, "20261123-013201-27a892cb")
+
+    def test_the_command_line_names_it(self):
+        from gmshield_ci import __main__ as cli
+        with mock.patch.object(cli, "load_settings", lambda: self.s), \
+                mock.patch.object(pipeline, "redeploy", lambda s, repo: (s is self.s, repo)) as _:
+            self.assertEqual(cli.main(["redeploy", "backend"]), (True, "backend"))
+
+
+class ExportTest(unittest.TestCase):
+    """gitops.export never waits without a limit for a `git archive` that is stuck (it would hold the run and
+    the pipeline's lock): on any error the process is killed before the pipes are closed."""
+    def test_a_stuck_git_archive_is_killed(self):
+        real, started = subprocess.Popen, []
+
+        def stuck(cmd, **kw):
+            started.append(real(["sleep", "600"], **kw))
+            return started[-1]
+
+        @contextlib.contextmanager
+        def read_at_once(**kw):
+            yield mock.Mock()
+
+        cases = {"the archive cannot be read": (mock.Mock(side_effect=RuntimeError("bad archive")), RuntimeError),
+                 "git does not end": (read_at_once, subprocess.TimeoutExpired)}
+        for why, (opened, error) in cases.items():
+            with self.subTest(why), tempfile.TemporaryDirectory() as d, \
+                    mock.patch.object(gitops.subprocess, "Popen", stuck), \
+                    mock.patch.object(gitops.tarfile, "open", opened), \
+                    mock.patch.object(gitops, "ARCHIVE_SECONDS", 0.2):
+                t0 = time.monotonic()
+                with self.assertRaises(error):
+                    gitops.export(Path(d), SHA, Path(d) / "src")
+                self.assertLess(time.monotonic() - t0, 20)
+                self.assertEqual(started[-1].returncode, -9)                # killed, not waited for
 
 
 class CleanupTest(unittest.TestCase):
