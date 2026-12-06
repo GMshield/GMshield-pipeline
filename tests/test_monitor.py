@@ -25,6 +25,20 @@ from gmshield_ci.config import Settings
 from tests.test_backups import FakeSMTP
 
 ZAP = "ghcr.io/zaproxy/zaproxy:2.17.0@sha256:test"
+TRIVY = "ghcr.io/aquasecurity/trivy:0.76.1@sha256:test"
+BOOT_WAIT_PAST = 1200                      # seconds of uptime: the boot report waits no longer
+IMAGE_FORMAT = "{{.Name}}|{{.Image}}|{{.Config.Image}}"
+NO_TRIVY = {"images.vulnerable": "no Trivy image pinned in tools.toml"}   # these tests pin none: no rescan
+
+
+def image_id(n: int) -> str:
+    return "sha256:" + f"{n:064x}"
+
+
+def vuln(cve: str, pkg: str, installed: str, fixed: str, severity: str = "HIGH") -> dict:
+    """One vulnerability as Trivy's JSON report gives it."""
+    return {"VulnerabilityID": cve, "PkgName": pkg, "InstalledVersion": installed, "FixedVersion": fixed,
+            "Severity": severity, "Title": f"{MARK} title", "Description": f"{MARK} text"}
 T0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc).timestamp()
 ALERT_TO = "dalton@example.test"
 APP_PASSWORD = "abcd efgh ijkl mnop"
@@ -76,6 +90,14 @@ class FakeHost(backups.Shell):
         self.failed_jobs: list[tuple[str, str]] = []   # (kind, id), newest first
         self.log: list[bytes] = []                 # the backend's log of the last 60 minutes, as docker logs gives it
         self.logs_rc = 0
+        # The images the rescan's containers run: name -> (image id, the reference it was created from).
+        self.images = {n: (image_id(i + 1), f"localhost:5000/{n}:prod" if n.startswith("gmshield-") else f"{n}:1@sha256:"
+                           + "a" * 64) for i, n in enumerate(monitor.RESCAN)}
+        self.vulns: dict[str, list[dict]] = {}     # image id -> the vulnerabilities Trivy reports in it
+        self.save_rc = 0
+        self.trivy_rc = 0
+        self.inspect_rc = 0                        # the rescan's docker inspect: 124 timed out
+        self.saved: list[Path] = []                # the archives docker save wrote
 
     def read(self, cmd, each, timeout):
         """The monitor's bounded reader: `docker logs --since 60m gmshield-backend`, line by line."""
@@ -88,6 +110,29 @@ class FakeHost(backups.Shell):
 
     def run(self, cmd, *, env=None, input=None, timeout=600):
         self.calls.append(list(cmd))
+        if cmd[:2] == ["docker", "inspect"] and IMAGE_FORMAT in cmd:
+            assert cmd[2:4] == ["--type", "container"], cmd    # never an image of the same name
+            if self.inspect_rc:
+                return backups.Result(self.inspect_rc)
+            names = cmd[cmd.index(IMAGE_FORMAT) + 1:]
+            lines = [f"/{n}|{self.images[n][0]}|{self.images[n][1]}" for n in names if n in self.images]
+            return backups.Result(0 if len(lines) == len(names) else 1, "\n".join(lines).encode())
+        if cmd[:2] == ["docker", "save"]:
+            tar = Path(cmd[cmd.index("-o") + 1])
+            if self.save_rc == 0:
+                tar.write_bytes(b"image")
+                self.saved.append(tar)
+            return backups.Result(self.save_rc)
+        if cmd[:2] == ["docker", "run"] and TRIVY in cmd:
+            if self.trivy_rc:
+                return backups.Result(self.trivy_rc)
+            tar = next(t for t in reversed(self.saved))
+            assert tar.exists()
+            scanned = self.calls[-2][-1]                  # the image id of the docker save just before
+            report = {"SchemaVersion": 2, "Results": [
+                {"Target": "image (alpine 3.22)", "Class": "os-pkgs", "Vulnerabilities": self.vulns.get(scanned, [])},
+                {"Target": "app", "Class": "lang-pkgs"}]}
+            return backups.Result(0, json.dumps(report).encode())
         if cmd[:2] == ["docker", "inspect"]:
             lines = [f"/{n}|{json.dumps(self.containers[n])}" for n in cmd[4:] if n in self.containers]
             return backups.Result(0 if len(lines) == len(cmd[4:]) else 1, "\n".join(lines).encode())
@@ -138,6 +183,9 @@ class MonitorTest(unittest.TestCase):
 
     def setUp(self):
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.reboot = base / "run" / "reboot-required"
+        self.reboot.parent.mkdir()
+        self.enterContext(mock.patch.object(monitor, "REBOOT_FLAG", self.reboot))
         self.home = base / "gmshield-ci"
         secrets_dir = self.home / "secrets"
         secrets_dir.mkdir(parents=True)
@@ -459,7 +507,7 @@ class MonitorTest(unittest.TestCase):
         lines = self.once()
 
         self.assertEqual([l["event"] for l in lines], ["monitor.ok"])
-        self.assertEqual(lines[0]["skipped"], {"backup.missing": "timer not installed"})
+        self.assertEqual(lines[0]["skipped"], {"backup.missing": "timer not installed", **NO_TRIVY})
         self.assertNotIn(monitor.BACKUP_TIMER, sum(self.host.calls, []))
 
     def test_a_timer_installed_today_with_no_backup_yet_is_not_late(self):
@@ -624,7 +672,7 @@ class MonitorTest(unittest.TestCase):
         checks = {l["check"]: l["status"] for l in lines if l["event"] == "check"}
         self.assertEqual(checks, {"app.down": "ok", "unit.down": "failing", "disk.full": "ok",
                                   "cert.expiring": "ok", "backup.missing": "skipped", "jobs.failing": "ok",
-                                  "security.events": "ok"})
+                                  "security.events": "ok", "reboot.required": "ok", "images.vulnerable": "skipped"})
         self.assertEqual(FakeSMTP.sent, [])
         self.assertFalse((self.home / "state" / "monitor").exists())
 
@@ -878,7 +926,7 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(monitor.SECURITY_LIMITS, (("request.refused", "service.unauthenticated", 3),
                                                    ("guard.refused", None, 20)))
         self.assertEqual((monitor.SECURITY_WINDOW, monitor.SECURITY_CONTAINER), (60, "gmshield-backend"))
-        self.assertEqual(monitor.CODES[-1], "security.events")
+        self.assertEqual(monitor.CODES[-3:], ("security.events", "reboot.required", "images.vulnerable"))
         names = [w[0] for w in (*monitor.SECURITY_AT_ONCE, *monitor.SECURITY_LIMITS)]
         self.assertEqual(len(set(names)), len(names))        # the name is the problem's part: one watch per name
         self.assertEqual(set(names), set(BACKEND_EVENTS))
@@ -976,7 +1024,7 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual([{k: v for k, v in l.items() if k != "time"} for l in lines], [
             {"event": "security.seen", "part": "request.refused", "count": 2, "windowMinutes": 60,
              "newest": "2026-12-04T11:53:00Z"},
-            {"event": "monitor.ok", "parts": 12, "skipped": {"backup.missing": "timer not installed"}}])
+            {"event": "monitor.ok", "parts": 12, "skipped": {"backup.missing": "timer not installed", **NO_TRIVY}}])
         self.assertEqual(FakeSMTP.sent, [])
         self.assertEqual(self.state()["problems"], {})
 
@@ -1452,7 +1500,7 @@ class MonitorTest(unittest.TestCase):
         lines = self.once()
         self.assertEqual({k: v for k, v in lines[-1].items() if k != "time"}, {
             "event": "monitor.ok", "parts": 12, "held": ["security.events:session.ended"],
-            "skipped": {"backup.missing": "timer not installed"}})
+            "skipped": {"backup.missing": "timer not installed", **NO_TRIVY}})
         before = self.state()
         self.assertEqual(self.once(dry_run=True)[-1]["held"], ["security.events:session.ended"])
         self.assertEqual(self.state(), before)               # a dry run reads the state and changes nothing
@@ -1955,6 +2003,401 @@ class MonitorTest(unittest.TestCase):
             cli.main(["monitor", "--help"])
         self.assertEqual(e.exception.code, 0)
         self.assertIn("--dry-run", out.getvalue())
+
+    # ---------------------------------------------------------------- reboot.required (security report F11)
+
+    def test_a_pending_reboot_is_a_problem_naming_its_packages_and_clears_after_the_reboot(self):
+        self.settled()
+        self.reboot.write_text("*** System restart required ***\n")
+        self.reboot.with_name("reboot-required.pkgs").write_text(
+            "linux-image-6.8.0-90-generic\nlinux-base\nlinux-image-6.8.0-90-generic\n")
+
+        first = self.once()
+        self.assertIn({"event": "reboot.required", "part": "server", "packages": "linux-base,linux-image-6.8.0-90-generic"},
+                      [{k: v for k, v in l.items() if k != "time"} for l in first])
+        self.assertEqual(FakeSMTP.sent, [])                  # by the two-run rule
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield reboot.required: server"])
+        self.assertIn("packages: linux-base,linux-image-6.8.0-90-generic", FakeSMTP.sent[0][1].get_content())
+
+        self.reboot.unlink()                                 # /var/run is emptied by the reboot
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield reboot.required: server", "GMshield reboot.required.cleared: server"])
+        self.assertFalse([c for c in self.host.calls if "reboot" in " ".join(c) or "shutdown" in " ".join(c)])
+
+    def test_a_pending_reboot_without_a_readable_package_list_says_unknown(self):
+        self.settled()
+        self.reboot.write_text("*** System restart required ***\n")
+        lines = self.once()
+        self.assertEqual([l["packages"] for l in lines if l["event"] == "reboot.required"], ["unknown"])
+        self.reboot.with_name("reboot-required.pkgs").write_text("Not A Package!\n\n")
+        lines = self.once()
+        self.assertEqual([l["packages"] for l in lines if l["event"] == "reboot.required"], ["unknown"])
+
+    def test_a_long_package_list_is_cut(self):
+        self.settled()
+        self.reboot.write_text("\n")
+        self.reboot.with_name("reboot-required.pkgs").write_text("".join(f"pkg{i:02d}\n" for i in range(25)))
+        lines = self.once()
+        packages = [l["packages"] for l in lines if l["event"] == "reboot.required"][0]
+        self.assertEqual(packages.split(",")[-1], "+5 more")
+        self.assertEqual(len(packages.split(",")), monitor.REBOOT_PKGS_SHOWN + 1)
+
+    # ---------------------------------------------------------------- images.vulnerable (security report F11)
+
+    def rescan_on(self):
+        self.s.images["trivy"] = TRIVY
+
+    def until_rescanned(self, most: int = 10) -> list[dict]:
+        """Runs, 5 minutes apart, until a pass ends; answers the lines of every run."""
+        lines: list[dict] = []
+        for _ in range(most):
+            self.later(5)
+            lines += self.once()
+            if "images.rescanned" in [l["event"] for l in lines]:
+                return lines
+        self.fail("no pass ended")
+
+    def scans(self) -> list[list[str]]:
+        return [c for c in self.host.calls if c[:2] == ["docker", "run"] and TRIVY in c]
+
+    def test_a_pass_scans_one_running_image_per_run_with_the_pinned_trivy_and_the_pipelines_cache(self):
+        self.settled()
+        self.rescan_on()
+        self.host.calls.clear()
+        lines = self.until_rescanned()
+
+        scanned = [l["part"] for l in lines if l["event"] == "images.scanned"]
+        self.assertEqual(scanned, list(monitor.RESCAN))      # the apps' and the data services' images, one a run
+        self.assertNotIn("registry", scanned)
+        self.assertEqual(len(self.scans()), len(monitor.RESCAN))
+        saves = [c for c in self.host.calls if c[:2] == ["docker", "save"]]
+        self.assertEqual([c[-1] for c in saves], [self.host.images[n][0] for n in monitor.RESCAN])
+        cmd = self.scans()[0]
+        self.assertEqual(backups_option(cmd, "--cgroup-parent"), ["ci.slice"])
+        self.assertEqual(backups_option(cmd, "--pull"), ["never"])
+        self.assertEqual(backups_option(cmd, "--cap-drop"), ["ALL"])
+        mounts = backups_option(cmd, "-v")
+        self.assertIn(f"{self.home / 'cache' / 'trivy'}:/cache:rw", mounts)
+        self.assertFalse([m for m in mounts if "docker.sock" in m])       # Trivy gets no Docker
+        self.assertEqual(cmd[cmd.index(TRIVY) + 1], "image")
+        for flag in ("--ignore-unfixed", "--quiet"):
+            self.assertIn(flag, cmd)
+        self.assertEqual(backups_option(cmd, "--severity"), ["HIGH,CRITICAL"])
+        self.assertEqual(backups_option(cmd, "--cache-dir"), ["/cache"])
+        for tar in self.host.saved:                          # every archive is removed after its scan
+            self.assertFalse(tar.exists())
+        self.assertEqual(FakeSMTP.sent, [])                  # nothing found, nothing mailed
+        done = [l for l in lines if l["event"] == "images.rescanned"][0]
+        self.assertEqual((done["images"], done["findings"]), (len(monitor.RESCAN), 0))
+
+    def test_at_most_one_pass_in_7_days(self):
+        self.settled()
+        self.rescan_on()
+        self.until_rescanned()
+        self.host.calls.clear()
+        for _ in range(6 * 24):                              # six days and some, a run an hour
+            self.later(60)
+            self.once()
+        self.assertEqual(self.scans(), [])
+        self.later(24 * 60)
+        lines = self.once()
+        self.assertIn("images.rescan_started", [l["event"] for l in lines])
+        self.assertEqual(len(self.scans()), 1)
+
+    def test_a_new_fixable_finding_mails_once_with_image_package_cve_and_fixed_version_and_never_again_while_open(self):
+        self.settled()
+        self.rescan_on()
+        backend = self.host.images["gmshield-backend"][0]
+        self.host.vulns[backend] = [
+            vuln("CVE-2026-1111", "openssl", "3.5.4-r0", "3.5.5-r0", "CRITICAL"),
+            vuln("CVE-2026-2222", "zlib", "1.3.1-r1", "", "HIGH"),               # no fix: not a finding
+            vuln("CVE-2026-3333", "busybox", "1.37.0-r1", "1.37.0-r2", "MEDIUM"),  # below high
+            vuln("CVE-2026-1111", "openssl", "3.5.4-r0", "3.5.5-r0", "CRITICAL")]  # the same twice: one
+        lines = self.until_rescanned()
+        self.assertEqual([l["findings"] for l in lines if l.get("part") == "gmshield-backend"
+                          and l["event"] == "images.scanned"], [1])
+        self.later(5)
+        self.once()                                          # the second run that finds it: open, mailed
+
+        self.assertEqual(self.subjects(), ["GMshield images.vulnerable: gmshield-backend"])
+        body = FakeSMTP.sent[0][1].get_content()
+        self.assertIn("image: localhost:5000/gmshield-backend:prod", body)
+        self.assertIn("findings: CVE-2026-1111 openssl 3.5.4-r0 -> 3.5.5-r0 (CRITICAL)", body)
+        self.assertIn("count: 1", body)
+        self.assertNotIn("CVE-2026-2222", body)
+        self.assertNotIn("CVE-2026-3333", body)
+
+        # The next day and the next week's pass: still there, no reminder, no second mail; the problem stays open.
+        self.later(25 * 60)
+        self.once()
+        self.later(6 * 24 * 60)
+        self.until_rescanned()
+        self.later(25 * 60)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)
+        state = json.loads((self.home / "state" / "monitor" / "state.json").read_text())
+        self.assertTrue(state["problems"]["images.vulnerable:gmshield-backend"]["open"])
+
+    def test_a_later_pass_mails_only_the_findings_new_to_the_open_problem(self):
+        self.settled()
+        self.rescan_on()
+        redis = self.host.images["redis"][0]
+        self.host.vulns[redis] = [vuln("CVE-2026-1111", "openssl", "3.5.4-r0", "3.5.5-r0")]
+        self.until_rescanned()
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)
+
+        self.host.vulns[redis].append(vuln("CVE-2026-4444", "musl", "1.2.5-r9", "1.2.5-r10", "CRITICAL"))
+        self.later(7 * 24 * 60)
+        self.until_rescanned()
+        self.later(5)
+        self.once()
+
+        self.assertEqual(self.subjects(), ["GMshield images.vulnerable: redis"] * 2)
+        body = FakeSMTP.sent[1][1].get_content()
+        self.assertIn("note: new since the last mail", body)
+        self.assertIn("findings: CVE-2026-4444 musl 1.2.5-r9 -> 1.2.5-r10 (CRITICAL)", body)
+        self.assertNotIn("CVE-2026-1111", body)
+        self.assertIn("count: 2", body)
+
+    def test_an_image_replaced_clears_its_problem_and_a_pass_that_finds_nothing_too(self):
+        self.settled()
+        self.rescan_on()
+        for name in ("gmshield-worker", "postgres"):
+            self.host.vulns[self.host.images[name][0]] = [vuln("CVE-2026-5555", "glibc", "2.41-1", "2.41-2")]
+        self.until_rescanned()
+        self.later(5)
+        self.once()
+        self.assertEqual(sorted(self.subjects()), ["GMshield images.vulnerable: gmshield-worker",
+                                                   "GMshield images.vulnerable: postgres"])
+
+        self.host.images["gmshield-worker"] = (image_id(99), "localhost:5000/gmshield-worker:prod")   # a release
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects()[-1], "GMshield images.vulnerable.cleared: gmshield-worker")
+
+        self.host.vulns.clear()                              # postgres fixed in place: the next pass finds nothing
+        self.later(7 * 24 * 60)
+        self.until_rescanned()
+        self.assertEqual(self.subjects()[-1], "GMshield images.vulnerable.cleared: postgres")
+        self.assertEqual(len(FakeSMTP.sent), 4)
+
+    def test_a_scan_that_fails_or_runs_out_of_time_is_not_judged_and_mails_nothing_about_findings(self):
+        self.settled()
+        self.rescan_on()
+        qdrant = self.host.images["qdrant"][0]
+        self.host.vulns[qdrant] = [vuln("CVE-2026-6666", "libssl3", "3.0.1", "3.0.2")]
+        self.until_rescanned()
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 1)
+
+        self.host.vulns.clear()
+        self.later(7 * 24 * 60)
+        # A failed image goes to the end of the queue: the next run tries the next one.
+        for rc, reason, part in ((124, "trivy ran out of time", "gmshield-backend"),
+                                 (1, "trivy failed", "gmshield-frontend")):
+            self.host.trivy_rc = rc
+            self.host.calls.clear()
+            lines = self.once()
+            unknown = [l for l in lines if l["event"] == "images.unknown"]
+            self.assertEqual([(l["part"], l["reason"]) for l in unknown], [(part, reason)])
+            self.assertIn("images.vulnerable", lines[-1]["unknown"])
+            removed = [c for c in self.host.calls if c[:3] == ["docker", "rm", "-f"]]
+            self.assertEqual(len(removed), 1 if rc == 124 else 0)
+            self.later(5)
+        self.host.trivy_rc, self.host.save_rc = 0, 1
+        lines = self.once()
+        self.assertEqual([(l["part"], l["reason"]) for l in lines if l["event"] == "images.unknown"],
+                         [("gmshield-worker", "docker save failed")])
+        self.assertEqual(len(FakeSMTP.sent), 1)              # neither cleared nor mailed while not judged
+        for tar in self.host.saved:
+            self.assertFalse(tar.exists())
+
+        self.host.save_rc = 0                                # the others first, then the three that failed
+        lines = self.until_rescanned()
+        self.assertEqual([l["part"] for l in lines if l["event"] == "images.scanned"],
+                         ["postgres", "redis", "qdrant", "gmshield-backend", "gmshield-frontend", "gmshield-worker"])
+        self.assertEqual(self.subjects()[-1], "GMshield images.vulnerable.cleared: qdrant")
+
+    def test_no_scan_starts_late_in_a_run(self):
+        self.settled()
+        self.rescan_on()
+        ctx = self.ctx()
+        ctx.started = time.monotonic() - monitor.RESCAN_START_BY - 1
+        start = len(self.out.getvalue().splitlines())
+        monitor.check_once(ctx)
+        lines = [json.loads(l) for l in self.out.getvalue().splitlines()[start:]]
+        self.assertEqual(self.scans(), [])
+        self.assertEqual([c for c in self.host.calls if c[:2] == ["docker", "save"]], [])
+        self.assertEqual([l["part"] for l in lines if l["event"] == "images.scan_late"], ["gmshield-backend"])
+        self.assertIn("images.vulnerable", lines[-1]["unknown"])   # counts toward images.vulnerable:unjudged
+        state = json.loads((self.home / "state" / "monitor" / "state.json").read_text())
+        self.assertEqual(state["unjudged"]["images.vulnerable"], 1)
+
+    def test_a_dry_run_never_scans_and_judges_from_the_last_pass(self):
+        self.rescan_on()
+        lines = self.once(dry_run=True)
+        self.assertEqual({l["check"]: l["status"] for l in lines if l["event"] == "check"}["images.vulnerable"],
+                         "skipped")
+        self.assertEqual(self.scans(), [])
+        self.host.vulns[self.host.images["redis"][0]] = [vuln("CVE-2026-7777", "redis", "8.1", "8.2")]
+        self.settled()
+        self.until_rescanned()
+        self.host.calls.clear()
+        lines = self.once(dry_run=True)
+        self.assertEqual({l["check"]: l["status"] for l in lines if l["event"] == "check"}["images.vulnerable"],
+                         "failing")
+        self.assertEqual(self.scans(), [])
+
+    def opened(self, *names: str) -> None:
+        """A pass that finds one fixable finding in each of `names`, then the run that opens and mails them."""
+        for n in names:
+            self.host.vulns[self.host.images[n][0]] = [vuln(f"CVE-2026-{len(n)}{n[:2]}", "openssl", "3.5.4", "3.5.5")]
+        self.until_rescanned()
+        self.later(5)
+        self.once()
+
+    def test_a_container_missing_during_a_pass_is_skipped_and_its_last_result_dropped(self):
+        self.settled()
+        self.rescan_on()
+        self.opened("redis")
+        self.assertEqual(self.subjects(), ["GMshield images.vulnerable: redis"])
+        del self.host.images["redis"]                       # the container is gone (and app.down says so)
+        del self.host.containers["redis"]
+        self.later(7 * 24 * 60)
+        lines = self.until_rescanned()
+        self.assertNotIn("redis", [l["part"] for l in lines if l["event"] == "images.scanned"])
+        self.assertEqual([l["images"] for l in lines if l["event"] == "images.rescanned"], [len(monitor.RESCAN) - 1])
+        self.assertIn("GMshield images.vulnerable.cleared: redis", self.subjects())
+        state = json.loads((self.home / "state" / "monitor" / "state.json").read_text())
+        self.assertNotIn("redis", state["rescan"]["images"])
+
+    def test_a_docker_inspect_that_fails_or_times_out_leaves_the_check_unjudged(self):
+        self.settled()
+        self.rescan_on()
+        self.opened("postgres")
+        for rc in (124, 1):
+            with self.subTest(rc=rc):
+                self.host.inspect_rc = rc
+                self.later(5)
+                lines = self.once()
+                self.assertEqual([l.get("reason") for l in lines if l["event"] == "images.unknown"],
+                                 ["docker inspect failed"])
+                self.assertIn("images.vulnerable", lines[-1]["unknown"])
+        self.assertEqual(self.subjects(), ["GMshield images.vulnerable: postgres"])   # not cleared
+
+    def test_an_image_that_changes_between_passes_is_scanned_by_the_next_run(self):
+        self.settled()
+        self.rescan_on()
+        self.opened("postgres")
+        self.later(24 * 60)                                  # mid-week: a new pin and stack.sh up, still vulnerable
+        new = image_id(77)
+        self.host.images["postgres"] = (new, "postgres:2@sha256:" + "b" * 64)
+        self.host.vulns[new] = [vuln("CVE-2026-8888", "krb5-libs", "1.22.2", "1.22.3")]
+        lines = self.once()
+        self.assertEqual([l["part"] for l in lines if l["event"] == "images.scanned"], ["postgres"])
+        self.assertNotIn("images.rescan_started", [l["event"] for l in lines])
+        body = FakeSMTP.sent[-1][1].get_content()            # not cleared: its new findings, new to the problem
+        self.assertIn("note: new since the last mail", body)
+        self.assertIn("CVE-2026-8888", body)
+        self.host.vulns[new] = []
+        self.host.images["postgres"] = (image_id(78), "postgres:3@sha256:" + "c" * 64)
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects()[-1], "GMshield images.vulnerable.cleared: postgres")
+
+    def test_no_scan_while_a_disk_is_full_and_no_failure_counted(self):
+        self.settled()
+        self.rescan_on()
+        self.host.disks["/"] = 90
+        self.host.calls.clear()
+        lines = self.once()
+        self.assertEqual([l["part"] for l in lines if l["event"] == "images.scan_deferred"], ["gmshield-backend"])
+        self.assertEqual([c for c in self.host.calls if c[:2] == ["docker", "save"]], [])
+        self.assertNotIn("images.vulnerable", lines[-1].get("unknown", []))
+        self.host.disks["/"] = 40
+        self.later(5)
+        lines = self.once()
+        self.assertEqual([l["part"] for l in lines if l["event"] == "images.scanned"], ["gmshield-backend"])
+
+    def test_without_a_trivy_pin_existing_results_are_not_judged_and_nothing_clears(self):
+        self.settled()
+        self.rescan_on()
+        self.opened("qdrant")
+        del self.s.images["trivy"]
+        for _ in range(3):
+            self.later(5)
+            lines = self.once()
+            self.assertIn("images.vulnerable", lines[-1]["unknown"])
+        self.assertEqual(self.subjects(), ["GMshield images.vulnerable: qdrant"])
+
+    def test_the_degraded_boot_report_names_an_image_problem_and_the_next_run_mails_its_findings(self):
+        self.settled()
+        self.rescan_on()
+        self.host.vulns[self.host.images["redis"][0]] = [vuln("CVE-2026-1111", "openssl", "3.5.4", "3.5.5"),
+                                                         vuln("CVE-2026-2222", "musl", "1.2.5", "1.2.6")]
+        self.until_rescanned()                               # found, not open yet: the boot comes first
+        FakeSMTP.sent = []
+        self.boot("boot-2", uptime=BOOT_WAIT_PAST)
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield server.started_degraded: roberto-server"])
+        self.assertNotIn("CVE-2026", FakeSMTP.sent[0][1].get_content())
+        self.later(5)
+        self.once()
+        self.assertEqual(self.subjects()[1:], ["GMshield images.vulnerable: redis"])
+        body = FakeSMTP.sent[1][1].get_content()
+        self.assertIn("note: new since the last mail", body)
+        self.assertIn("CVE-2026-1111", body)
+        self.assertIn("CVE-2026-2222", body)
+        self.later(5)
+        self.once()
+        self.assertEqual(len(FakeSMTP.sent), 2)              # told now: no third mail
+
+    def test_images_unjudged_gets_the_daily_reminder(self):
+        self.settled()
+        self.rescan_on()
+        self.host.trivy_rc = 1
+        for _ in range(monitor.UNJUDGED_RUNS + 1):
+            self.later(5)
+            self.once()
+        self.assertEqual(self.subjects(), ["GMshield images.vulnerable: unjudged"])
+        self.later(24 * 60)
+        self.once()
+        self.assertEqual(self.subjects(), ["GMshield images.vulnerable: unjudged"] * 2)
+        self.assertIn("note: still open", FakeSMTP.sent[1][1].get_content())
+
+    def test_a_rescan_state_of_unexpected_shape_is_reset(self):
+        self.settled()
+        self.rescan_on()
+        path = self.home / "state" / "monitor" / "state.json"
+        for bad in ("text", {"pass": []}, {"images": {"redis": "x"}}, {"pass": {"images": None}},
+                    {"images": {"redis": {"id": "x", "findings": [{"id": 1}]}}}, {"queue": "redis"}):
+            with self.subTest(bad=bad):
+                state = json.loads(path.read_text())
+                state["rescan"] = bad
+                path.write_text(json.dumps(state))
+                self.later(5)
+                lines = self.once()
+                self.assertIn("images.state_reset", [l["event"] for l in lines])
+                self.assertFalse([l for l in lines if l["event"] == "monitor.failed"])
+                self.assertIsInstance(json.loads(path.read_text())["rescan"], dict)
+
+    def test_trivy_findings_are_the_fixable_critical_and_high_ones_in_plain_characters(self):
+        report = {"Results": [
+            {"Vulnerabilities": [vuln("CVE-2026-1", "a", "1", "2", "HIGH"), vuln("CVE-2026-2", "b", "1", "", "CRITICAL"),
+                                 vuln("CVE-2026-3", "c", "1", "2", "LOW"), vuln("GHSA-xxxx-yyyy", "d e", "1", "2, 3",
+                                                                                 "CRITICAL")]},
+            {"Vulnerabilities": None}, {}]}
+        self.assertEqual(monitor.trivy_findings(report), [
+            {"id": "GHSA-xxxx-yyyy", "pkg": "unknown", "installed": "1", "fixed": "2,3", "severity": "CRITICAL"},
+            {"id": "CVE-2026-1", "pkg": "a", "installed": "1", "fixed": "2", "severity": "HIGH"}])
+        self.assertEqual(monitor.trivy_findings({}), [])
 
 
 def backups_option(cmd: list[str], flag: str) -> list[str]:

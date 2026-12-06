@@ -81,10 +81,15 @@ class InstallMonitorTest(unittest.TestCase):
         containers = monitor.INSPECT_TIMEOUT + 2 * (monitor.PROBE_TIMEOUT + monitor.PROBE_RM_TIMEOUT)
         longest = max(containers, monitor.MAX_CERTS * monitor.OPENSSL_TIMEOUT, monitor.LOGS_TIMEOUT)
         self.assertLess(monitor.CHECKS_BUDGET + longest, monitor.HARD_LIMIT)
-        # The log is the last check: started at the budget and read to its limit, the mails of what it found
-        # (the at-once events) still go in that run.
-        self.assertEqual(monitor.CODES[-1], "security.events")
+        # The log is the last check with no start limit of its own: started at the budget and read to its limit, the
+        # mails of what it found (the at-once events) still go in that run. After it come the reboot flag (a file
+        # read) and the rescan: its docker inspect, and an image scan only when the run is RESCAN_START_BY seconds old
+        # at most, so that a save and a scan both timing out still end before the mails' budget.
+        self.assertEqual(monitor.CODES[-3:], ("security.events", "reboot.required", "images.vulnerable"))
         self.assertLess(monitor.CHECKS_BUDGET + monitor.LOGS_TIMEOUT, monitor.MAIL_BUDGET)
+        self.assertLess(monitor.CHECKS_BUDGET + monitor.INSPECT_TIMEOUT, monitor.MAIL_BUDGET)
+        self.assertLess(monitor.RESCAN_START_BY + monitor.SAVE_TIMEOUT + monitor.TRIVY_TIMEOUT
+                        + monitor.PROBE_RM_TIMEOUT, monitor.MAIL_BUDGET)
 
     def test_it_pulls_the_pinned_zap_image_when_missing_and_is_quiet_about_present_secrets(self):
         secrets = self.root / "home/roberto/gmshield-ci/secrets"

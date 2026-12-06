@@ -15,6 +15,7 @@ SCRIPT = REPO / "deploy" / "certs.sh"
 SERVERS = ("postgres", "redis", "qdrant")
 APPS = ("backend",)                 # a leaf named gmshield-<app>, its key readable by the container's user
 CLIENTS = ("worker", "frontend")
+STDIN_OK = {"GMSHIELD_CERTS_PASTE_FROM_STDIN": "1"}   # the tests' paste comes from a pipe, not a terminal
 
 
 def openssl(*args: str) -> subprocess.CompletedProcess:
@@ -247,8 +248,159 @@ class CertsTest(unittest.TestCase):
         self.assertIn("half an authority", res.stderr)
 
     def test_usage(self):
-        for args in ([], ["renew"], ["issue", "--now"], ["check", "x"], ["pending", "--renew"]):
+        for args in ([], ["renew"], ["issue", "--now"], ["check", "x"], ["pending", "--renew"],
+                     ["authority-off", "x"], ["authority-on", "--renew"]):
             self.assertEqual(self.run_script(*args).returncode, 2, args)
+
+    # ---------------------------------------------------------------- the key off the server (security report F10)
+
+    def paste(self, command: str, text: str, tty_only: bool = False):
+        """`authority-off` or `authority-on` with `text` pasted on standard input; nothing of it may be printed."""
+        env = {**os.environ, "GMSHIELD_HOME": str(self.home), "LC_ALL": "C", **({} if tty_only else STDIN_OK)}
+        res = subprocess.run(["bash", str(SCRIPT), command], input=text, capture_output=True, text=True, env=env,
+                             timeout=60)
+        for line in text.splitlines():
+            if line.strip() and "-----" not in line:
+                self.assertNotIn(line.strip(), res.stdout + res.stderr)
+        return res
+
+    def other_key(self) -> str:
+        res = openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout
+
+    def key_away(self) -> str:
+        """Issues everything, then takes the key off with the right paste; answers the stored copy."""
+        self.issue()
+        stored = (self.ca / "ca.key").read_text()
+        res = self.paste("authority-off", stored)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        return stored
+
+    def test_authority_off_with_the_stored_copy_removes_the_key_and_says_renewals_need_it_back(self):
+        self.issue()
+        stored = (self.ca / "ca.key").read_text()
+        crt = (self.ca / "ca.crt").read_bytes()
+        res = self.paste("authority-off", stored.replace("\n", "\r\n"))   # a copy with CRLF line ends: the same key
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse((self.ca / "ca.key").exists())
+        self.assertEqual((self.ca / "ca.crt").read_bytes(), crt)
+        self.assertIn("removed", res.stdout)
+        self.assertIn("authority-on", res.stdout)
+        self.assertNotIn("PRIVATE KEY", res.stdout + res.stderr)
+        again = self.paste("authority-off", "")
+        self.assertEqual(again.returncode, 0)
+        self.assertIn("already done", again.stdout)
+
+    def test_authority_off_refuses_another_key_or_part_of_it_and_keeps_the_key(self):
+        self.issue()
+        stored = (self.ca / "ca.key").read_text()
+        lines = stored.splitlines()
+        for name, paste in (("another key", self.other_key()),
+                            ("a line missing", "\n".join(lines[:1] + lines[2:]) + "\n"),
+                            ("nothing", ""), ("text", "not a key\n")):
+            with self.subTest(name):
+                before = self.tree()
+                res = self.paste("authority-off", paste)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("the key stays on the server", res.stderr)
+                self.assertEqual(self.tree(), before)
+                self.assertEqual((self.ca / "ca.key").read_text(), stored)
+
+    def test_a_renewal_or_a_missing_leaf_without_the_key_writes_nothing_and_names_authority_on(self):
+        self.key_away()
+        (self.certs / "redis" / "tls.key").unlink()
+        for args in (("issue", "--renew"), ("issue",)):
+            with self.subTest(args):
+                before = self.tree()
+                res = self.run_script(*args)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("authority-on", res.stderr)
+                self.assertEqual(res.stdout, "")                     # stopped before its first step
+                self.assertEqual(self.tree(), before)
+                self.assertFalse((self.ca / "ca.key").exists())  # never a new authority
+        lines = self.pending(1)
+        self.assertIn(f"would issue the redis certificate: {self.certs}/redis/tls.crt and tls.key", lines)
+        self.assertIn("authority-on", lines[-1])
+
+    def test_with_the_key_away_and_nothing_to_sign_issue_pending_and_check_work_as_before(self):
+        self.key_away()
+        before = self.digests()
+        res = self.issue()
+        self.assertEqual(res.stdout.count("already done"), 1 + len(SERVERS) + len(APPS) + len(CLIENTS))
+        self.assertNotIn("issued", res.stdout)
+        self.assertEqual(self.digests(), before)
+        self.assertEqual(self.pending(0), ["nothing is pending: issue would change nothing"])
+        res = self.run_script("check")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("ok: 5 certificates", res.stdout)
+        # a client's ca.crt needs no signature: written again with the key away
+        (self.certs / "worker" / "ca.crt").unlink()
+        self.issue()
+        self.assertEqual((self.certs / "worker" / "ca.crt").read_bytes(), (self.ca / "ca.crt").read_bytes())
+
+    def test_authority_off_refuses_a_paste_that_is_not_from_a_terminal(self):
+        self.issue()
+        before = self.tree()
+        res = self.paste("authority-off", (self.ca / "ca.key").read_text(), tty_only=True)   # `< ca.key` proves nothing
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("from a terminal only", res.stderr)
+        self.assertEqual(self.tree(), before)
+
+    def test_a_paste_without_its_end_line_is_refused_and_the_prompt_says_ctrl_d(self):
+        self.issue()
+        stored = (self.ca / "ca.key").read_text()
+        lines = stored.splitlines()
+        for command in ("authority-off", "authority-on"):
+            with self.subTest(command):
+                if command == "authority-on":
+                    self.paste("authority-off", stored)
+                before = self.tree()
+                res = self.paste(command, "\n".join(lines[:-1]) + "\n")     # everything but the END line
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("Ctrl-D", res.stderr)
+                self.assertEqual(self.tree(), before)
+
+    def test_authority_on_puts_the_key_back_mode_600_and_a_renewal_then_works(self):
+        stored = self.key_away()
+        res = self.paste("authority-on", stored)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.ca / "ca.key").read_text(), stored)
+        self.assertEqual(self.mode(self.ca / "ca.key"), 0o600)
+        self.assertEqual(self.mode(self.ca), 0o700)
+        self.assertIn("authority-off", res.stdout)
+        self.issue("--renew")
+        res = openssl("verify", "-CAfile", str(self.ca / "ca.crt"), str(self.certs / "redis" / "tls.crt"))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        again = self.paste("authority-on", "")
+        self.assertEqual(again.returncode, 0)
+        self.assertIn("already done", again.stdout)
+
+    def test_authority_on_refuses_a_key_that_is_not_ca_crt_s_and_writes_nothing(self):
+        self.key_away()
+        for name, paste in (("another key", self.other_key()), ("text", "not a key\n"), ("nothing", "")):
+            with self.subTest(name):
+                before = self.tree()
+                res = self.paste("authority-on", paste)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("nothing was written", res.stderr)
+                self.assertEqual(self.tree(), before)
+
+    def test_authority_off_and_on_refuse_without_an_authority(self):
+        res = self.paste("authority-off", self.other_key())
+        self.assertEqual(res.returncode, 1)
+        res = self.paste("authority-on", self.other_key())
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse(self.home.exists())
+
+    def test_a_ca_crt_that_is_no_certificate_without_a_key_is_still_half_an_authority(self):
+        self.ca.mkdir(parents=True)
+        (self.ca / "ca.crt").write_text("left over\n")
+        for args in (("issue",), ("pending",)):
+            res = self.run_script(*args)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("half an authority", res.stderr)
+        self.assertFalse((self.ca / "ca.key").exists())
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@
 #   bash tests/stack_check.sh             every row
 #   bash tests/stack_check.sh replaced    only the rows of replaced credentials (security report F5), in seconds:
 #                                         the step between `stack.sh up` and `redeploy` of a rotation
+#   bash tests/stack_check.sh left        only the rows of secrets left behind (security report F10): the
+#                                         authority's key and old copies of the env files, in a second
 # Each check prints PASS, FAIL or SKIP; the exit status is 1 when any check fails. Nothing secret is
 # printed or put on a command line: passwords reach the check containers through the environment.
 # Side effects: the backend's consumer group `workers` exists on both work streams afterwards (the backend
@@ -20,6 +22,9 @@
 # the comparison with the drop-in sshd was reloaded with is another where /var/lib/gmshield is closed. Two
 # of them crash a throwaway process on purpose, one on the server and one in a container, to see that no
 # core file and no report is written.
+# The rows of security report F10 fail while the authority's key (~/gmshield-ci/ca/ca.key) or a temporary copy of
+# it is on the server, while an old copy (*.bak, *.old, *.orig, *.save, *~) is in ~/gmshield-ci/secrets or ~/stack,
+# or when one of those folders cannot be read. With the key away every certificate row passes as before.
 #
 # tests/stack_trial.sh runs it against a throwaway copy of the stack with these overrides:
 #   STACK_CHECK_PREFIX  container-name prefix (default none)    STACK_CHECK_NETS  network prefix (default gmshield-)
@@ -29,8 +34,8 @@
 set -uo pipefail
 umask 077
 ONLY=${1:-}
-if [ $# -gt 1 ] || { [ -n "$ONLY" ] && [ "$ONLY" != replaced ]; }; then
-  echo "Usage: $0 [replaced]" >&2; exit 2
+if [ $# -gt 1 ] || { [ -n "$ONLY" ] && [ "$ONLY" != replaced ] && [ "$ONLY" != left ]; }; then
+  echo "Usage: $0 [replaced|left]" >&2; exit 2
 fi
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -106,6 +111,41 @@ Q_KEY=$(value "$STACK/.env" QDRANT_API_KEY)
 SUPER=$(value "$STACK/.env" POSTGRES_PASSWORD)
 
 finish() { echo; echo "$PASSES passed, $FAILS failed, $SKIPS skipped"; [ "$FAILS" = 0 ]; }
+
+# The private authority's key is needed once a year, to renew the leaves: between renewals it lives in Dalton's
+# password manager only (deploy/certs.sh authority-off, authority-on). Old copies of an env file keep a second copy
+# of the vault keys and of replaced keys: compared with the live file, then deleted (README, "Secrets left behind").
+# Names only. Every certificate row passes with the key away: `certs.sh issue` reruns with ca.crt alone.
+left_behind() {
+  local found dir depth
+  section "No secret left behind (security report F10)"
+  # names <folder> <find tests...>: the names found, one line, space separated (never through xargs, which a quote
+  # in a name would stop); exit 1 when the folder cannot be read whole.
+  names() { local d=$1 out; shift; [ -d "$d" ] && [ -r "$d" ] && [ -x "$d" ] || return 1
+            out=$(find "$d" "$@" -printf '%P\n' 2>/dev/null) || return 1
+            LC_ALL=C sort <<<"$out" | paste -sd ' '; }
+  if [ ! -d "$CI_HOME/ca" ] || [ ! -r "$CI_HOME/ca" ] || [ ! -x "$CI_HOME/ca" ]; then
+    fail "the authority's folder $CI_HOME/ca is missing or cannot be read"
+  elif [ -e "$CI_HOME/ca/ca.key" ]; then
+    fail "the authority's key is on the server ($CI_HOME/ca/ca.key): once its copy is stored, bash $REPO/deploy/certs.sh authority-off"
+  elif [ -s "$CI_HOME/ca/ca.crt" ]; then pass "the authority's key is off the server (ca.crt stays)"
+  else fail "there is no authority: $CI_HOME/ca/ca.crt is missing"; fi
+  if ! found=$(names "$CI_HOME/ca" -name '.ca.key.*'); then
+    fail "cannot read $CI_HOME/ca for copies of the authority's key"
+  elif [ -n "$found" ]; then
+    fail "a copy of the authority's key that certs.sh authority-on left behind is in $CI_HOME/ca: $found (delete it)"
+  else pass "no copy of the authority's key beside it in $CI_HOME/ca"; fi
+  # ~/gmshield-ci/secrets whole; ~/stack at its top only (its env file and account list: no data of a service).
+  for dir in "$CI_HOME/secrets" "$STACK"; do
+    depth=(); [ "$dir" = "$STACK" ] && depth=(-maxdepth 1)
+    if ! found=$(names "$dir" "${depth[@]}" \( -name '*.bak' -o -name '*.old' -o -name '*.orig' -o -name '*.save' -o -name '*~' \)); then
+      fail "cannot read $dir for old copies of its files"
+    elif [ -n "$found" ]; then
+      fail "old copies in $dir: $found (compare each with its live file, then delete it: README, \"Secrets left behind\")"
+    else pass "no old copy (*.bak, *.old, *.orig, *.save, *~) in $dir"; fi
+  done
+}
+if [ "$ONLY" = left ]; then left_behind; finish; exit $?; fi
 
 section "Replaced credentials (security report F5): what each app's container holds, and what the files hold"
 # A container keeps the env file it was created with. After `deploy/data-credentials.sh rotate <name>` an app's
@@ -350,6 +390,8 @@ print('\n'.join(stages.cert_warnings(N(home=Path('$H'), certs_dir=Path('$H/certs
 grep -q "redis/tls.crt expires" <<<"$out" && pass "the deploy stage carries the same warning" || fail "the deploy stage warning ($out)"
 out=$(GMSHIELD_HOME=$CI_HOME bash "$REPO/deploy/certs.sh" check 2>&1)
 grep -q WARNING <<<"$out" && fail "the live certificates: $out" || pass "the live certificates: $out"
+
+left_behind
 
 section "Rerun scripts: kept, reported already done"
 sums() { find "$CI_HOME/ca" "$CI_HOME/certs" "$CI_HOME/secrets" "$STACK/.env" "$STACK/redis-users.acl" -type f -print0 2>/dev/null |
