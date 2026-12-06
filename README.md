@@ -179,6 +179,41 @@ container is renamed back and started exactly as it was (its own image, networks
 settings, not rebuilt from the new contract). The previous container is removed once the
 post-deploy DAST passes (or fails while `rollback_on_fail` is off). Named volumes are never removed by a deploy.
 
+**Redeploy (security report F5).** A container keeps the settings it was created with, so a changed
+`~/gmshield-ci/secrets/<service>.env` or certificates folder reaches an app only when its container is
+created again. `python3 -m gmshield_ci redeploy <repo>` does that without a release: it reads the commit
+from the running container's `gmshield.sha` label (not the head of `main`), takes that commit's contract
+from the mirror (GitHub is asked only if the mirror lacks the commit), and runs the deploy stage alone with
+the image the container already runs. Nothing is built, scanned, pushed or tagged, and no release is made;
+the checks before anything changes, the previous container kept aside, the health check and the rollback are
+the ones above, and the previous container is removed once the new one is healthy. The container gets its
+whole env file as it is now and the options the pipeline gives a container today (the process limit and the
+log allowance, for one deployed before those). It runs under the pipeline's lock: during a run it says "try
+again" and exits 1 (the lock does not wait, and the poller takes it every minute: pause CI first, as
+"Replacing secrets" does). It refuses, changing nothing, when the app has no production container released by
+the pipeline or when its image is no longer on the server. The container is looked for as
+`gmshield-<repository name without its prefix>`, the name a contract gives unless it sets `[service].name`:
+the contract cannot be read before the commit is known, and the commit is on the container, so an app whose
+contract sets another name is refused (none does).
+
+A redeploy that was interrupted after it set the container aside (a dropped SSH session is enough) leaves
+`gmshield-<service>-previous`, stopped, and no `gmshield-<service>` or one that never passed its health check:
+the app is down. Run the same redeploy again. It takes the release from the label of the container left aside,
+which stays the version to return to (the deploy stage's rule), removes a current container of the same release
+as never verified, and goes on. It refuses only when the two containers are of different releases, which is a
+release that was interrupted: run `main` first (`python3 -m gmshield_ci run <repo> main`).
+
+Every run ends with one line on production. Healthy: the container was created again; if
+`gmshield-<service>-previous` could not be removed, a line says to remove it by hand, because the next deploy
+would take it, with its old settings, for the last good version. Unhealthy: the new container is removed and the
+previous one comes back as it was, with the env file it was created with, and the command exits 1. A rollback
+that fails says `ROLLBACK FAILED` and prints the command that fits what Docker still has (the rename and the
+start, or the start alone). A run that stops before the deploy stage (the release's files or contract could not
+be read) says that production is unchanged, and one that crashes says to look at `docker ps -a`. The outcome is
+recorded with the runs of `main`, in `artifacts/<repo>/main/<run-id>/` (`summary.md` headed `REDEPLOY`,
+`deploy.log`) and as a line of `history.jsonl` with `"mode": "redeploy"`; `latest`, `state.json`, the
+dashboard's result of the branch and the GitHub status stay those of the last run of the code.
+
 **Test mode.** The pipeline alone sets `GMSHIELD_MODE=test`, in the staging copy, its companions and
 the integration tests; a contract that names `GMSHIELD_MODE` in any env table is refused. The
 throwaway services use fixed credentials that match GMshield-backend's `application-test-mode.yaml`:
@@ -232,6 +267,8 @@ Detailed reports are in each run's folder under `~/gmshield-ci/artifacts/`.
 | Dashboard, one frame | `python3 -m gmshield_ci dashboard --once` |
 | Is the server ready? | `python3 -m gmshield_ci selftest` |
 | Re-run a branch by hand | `python3 -m gmshield_ci run backend develop` |
+| Create an app's container again: same image, its env file as it is now ("Replacing secrets") | `python3 -m gmshield_ci redeploy backend` |
+| Replace a credential ("Replacing secrets") | `bash deploy/data-credentials.sh rotate <name>` |
 | Apply `gates.toml` changes to SonarQube | `python3 -m gmshield_ci sonar-setup` |
 | Follow the poller | `journalctl -u gmshield-ci -f` |
 | Pause / resume CI | `touch ~/gmshield-ci/PAUSED` / `rm ~/gmshield-ci/PAUSED` |
@@ -1087,7 +1124,8 @@ hashes). Postgres: role `gmshield_backend` owns database `gmshield`, over `hosts
 the superuser `rpg` logs in only on the container's socket (`docker exec -u postgres postgres psql -U
 rpg`). Redis: TLS only, `default` off; `backend` on `gmshield:*`; `worker` limited to `AUTH HELLO PING
 XREADGROUP XACK XAUTOCLAIM XCLAIM XPENDING` on the two work streams (the backend creates the group
-`workers`); `probe` (the health check) to `PING`. Qdrant: one API key, held by the worker.
+`workers`); `probe` (the health check) to `PING`. Qdrant: one API key, held by the worker. A plain run never
+replaces a value; `rotate <name>` replaces one credential ("Replacing secrets", below).
 
 **Certificates.** `bash deploy/certs.sh issue` creates the private authority in `~/gmshield-ci/ca/`
 (mode 700, mounted nowhere) and a 365-day leaf for `postgres`, `redis` and `qdrant` in
@@ -1161,13 +1199,22 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
    this boot's command line. The reboot is yours to schedule; afterwards that row passes.
 9. `bash tests/stack_check.sh`: every row of the story's I/O matrix against the live stack
    (`tests/stack_trial.sh [backend image]` runs the same checks against a throwaway copy of the stack,
-   then `tests/qdrant_owner_trial.sh`: Qdrant on a volume the previous setup wrote, and back). Two kinds of
+   then `tests/qdrant_owner_trial.sh`: Qdrant on a volume the previous setup wrote, and back). Three kinds of
    row keep the check honest about the server:
    - *The apps' health.* The backend's and the frontend's health addresses must answer from inside their
      networks (`gmshield-app`, `gmshield-edge`; the names and addresses are the monitor's, `HEALTH` in
      `gmshield_ci/monitor.py`): every other row can pass while an app is down. An app that is not deployed
      is a SKIP, and against a trial copy, which has nothing to do with production's apps, the rows are one
      SKIP.
+   - *Replaced credentials (security report F5).* For each app, the value its container was created with
+     (`docker inspect`, never printed) against the value in its env file, for the two service credentials and
+     the Postgres, Redis and Qdrant ones. Equal, the service must accept it. Different, the app still holds a
+     replaced value: the service must refuse that one and accept the file's (two PASS rows), and the container
+     is a FAIL row with the `redeploy` command. A service that does not answer is a FAIL of its own, never a
+     "refused". A NOTE names each line of the env file that the container was not created with (a value
+     replaced or added since, the credential just rotated included): what a redeploy would give it besides.
+     Only that is compared: not a key removed from the file, the certificates or the container's options.
+     `bash tests/stack_check.sh replaced` runs these rows alone, in seconds.
    - *Reruns.* The check reruns `certs.sh issue` only when `certs.sh pending` reports nothing. Otherwise the
      row fails, lists what is pending and names the command (`bash deploy/certs.sh issue`), and nothing is
      issued: a check does not change the server. `data-credentials.sh` is still rerun for real: it
@@ -1178,6 +1225,168 @@ The apps publish no host port. To reach one by hand, use its address on `gmshiel
 (`curl http://$(docker inspect -f '{{(index .NetworkSettings.Networks "gmshield-app").IPAddress}}'
 gmshield-backend):8080/actuator/health`), or from the workstation forward to that address
 (`ssh -N -L 8080:<that address>:8080 roberto-server`; the frontend likewise on port 3000).
+
+## Replacing secrets (security report F5)
+
+Part A: the credentials `deploy/data-credentials.sh` writes. Two commands replace one, with no hand edit and
+no release. On roberto-server they are for Dalton to run (an AI session never rotates or redeploys there),
+as roberto (never with sudo: the script refuses root, whose files would be closed to roberto), with the full
+paths below.
+
+- `bash ~/gmshield-ci/runner/deploy/data-credentials.sh rotate <name>` writes one new random value into
+  every file that holds the credential, and the Redis account list with it, then prints the commands that
+  follow. It never prints a value and never puts one on a command line. Each file is written whole beside
+  itself, flushed to the disk and renamed over the original, so no file is ever half written. One run at a
+  time: a second run, plain or `rotate`, stops with "another run of this script is in progress". Until the
+  next commands have run, the data service and the running containers keep the old value, and everything
+  still works. One exception: after `rotate redis-backend`, `redis-worker` or `redis-probe` the new account
+  list is already in `~/stack/redis-users.acl`, and Redis loads it whenever it starts. Run the next commands at
+  once: a Redis restart in between (a reboot, `ai-healthcheck`) would refuse the app before its redeploy.
+- `python3 -m gmshield_ci redeploy <repo>`, in `~/gmshield-ci/runner`, creates an app's container again
+  from the image it runs, with its env file as it is now ("Deploy and rollback", above).
+
+**What leaked, what to rotate.** By the file that was exposed:
+
+| Exposed | Rotate | Not replaced here |
+|---|---|---|
+| `~/gmshield-ci/secrets/backend.env` | `db-password`, `redis-backend`, `frontend-credential`, `worker-credential` | The vault's master and index keys (security report F6: what they protect would be lost); the Google client secret and the Gmail app password (part B, at the provider) |
+| `~/gmshield-ci/secrets/worker.env` | `redis-worker`, `qdrant-key`, `worker-credential` | The model provider's key (part B, at the provider) |
+| `~/gmshield-ci/secrets/frontend.env` | `frontend-credential` | |
+| `~/stack/.env` | `redis-probe`, `qdrant-key` | The Postgres superuser's password: it has no network login |
+| `~/stack/redis-users.acl` | `redis-backend`, `redis-worker`, `redis-probe` | The file holds SHA-256 hashes of 32 random bytes, not the passwords; rotate when the folder was exposed, not for the hashes alone |
+| `~/gmshield-ci/secrets/backup.env`, `~/stack/cloudflared.token`, `~/gmshield-ci/ca/ca.key` | | Part B |
+
+**Pause CI first.** `redeploy` takes the pipeline's lock without waiting, and the poller takes it every minute:
+a run of `develop` that starts between two steps makes the next redeploy answer "try again" while the app is
+refused, for as long as that run lasts. So every procedure below starts with `touch ~/gmshield-ci/PAUSED`,
+then waits until `systemctl is-active gmshield-ci` answers `inactive` (it answers `activating` while a poll or
+its run goes on), and ends with `rm ~/gmshield-ci/PAUSED`. `PAUSED` only keeps systemd from starting the
+poller (`ConditionPathExists` of `gmshield-ci.service`, `deploy/install-server.sh`): `redeploy`, `stack.sh up`
+and `stack_check.sh` never look at it and work while it is there.
+
+**Before a rotation.** `bash ~/gmshield-ci/runner/tests/stack_check.sh replaced` must show no FAIL. On the
+server it asks the real backend, Postgres, Redis and Qdrant with the values in use, so its PASS rows there
+are the proof that the check reaches each of them and reads their answers (the backend's two paths and their
+200 and 401 included). A NOTE row names each line of an env file that its container was not created with: a
+redeploy gives the container its whole env file, so settle anything that waits for a release first (the
+backend's address moved to HTTPS while the released frontend or worker cannot use it yet, for instance), or
+that redeploy fails its health check. Only the files' lines are compared, not the certificates or the
+container's options.
+
+**The order** is always: the side that checks the credential first, then the app that sends it. For a data
+credential, `stack.sh up` (Postgres gets the role's new password, Redis its new account list, Qdrant its new
+key) and then the app's redeploy; for a service credential, the backend's redeploy and then its caller's.
+Between the two the app that still holds the old value is refused: that is the outage, and it cannot be
+avoided while the backend and the data services accept one value at a time (accepting two is an app change
+for later). Run the commands one after the other, without a pause.
+
+**One credential.** After `touch ~/gmshield-ci/PAUSED`, and with `rm ~/gmshield-ci/PAUSED` at the end (the
+rotation prints both as its first and last step):
+
+| `rotate <name>` | Replaced in | Then, in order | What is down meanwhile |
+|---|---|---|---|
+| `frontend-credential` | `backend.env`, `frontend.env` | `redeploy backend`, `redeploy frontend` | The site is down: the backend restarts, then refuses the frontend until it is created again |
+| `worker-credential` | `backend.env`, `worker.env` | `redeploy backend`, `redeploy worker` | The site is down while the backend restarts; then questions and ingestion fail until the worker is back: the backend refuses its calls |
+| `db-password` | `backend.env` | `stack.sh up`, `redeploy backend` | `up` replaces no container: it sets the role's password. From then Postgres refuses every new connection of the running backend (the ones it holds keep working), so more and more requests fail; then the site is down while the backend is created again |
+| `redis-backend` | `backend.env`, `redis-users.acl` | `stack.sh up`, `redeploy backend` | The site is down: `up` creates Redis again and restarts the backend, which Redis refuses until it is created again |
+| `redis-worker` | `worker.env`, `redis-users.acl` | `stack.sh up`, `redeploy worker` | The site is down while `up` restarts the backend (Redis is created again); then questions and ingestion wait until the worker is back: Redis refuses it |
+| `redis-probe` | `~/stack/.env`, `redis-users.acl` | `stack.sh up` | The site is down while `up` restarts the backend (Redis is created again). No app holds this one: Redis's own health check does |
+| `qdrant-key` | `~/stack/.env`, `worker.env` | `stack.sh up`, `redeploy worker` | The site is down while `up` restarts the backend (Qdrant is created again); then indexing and search fail until the worker is back: Qdrant refuses it |
+
+**Several at once** (a leaked `backend.env`, or everything). The block each rotation prints after `NEXT` is
+for that rotation alone: for several, run every rotation first and ignore those blocks, then one `up` and
+each app once:
+
+1. `touch ~/gmshield-ci/PAUSED`, and wait until `systemctl is-active gmshield-ci` answers `inactive`.
+2. `bash ~/gmshield-ci/runner/deploy/data-credentials.sh rotate <name>`, once for each name. Nothing is down yet.
+3. `bash ~/gmshield-ci/runner/deploy/stack.sh up`, when any of them is a data credential. The outage starts here.
+4. In `~/gmshield-ci/runner`: `python3 -m gmshield_ci redeploy backend`, then `python3 -m gmshield_ci redeploy
+   worker`, then `python3 -m gmshield_ci redeploy frontend`, leaving out an app none of the rotations touch (the
+   table above). The backend always goes first. The site is back with the frontend, and questions with the worker.
+5. `bash ~/gmshield-ci/runner/tests/stack_check.sh`: no FAIL.
+6. `rm ~/gmshield-ci/PAUSED`.
+
+The site is down from step 3 to the end of step 4: one `up` and three redeploys, about a minute and a half to
+two and a half minutes by the times below, plus the time between the commands. `tests/stack_trial.sh` runs this
+sequence with all seven names.
+
+**For how long.** No rotation has run on the server yet, so these are the parts' own times, not a measured
+outage. A redeploy is the deploy stage of a release: in the releases of 2026-11-20 and 2026-11-23 it took
+22 to 25 s for the backend, 3 to 5 s for the frontend and 25 to 31 s for the worker (which is watched for
+20 s before it counts as healthy). `stack.sh up` with a service to create again waits for it to be healthy
+and then restarts the backend: on the workstation's trial (2026-12-05), with Redis and Qdrant both created
+again, an empty Qdrant and no backend to restart, it took 8 s (7 s after `redis-worker` alone, Redis created
+again once; 2 s after `db-password` alone, no container replaced); a Qdrant with a real collection takes longer
+to load, and the backend's restart comes on top. With `redis-probe` among the rotations, `up` creates Redis
+again twice, one right after the other: Compose does for the changed `~/stack/.env`, then `up` itself for the
+changed account list (seen in the trial; a few seconds more, nothing to do about it by hand). So, as an
+estimate: half a minute to a minute for a service credential and one to two minutes for a data credential,
+plus the time between the commands. The optional check in the middle took 5 to 7 s on the workstation.
+
+**The check: the old value refused, the new one accepted.** `tests/stack_check.sh` reads what each app's
+container still holds and what the files hold, and asks the service with both (the values reach the probes
+through the environment, and curl reads its header on standard input: never a command line):
+
+1. Optional, between the two commands (`bash ~/gmshield-ci/runner/tests/stack_check.sh replaced`): for the
+   value just replaced, `PASS <service> refuses the replaced <KEY> that gmshield-<app> still holds` and
+   `PASS <service> accepts the new <KEY> of <app>.env`, and one FAIL, `gmshield-<app> still holds a replaced
+   <KEY>`, with the redeploy command. The service is `the backend` for the two service credentials (asked at
+   `/api/v1/version` and `/internal/v1/version`), otherwise `postgres`, `redis` or `qdrant`. After the last
+   command the old value is in no container and in no file, so this is the only moment it can be tried. Run
+   before the first command instead, it fails with `<service> still accepts the replaced <KEY>` and names
+   that command.
+2. After the last command, `bash ~/gmshield-ci/runner/tests/stack_check.sh`: no FAIL. The rows
+   `<service> accepts the <KEY> that gmshield-<app> and <app>.env hold`, the "Right client" rows (the files'
+   values against Postgres, Redis and Qdrant) and the apps' health rows are the proof that the new value
+   works; the frontend's health passes only when the backend accepts its credential.
+
+`redis-probe` has no app: `up` waits for Redis's health check, which signs in with the new value, and the
+old one is then held nowhere.
+
+**What was rehearsed, and what was not.** `tests/stack_trial.sh` runs on a throwaway copy of the stack, with
+stand-ins for the apps that keep their env file as a container does: `redis-worker` alone and `db-password`
+alone, each with its own `up` (the check before `up` fails with "still accepts", after it the old value is
+refused and the new one accepted), then all seven in the order of "Several at once", the probe's old password
+tried and refused, and no value in anything the commands print. The data credentials are tried against the
+real Postgres, Redis and Qdrant. The two service credentials are not tried against the real backend: a
+stand-in answers for it (`tests/fixtures/stack/credential_stand_in.py`, 200 with its own value and 401
+otherwise). What stands for the real one is the row above: on the server, `stack_check.sh replaced` before any
+rotation asks the real backend with the values in use. `tests/test_stack_check.py` runs the rows themselves
+against a stand-in for Docker (each answer a service can give, the one that gives none included). `redeploy`
+was tried against the workstation's Docker with a throwaway app, never against production.
+
+**When a step fails or stops.**
+
+- *A rotation that was interrupted.* Stopped before its first rename (Ctrl-C, a closed session), nothing
+  changed: run it again. From the first rename to the last it ignores those signals. Killed between two
+  renames (a kill -9, a power cut), or stopped by a rename that failed after another, two files differ: run
+  the same rotation again, which writes a newer value into all of them; a plain `data-credentials.sh` refuses
+  to guess and names the key and the rotation to run. For a Redis account, a plain run also finishes the
+  account list.
+- *`stack.sh up` or a redeploy that failed.* Run it again once its cause is fixed; the rotation needs no
+  rerun. Each `NEXT` line the rotation printed can be run again.
+- *A redeploy that was interrupted* (the session dropped while it ran). The app may be down, with its last
+  good container stopped as `gmshield-<app>-previous`. Run the same redeploy again: it goes on from that
+  container ("Deploy and rollback"). Running it inside `tmux` or `screen` avoids this.
+- *A redeploy that answers "try again".* A pipeline run holds the lock: CI was not paused, or a run was still
+  going. `touch ~/gmshield-ci/PAUSED`, wait for `systemctl is-active gmshield-ci` to answer `inactive`, and
+  run it again.
+- *A release in the middle.* Merge nothing into an app's `main` between a rotation and its last command: a
+  deploy would create the container with a value the other side does not have yet, fail its health check and
+  roll back. (`PAUSED` holds a release back as well.)
+- *A rollback is no way back.* After a failed redeploy the previous container is back with the env file it
+  was created with, the old values. If the data service or the backend already has the new one, that
+  container is refused and the app stays down until a redeploy passes. To return to a working state, go
+  forward: fix what failed and redeploy again.
+- *The monitor.* It runs every 5 minutes and mails `app.down` on the second failing run in a row, so a
+  rotation done in one go gives a line in its history at most. The backend logs each refused service
+  credential, the check in the middle included (`request.refused`, `service.unauthenticated`): three or more
+  within the hour give one `security.events:request.refused` mail, held for 24 hours. During a rotation of
+  `frontend-credential` or `worker-credential` that mail is this rotation's.
+
+**Not here.** The vault's master and index keys cannot be replaced yet (security report F6). The Postgres
+superuser's password is never replaced: it has no network login. The backup password, the providers'
+secrets (Azure, Google, Gmail), the tunnel token and the private authority are part B.
 
 ## Setup
 

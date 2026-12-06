@@ -339,12 +339,12 @@ def _section(branch: str, snap: Snapshot, repos: list[str], width: int, height: 
             lines.append([(" Latest release: none yet", "dim")])
         lines.append([])
 
-    lines.append([(f" {'When':<13}{'Repo':<{rw}}{'Mode':<6}{'Result':<9}{'Took':<7}{'Commit':<9}Subject", "bold")])
+    lines.append([(f" {'When':<13}{'Repo':<{rw}}{'Mode':<9}{'Result':<9}{'Took':<7}{'Commit':<9}Subject", "bold")])
     recent = [(repo, row) for repo, b, row in snap.recent if b == branch]
     for repo, row in recent[: max(0, height - len(lines))]:
         res = row["result"]
         lines.append([(f" {when(_parse_time(row.get('started')), now):<13}{_short(repo):<{rw}}"
-                       f"{row.get('mode', ''):<6}", None),
+                       f"{row.get('mode', ''):<9}", None),
                       (f"{res.upper():<9}", RESULT_COLOR.get(res)),
                       (f"{_dur(row.get('seconds')):<7}{row['sha'][:8]:<9}", None),
                       (row.get("subject", ""), "dim")])

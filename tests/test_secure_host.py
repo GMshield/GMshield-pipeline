@@ -346,6 +346,11 @@ class SecureHostTest(unittest.TestCase):
         self.assertIn("DONE", res.stdout)
         self.assertIn("The 512 MB reserved for the crash kernel return at the next reboot", res.stdout)
         self.assertIn("open a second one", res.stdout)
+        # The commands it names run from any folder (it is run from the home folder): this script's own paths.
+        self.assertIn(f"or sudo bash {SCRIPT} remove (everything apply changed). "
+                      f"Then: bash {REPO / 'tests' / 'stack_check.sh'}\n", res.stdout)
+        self.assertNotIn("bash deploy/", res.stdout)
+        self.assertNotIn("bash tests/", res.stdout)
         self.assertIn("In /var/crash", res.stdout)
         status = self.s.run("status")
         self.assertEqual(status.returncode, 0, status.stderr)

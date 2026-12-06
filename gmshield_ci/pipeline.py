@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import re
 import shutil
 import sys
 import threading
@@ -14,14 +15,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import e2e, github, gitops, housekeeping, leak, report, sonar, stages
-from .config import RUNNER_DIR, Contract, ContractError, Repo, Settings, load_contract
-from .dockerops import Docker, capture, cleanup_label, prune_images, sh
+from .config import RUNNER_DIR, Contract, ContractError, Repo, Settings, default_service, load_contract
+from .dockerops import Docker, capture, cleanup_label, inspect, prune_images, sh
 
 TITLES = {"sca": "SCA & SBOM (Trivy)", "iac": "IaC misconfiguration (Trivy)"}
 # The new version's unit tests, before the runner updates itself. On 2026-12-05 the suite passed 300 s on
 # roberto-server (4 CPUs) and the runner kept its old version; the slow modules now run their tests side by
 # side (tests/parallel.py) and take about half of this.
 SELF_TEST_SECONDS = 600
+REDEPLOY = "redeploy"     # Run.mode of `redeploy <repo>`: recorded with the runs of main, under this mode
+SHA_LABEL = '{{index .Config.Labels "gmshield.sha"}}'      # set on every production container (config.container_args)
+_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def now() -> datetime:
@@ -215,6 +219,45 @@ def main_flow(run: Run) -> None:
         stages.execute(run, "release", "Release", None, _release)
 
 
+def redeploy_flow(run: Run) -> None:
+    """`redeploy <repo>` (security report F5): the production container created again from the image it runs,
+    with the env file and the certificates as they are now. No build, no gate, no publish, no post-deploy scan,
+    no :prod tag and no release: only the deploy stage, with its health check and its rollback."""
+    stages.execute(run, "deploy", "Redeploy (prd, same image, env file as it is now)", None, stages.redeploy)
+    name, prev = run.prod_name, run.prod_name + stages.PREVIOUS_SUFFIX
+    if run.deployed:
+        stages.discard_previous(run)    # the new container stands; the one with the old settings goes
+        run.notes.append(f"Redeploy: {name} was created again from the image it ran, with the env file "
+                         "and the certificates as they are now. Nothing was built or published; the release is "
+                         "the same.")
+        if _exists(prev):               # the removal's exit code is not looked at: ask Docker
+            run.notes.append(f"{prev} could not be removed. It holds the old settings, and the next deploy would "
+                             f"take it for the last good version: remove it by hand (docker rm -f {prev}).")
+    elif run.rolled_back:
+        state = "is running again" if run.previous_running else "is back, stopped as it was"
+        run.notes.append(f"Redeploy failed and was rolled back: the previous container {state}, with the env file "
+                         "it was created with (the old values). If a data service or the backend no longer accepts "
+                         "those, it stays unhealthy until a redeploy passes.")
+    elif run.previous_kept:
+        # The command that fits what exists: the rollback may have stopped at the rename or only at the start.
+        if _exists(prev):
+            rm = f"docker rm -f {name} && " if _exists(name) else ""
+            where, how = f"is kept as {prev}", f"{rm}docker rename {prev} {name} && docker start {name}"
+        elif _exists(name):
+            where, how = f"has its name back ({name}) but did not start", f"docker start {name}"
+        else:
+            where, how = "is not there under either name", f"docker ps -a --filter name={name}"
+        run.notes.append(f"Redeploy failed and the ROLLBACK FAILED: {name} is down. The last good container "
+                         f"{where}. Next: {how}")
+    else:
+        run.notes.append("Redeploy refused: production is unchanged.")
+    run.result = "passed" if _passed(run) else "failed"
+
+
+def _exists(container: str) -> bool:
+    return inspect(container, "{{.Config.Image}}") is not None
+
+
 def _self_update(run: Run):
     """GMshield-pipeline on main: fast-forward the live runner, after the new code's tests pass."""
     if not (RUNNER_DIR / ".git").exists():
@@ -269,6 +312,11 @@ def execute_run(s: Settings, repo: Repo, branch: str, sha: str, mirror: Path, mo
         [res] = stages.execute(run, "resolve", "Resolve flow", None, _resolve)
         if res.status != "passed":
             run.result = "failed"
+            if mode == REDEPLOY:
+                run.notes.append("Redeploy stopped before the deploy stage (the release's files or its contract "
+                                 "could not be read): production is unchanged.")
+        elif mode == REDEPLOY:
+            redeploy_flow(run)
         elif branch == "main":
             main_flow(run)
         else:
@@ -276,6 +324,10 @@ def execute_run(s: Settings, repo: Repo, branch: str, sha: str, mirror: Path, mo
     except Exception:
         run.result = "failed"
         run.log("pipeline crashed:\n" + traceback.format_exc())
+        if mode == REDEPLOY:
+            run.notes.append("Redeploy crashed: what it left is not known. Look at `docker ps -a --filter "
+                             "name=gmshield-`, then run the redeploy again: it goes on from a container left "
+                             "aside as gmshield-<service>-previous.")
     finally:
         run.seconds = round(time.monotonic() - t0, 1)
         try:
@@ -377,3 +429,63 @@ def manual_run(s: Settings, repo_name: str, branch: str, sha: str | None = None)
             return 0 if run.result == "passed" else 1
         finally:
             sonar.Session.close()
+
+
+def _release_to_redeploy(name: str) -> tuple[str, str]:
+    """(the commit of the release to create again, or "" with the reason for the refusal). The container is
+    looked for under the name the repository gives by default (config.default_service): a contract that sets
+    another [service].name cannot be read before the commit is known, and the commit is on the container.
+
+    A container left aside as <name>-previous by an interrupted deploy or redeploy is the last good one (the
+    deploy stage's rule), so its release is the one to create again, unless a current container of another
+    release stands beside it: which of those two stands is for a run of main to decide."""
+    prev = name + stages.PREVIOUS_SUFFIX
+    current, kept = inspect(name, SHA_LABEL) or "", inspect(prev, SHA_LABEL) or ""
+    if _exists(prev):
+        if not _SHA.fullmatch(kept):
+            return "", f"{prev} exists and was not created by this pipeline."
+        if _exists(name) and current != kept:
+            return "", (f"{name} and {prev} are of different releases: a release was interrupted. Run main first "
+                        f"(python3 -m gmshield_ci run {name.removeprefix('gmshield-')} main).")
+        log(f"{prev} is there: a deploy or a redeploy was interrupted. Going on from it (release {kept[:8]}).")
+        return kept, ""
+    if not _SHA.fullmatch(current):
+        return "", (f"there is no production container {name} released by this pipeline, so there is nothing to "
+                    f"redeploy. (The name comes from the repository's; a contract with another [service].name "
+                    f"is not supported by redeploy.)")
+    return current, ""
+
+
+def redeploy(s: Settings, repo_name: str) -> int:
+    """Create an app's production container again from the image it runs, so that it reads its env file and its
+    certificates as they are now (security report F5: a container keeps the settings it was created with). The
+    commit is the running container's, not the head of main: same image, same contract, same release."""
+    repo = find_repo(s, repo_name)
+    if not repo:
+        log(f"unknown repo {repo_name}; known: {', '.join(r.name for r in s.repos)}")
+        return 2
+    with single_instance(s) as ok:
+        if not ok:
+            log("another pipeline run is in progress; try again in a few minutes. Nothing changed.")
+            return 1
+        name = f"gmshield-{default_service(repo.name)}"
+        sha, refusal = _release_to_redeploy(name)
+        if not sha:
+            log(f"refused: {refusal} Nothing changed.")
+            return 1
+        # The mirror already holds the commit the container was built from; GitHub is asked only if it does not.
+        mirror = s.mirrors / f"{repo.name}.git"
+        if not gitops.has_commit(mirror, sha):
+            try:
+                mirror = gitops.sync_mirror(repo, s.mirrors)
+            except gitops.GitError as e:
+                log(f"refused: cannot sync the mirror of {repo.name}: {e}. Nothing changed.")
+                return 1
+            if not gitops.has_commit(mirror, sha):
+                log(f"refused: commit {sha[:8]} of {name} is not in {repo.name}. Nothing changed.")
+                return 1
+        run = execute_run(s, repo, "main", sha, mirror, REDEPLOY)
+        for note in run.notes:
+            log(note)
+        log(f"recorded in {run.dir} (summary.md) and in {run.dir.parent / 'history.jsonl'}, mode {REDEPLOY}")
+        return 0 if run.result == "passed" else 1
