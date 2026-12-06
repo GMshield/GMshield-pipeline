@@ -456,8 +456,9 @@ snapshot into it. Copy the R2 token off the server too.
 Every 5 minutes, and 2 minutes after each boot (`gmshield-monitor.timer`), the service `gmshield-monitor` runs
 `python3 -m gmshield_ci monitor --once` ([`gmshield_ci/monitor.py`](gmshield_ci/monitor.py)) as roberto in
 `ci.slice`, also while CI is `PAUSED`. It only reads: restarts stay with `ai-healthcheck` and Docker's restart
-policies. No new container runs for it but one short probe per app. The seventh check, `security.events`, is
-security report F12's (below the table).
+policies. No new container runs for it but one short probe per app, and during a weekly rescan one Trivy container
+per run. The seventh check, `security.events`, is security report F12's (below the table); the last two,
+`reboot.required` and `images.vulnerable`, are security report F11's (below it).
 
 | Code | Fails when | Part |
 |---|---|---|
@@ -468,6 +469,8 @@ security report F12's (below the table).
 | `backup.missing` | `gmshield-backup.timer` is installed and `state/backups/history.jsonl` has no `backup.done` or no `restore_test.passed` in the last 26 hours (a timer installed less than 26 hours ago is not late yet); without the timer the check is skipped and the run's line says so | the missing event |
 | `jobs.failing` | 3 or more jobs (all kinds together) reached `failed` in the last 60 minutes, read with `psql` in the `postgres` container (`JOBS_SQL`); Postgres unreachable or the query failed (psql exit 3): the line `jobs.unknown` with that reason, and the check is not judged (`app.down` covers postgres) | `jobs`, with the counts by kind and up to 10 job ids per kind |
 | `security.events` | the backend's log of the last 60 minutes (`docker logs --since 60m gmshield-backend`) holds a watched event (the table below): one of the five that count at once, or a threshold reached; a log that cannot be read (Docker slow or down, the container missing, the read past 60 s) is the line `security.unknown`, and the check is not judged | the event's name, with `count`, `windowMinutes` and `newest` |
+| `reboot.required` | `/var/run/reboot-required` exists: an update (most often the kernel's, installed by `unattended-upgrades`) waits for a reboot. The monitor never reboots; mailed and reminded daily like any problem, cleared by the reboot | `server`, with `packages` from `reboot-required.pkgs` (names only, at most 20), or `unknown` when that file cannot be read |
+| `images.vulnerable` | the last scan of a container's image (the weekly rescan, or the scan after it changed image) found a fixable critical or high vulnerability (below the security events) | the container, with `image`, `count` and `findings` (CVE id, package, installed and fixed versions, severity; at most 10) |
 
 **Security events** (`security.events`, security report F12). The backend already logs what signals tampering or
 an attack; this check reads those lines and mails their names and counts.
@@ -542,9 +545,47 @@ an attack; this check reads those lines and mails their names and counts.
   is the problem `security.events:unjudged`. A log as large as the whole allowance (5 files, 250 MB, 742,573
   lines, all within the window) was read in 2.6 s on four CPUs of the workstation, with the process at 25 MB.
 
+**Weekly image rescan** (`images.vulnerable`, security report F11). Trivy scans an app's image when the pipeline
+builds it; the rescan looks again at what runs, with the vulnerability database of the day.
+
+- **What:** the images of `gmshield-backend`, `gmshield-frontend`, `gmshield-worker`, `postgres`, `redis` and
+  `qdrant` (`RESCAN`), as each container runs it (its image id). Not the registry and no CI tool image (ZAP,
+  Trivy, Semgrep, SonarQube). `cloudflared` joins the list when it is deployed (launch step D3).
+- **When:** a pass starts at most once in 7 days (`rescan.started` in `state/monitor/state.json`) and queues every
+  container of the list that exists; each run scans the first image of the queue, so a pass ends within about half
+  an hour. A container that does not exist is left out, and at the end of the pass it loses its last result (its
+  problem clears). A container that runs another image than the one scanned (a release, `stack.sh up` with a new
+  pin) goes to the front of the queue, also between passes: the next run scans it, and its problem stays as it was
+  until then. A run starts a scan only while it is at most 40 s old (`RESCAN_START_BY`), so that a save (45 s at
+  most) and a scan (80 s at most) end before the mails' budget; a later run is the line `images.scan_late` and is
+  not judged. While `disk.full` is found in the same run no archive is written: the line `images.scan_deferred`,
+  judged from the last results, nothing counted as a failure. A dry run never scans.
+- **How:** `docker save` of the image into `state/monitor/rescan/in/` (on the disk of `~/gmshield-ci`; at its
+  peak the archive is the image's uncompressed size, about the size `docker images` shows: a few hundred MB for a
+  data service, more for the worker, and it is removed right after each scan, failed or not), then the pinned
+  Trivy image of `tools.toml` with the pipeline's cache (`~/gmshield-ci/cache/trivy`, the vulnerability database
+  included), in `ci.slice`, as roberto, no capability, `--pull never`, no Docker socket: `trivy image --input
+  --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed`. Lines: `images.rescan_started`, `images.scanned`
+  (per image, with the count), `images.rescanned` (the pass's totals).
+- **Mails:** one problem per container. It opens by the usual rule (the second run that finds it, right after the
+  pass) with the image and each finding's CVE id, package, installed and fixed versions. It has **no daily
+  reminder**: the same finding is never mailed twice while the problem stays open; a later pass mails again only
+  for the findings new to the problem (`note: new since the last mail`, with those alone). It clears
+  (`images.vulnerable.cleared`) when a scan of that container (in a pass, or after it changed image) finds none.
+  After a reboot the degraded boot report names the problem without its findings; the next run mails them.
+- **Not judged:** a `docker save` or a Trivy run that fails or runs out of time is the line `images.unknown`
+  (part and reason); nothing opens, clears or is mailed about findings that run, and that image goes to the end of
+  the queue, so one image that keeps failing never blocks the others. Twelve such runs in a row (late runs
+  included) are the problem `images.vulnerable:unjudged`, reminded daily like any problem. Without a Trivy pin in
+  `tools.toml` the check is skipped, or, once results exist, not judged (so no problem clears on its own). A
+  `rescan` entry of `state.json` in an unexpected shape is reset (`images.state_reset`). Trivy shares its cache
+  with the pipeline: a scan that meets a pipeline run's lock on it fails and is tried again later.
+- **What to do with a finding:** for an app, a release rebuilds its image on a current base (the pipeline's gate
+  scans it); for a data service, a newer pinned image in `infra/compose.yaml`, then `bash deploy/stack.sh up`.
+
 A problem (one code and part) opens on its second failing run in a row, so within 10 minutes; a single miss is a
 line only (the at-once security events open on the first). It is mailed when it opens, again every 24 h while it
-lasts (`note: still open`), and once when it clears (`<code>.cleared`): on the first run that finds it no more,
+lasts (`note: still open`; not `images.vulnerable`, above), and once when it clears (`<code>.cleared`): on the first run that finds it no more,
 but a security event 24 hours after it was last seen (above). A mail that cannot be sent is the line
 `alert.not_sent` and is tried again on the next run. At most 20 monitor mails sent a UTC day (a mail refused or
 not sent does not count): past that, one `monitor.mail_cap` line and no more mails until midnight UTC. A check not
@@ -1159,6 +1200,43 @@ on that port beside HTTP on 8080, and refuses to start without the leaf. The fro
 Renewing the backend's leaf (`issue --renew`) takes effect at the backend's next start:
 `docker restart gmshield-backend`. HTTP on 8080 stays until part B removes it.
 
+**The authority's key off the server (security report F10).** `~/gmshield-ci/ca/ca.key` signs every leaf and is
+valid until 2036, but it is needed only to sign: once a year for the renewal, or for a leaf a merge adds. Between
+those times it lives in Dalton's password manager only. Without it `check`, `pending` and an `issue` with nothing
+to sign work as before (every leaf valid: "already done"; a client's `ca.crt` is still copied); an `issue` that
+must sign (`--renew`, a missing or foreign leaf, a new service) stops before writing anything and names
+`authority-on`. A missing key never makes `issue` create a new authority while `ca.crt` is there.
+`tests/stack_check.sh` fails while the key is on the server, and its certificate rows pass without it.
+
+- *Taking it off*, once: open `~/gmshield-ci/ca/ca.key` on the server (`cat` in an SSH session that nobody
+  records), copy the whole file, from its `-----BEGIN PRIVATE KEY-----` line to its `-----END PRIVATE KEY-----`
+  line, into a new password-manager entry ("GMshield private authority key", with the date). Then clear what
+  holds a copy: the terminal's scrollback (`clear`, and the terminal's own "clear scrollback") and the clipboard
+  (copy something else; on Windows also the clipboard history, Win+V, "Clear all"). Then
+  `bash ~/gmshield-ci/runner/deploy/certs.sh authority-off` in a terminal and paste that entry back when it asks
+  (nothing is shown; Enter after the last line; if nothing happens the END line is missing: Ctrl-D, which refuses
+  the paste). Whatever was pasted after the END line is read away unseen, so it never runs in the shell. It reads
+  from a terminal only: `authority-off < ca.key` would compare the file with itself and prove nothing about the
+  stored copy (the variable `GMSHIELD_CERTS_PASTE_FROM_STDIN=1` exists for the tests and `tests/stack_trial.sh`,
+  whose key is a throwaway one; never use it on the server). The pasted copy is compared with `ca.key` by the digest of the key (a copy
+  with other line ends counts as the same key); only when they are the same key is `ca.key` deleted. A copy
+  with a line missing, or another entry, is refused (exit 1) and the key stays. That paste is the proof that
+  the stored copy is whole: without it a bad copy would surface a year later, at the first renewal. Then
+  `bash ~/gmshield-ci/runner/tests/stack_check.sh left`: every row PASS.
+- *A renewal* (the monitor's `cert.expiring` mail, 30 days before the leaves expire; first on 2027-11-14) or a
+  new leaf: `bash ~/gmshield-ci/runner/deploy/certs.sh authority-on` and paste the stored key (refused, with
+  nothing written, unless its public key is `ca.crt`'s; written mode 600), then `certs.sh issue --renew` (or
+  `issue`), `bash deploy/stack.sh up` and `docker restart gmshield-backend` as above, and
+  `certs.sh authority-off` again with the same paste. Both commands read the key without echo; it is never an
+  argument and never printed. `authority-on` writes it to a temporary `.ca.key.XXXXXX` (mode 600) in the same
+  folder and renames it to `ca.key` at once; an interrupted run removes it, and `stack_check.sh` fails on one left.
+- *What the check shows:* the full `tests/stack_check.sh` has the key row as FAIL until `authority-off` has run,
+  and again during each renewal, between `authority-on` and `authority-off`.
+- *A lost copy:* without the password-manager entry no leaf can be signed again: no renewal, no new service. The
+  way out is a new authority and new leaves for every service and client (replacing the private authority,
+  security report F5 part C). The backups (the database and the files volume) never include `~/gmshield-ci/ca`, so
+  they hold no copy either: keep the entry with the vault keys' copy.
+
 **Ollama (AD-29).** `sudo bash deploy/secure-ollama.sh plan|apply|status` (after `stack.sh up`, since
 it needs `gmshield-model`): removes `qwen3.5:4b`, lets only `172.30.5.0/24` reach `172.30.5.1:11434` in
 ufw (inserted above the existing deny) and removes the old `172.16.0.0/12` rule, adds the drop-in
@@ -1205,7 +1283,7 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
    this boot's command line. The reboot is yours to schedule; afterwards that row passes.
 9. `bash tests/stack_check.sh`: every row of the story's I/O matrix against the live stack
    (`tests/stack_trial.sh [backend image]` runs the same checks against a throwaway copy of the stack,
-   then `tests/qdrant_owner_trial.sh`: Qdrant on a volume the previous setup wrote, and back). Three kinds of
+   then `tests/qdrant_owner_trial.sh`: Qdrant on a volume the previous setup wrote, and back). Four kinds of
    row keep the check honest about the server:
    - *The apps' health.* The backend's and the frontend's health addresses must answer from inside their
      networks (`gmshield-app`, `gmshield-edge`; the names and addresses are the monitor's, `HEALTH` in
@@ -1226,6 +1304,12 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
      issued: a check does not change the server. `data-credentials.sh` is still rerun for real: it
      generates a secret a merge added, and after a backend release it moves the backend's address to HTTPS
      (above); that section then reports a FAIL, once.
+   - *Secrets left behind (security report F10).* A FAIL while `~/gmshield-ci/ca/ca.key` is on the server, a
+     temporary `.ca.key.*` is beside it, or an old copy (`*.bak`, `*.old`, `*.orig`, `*.save`, `*~`) is in
+     `~/gmshield-ci/secrets` or at the top of `~/stack`, and when one of these folders cannot be read (names only);
+     `bash tests/stack_check.sh left` runs these four rows alone. With the key away every certificate row passes as before, the rerun of `certs.sh issue` included;
+     `tests/stack_trial.sh` takes its throwaway authority's key off (`certs.sh authority-off`, pasting the key
+     file) before its first check, so the trial proves it.
 
 The apps publish no host port. To reach one by hand, use its address on `gmshield-app` from the server
 (`curl http://$(docker inspect -f '{{(index .NetworkSettings.Networks "gmshield-app").IPAddress}}'
@@ -1264,7 +1348,7 @@ is the tunnel token: its file belongs to the `cloudflared` image's user, so its 
 | `~/stack/redis-users.acl` | `redis-backend`, `redis-worker`, `redis-probe` | The file holds SHA-256 hashes of 32 random bytes, not the passwords; rotate when the folder was exposed, not for the hashes alone |
 | `~/gmshield-ci/secrets/backup.env` | | `backup-password begin`, then `finish` ("The backup password"); the R2 token, when the off-site copy is set: a new token in Cloudflare, `bash ~/gmshield-ci/runner/deploy/backup-secrets.sh --offsite`, then the old token deleted |
 | `~/stack/cloudflared.token` | | Cloudflare's "Rotate token" (`docs/LAUNCH-READINESS.md`, "Tunnel token") |
-| `~/gmshield-ci/ca/ca.key` | | Not yet: replacing the private authority has a spec of its own |
+| `~/gmshield-ci/ca/ca.key` | | Not yet: replacing the private authority has a spec of its own. Between renewals the key is not on the server ("The authority's key off the server", above) |
 
 **Pause CI first.** `redeploy` takes the pipeline's lock without waiting, and the poller takes it every minute:
 a run of `develop` that starts between two steps makes the next redeploy answer "try again" while the app is
@@ -1473,6 +1557,57 @@ existing replicas", the new token into the file, `cloudflared` restarted, and ex
 **Not here.** The vault's master and index keys cannot be replaced yet (security report F6). The Postgres
 superuser's password is never replaced: it has no network login. Replacing the private authority
 (`~/gmshield-ci/ca/ca.key`) has a spec of its own.
+
+### Secrets left behind (security report F10)
+
+A secret that no app reads is one more copy to leak. `bash ~/gmshield-ci/runner/tests/stack_check.sh left` (a
+second, no Docker) fails while `~/gmshield-ci/ca/ca.key` (or a temporary copy of it) is on the server, or an old
+copy (`*.bak`, `*.old`, `*.orig`, `*.save`, `*~`) is in `~/gmshield-ci/secrets` or `~/stack`; the whole check has
+the same four rows. What was there on 2026-12-06 (names only):
+`backend.env.bak` holds no name or value missing from `backend.env`; `worker.env.bak` (2026-11-18) differs only
+in `GMSHIELD_AZURE_OPENAI_API_KEY` and `GMSHIELD_AZURE_OPENAI_BASE_URL`, the Azure key before the 2026-11-20
+change; `worker.env` still has a `GMSHIELD_ANTHROPIC_API_KEY` of 20 characters, a placeholder. For Dalton, on
+roberto-server, as roberto, in this order (each command prints names, never a value):
+
+1. **The retired Azure key: revoke it if it still works.** The old address names its resource (an address, not
+   a secret): `sed -n 's/^GMSHIELD_AZURE_OPENAI_BASE_URL=//p' ~/gmshield-ci/secrets/worker.env.bak`, beside
+   `sed -n 's/^GMSHIELD_AZURE_OPENAI_BASE_URL=//p' ~/gmshield-ci/secrets/worker.env`.
+   - Another resource than today's: in the Azure portal, if that resource still exists, "Regenerate" both its
+     keys under "Keys and Endpoint" (or delete the resource, if nothing else uses it).
+   - The same resource: find which of its two keys the worker holds, without showing it. Copy KEY 1 from "Keys
+     and Endpoint", then run `read -rs k; [ "$k" = "$(sed -n 's/^GMSHIELD_AZURE_OPENAI_API_KEY=//p'
+     ~/gmshield-ci/secrets/worker.env)" ] && echo "KEY 1 is the worker's" || echo "KEY 1 is not the worker's";
+     unset k`, paste and press Enter. Regenerate the key that is not the worker's: the retired one, if it was
+     still valid, stops working at once, and the worker's keeps working. Then ask one question in the app: an
+     answer comes, not "AI service unavailable".
+2. **The old copies: compare, then delete.** For each of `backend.env` and `worker.env`, the names the copy
+   holds that the live file lacks, and the names whose value differs:
+
+   ```bash
+   cd ~/gmshield-ci/secrets
+   for f in backend.env worker.env; do
+     echo "== $f.bak: names missing from $f:"; comm -23 <(sed -n 's/=.*//p' "$f.bak" | sort -u) <(sed -n 's/=.*//p' "$f" | sort -u)
+     echo "== $f.bak: names whose value differs:"; comm -23 <(sort "$f.bak") <(sort "$f") | sed 's/=.*//' | sort -u
+   done
+   ```
+
+   Expected: nothing missing; for `worker.env.bak` the two Azure names of step 1, for `backend.env.bak` nothing.
+   A name missing from the live file, or another name that differs, is a value to look at before deleting
+   (`sed -n 's/^<NAME>=//p' <file>` shows it; do that in a session nobody records). Then
+   `rm ~/gmshield-ci/secrets/backend.env.bak ~/gmshield-ci/secrets/worker.env.bak`. The nightly backup does not
+   copy this folder, so no other copy remains on the server.
+3. **The unused provider line.** The worker states every provider it has a key for, and a placeholder is not a
+   key: `sed -i '/^GMSHIELD_ANTHROPIC_API_KEY=/d' ~/gmshield-ci/secrets/worker.env` (`sed -i` keeps the file's
+   mode 600), `grep -c '^GMSHIELD_ANTHROPIC_API_KEY=' ~/gmshield-ci/secrets/worker.env` (0), then the redeploy,
+   since the running container keeps the line until it is created again (or wait for the worker's next release).
+   As in "Replacing secrets", pause CI first: `touch ~/gmshield-ci/PAUSED`, wait until `systemctl is-active
+   gmshield-ci` answers `inactive`, `cd ~/gmshield-ci/runner && python3 -m gmshield_ci redeploy worker`, then
+   `rm ~/gmshield-ci/PAUSED`. Check: `docker inspect gmshield-worker
+   --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -c '^GMSHIELD_ANTHROPIC_API_KEY='` (0), and one
+   question answered in the app. The value was a placeholder, never a real key: nothing to revoke at Anthropic.
+4. **The authority's key:** `certs.sh authority-off` ("The authority's key off the server", under "Data stack and its networks").
+5. `bash ~/gmshield-ci/runner/tests/stack_check.sh left`: every row PASS. Then the whole check: every
+   certificate row passes as before.
 
 ## Setup
 

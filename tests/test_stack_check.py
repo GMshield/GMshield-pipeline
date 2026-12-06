@@ -15,6 +15,7 @@ from tests import parallel
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "tests" / "stack_check.sh"
+CERTS = REPO / "deploy" / "certs.sh"
 REDEPLOY = f"(cd {REPO} && python3 -m gmshield_ci redeploy %s)"
 UP = f"bash {REPO}/deploy/stack.sh up"
 # A stand-in for docker, as `stack_check.sh replaced` meets it:
@@ -89,7 +90,9 @@ ACCEPTS = {"postgres": NOW["db"], "redis-backend": NOW["redis-backend"], "redis-
 IMAGE_ENV = "PATH=/usr/local/bin:/usr/bin\nJAVA_HOME=/opt/java\n"
 
 
-class ReplacedRowsTest(unittest.TestCase):
+class StackCheckCase(unittest.TestCase):
+    """A temporary home and stack, and the stand-in for docker."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -128,6 +131,8 @@ class ReplacedRowsTest(unittest.TestCase):
             self.assertNotIn(value, res.stdout + res.stderr + argv)
         return res, [l for l in res.stdout.splitlines() if l[:4] in ("PASS", "FAIL", "SKIP", "NOTE")]
 
+
+class ReplacedRowsTest(StackCheckCase):
     def test_equal_values_one_accepts_row_each_and_exit_0(self):
         res, rows = self.check()
         self.assertEqual(rows, [
@@ -270,8 +275,93 @@ class ReplacedRowsTest(unittest.TestCase):
     def test_usage(self):
         res, _ = self.check("everything")
         self.assertEqual(res.returncode, 2)
-        self.assertIn("[replaced]", res.stderr)
+        self.assertIn("[replaced|left]", res.stderr)
         self.assertFalse((self.fake / "argv.log").exists())  # nothing was asked
+
+
+class LeftBehindRowsTest(StackCheckCase):
+    """`stack_check.sh left` (security report F10): the authority's key and old copies of the env files, by name."""
+
+    def setUp(self):
+        super().setUp()
+        env = {**os.environ, "GMSHIELD_HOME": str(self.home), "LC_ALL": "C"}
+        res = subprocess.run(["bash", str(CERTS), "issue"], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.key = self.home / "ca" / "ca.key"
+
+    def key_off(self):
+        env = {**os.environ, "GMSHIELD_HOME": str(self.home), "LC_ALL": "C", "GMSHIELD_CERTS_PASTE_FROM_STDIN": "1"}
+        res = subprocess.run(["bash", str(CERTS), "authority-off"], input=self.key.read_text(), capture_output=True,
+                             text=True, env=env, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def clean(self) -> list[str]:
+        return [f"PASS  no copy of the authority's key beside it in {self.home}/ca",
+                f"PASS  no old copy (*.bak, *.old, *.orig, *.save, *~) in {self.home}/secrets",
+                f"PASS  no old copy (*.bak, *.old, *.orig, *.save, *~) in {self.stack}"]
+
+    def test_the_key_on_the_server_is_a_failure_that_names_authority_off(self):
+        res, rows = self.check("left")
+        self.assertEqual(rows, [
+            f"FAIL  the authority's key is on the server ({self.key}): once its copy is stored, "
+            f"bash {REPO}/deploy/certs.sh authority-off", *self.clean()])
+        self.assertEqual(res.returncode, 1)
+        self.assertNotIn("== Replaced", res.stdout)            # `left` runs these rows alone
+        self.assertEqual((self.fake / "argv.log").exists(), False)   # and asks Docker nothing
+
+    def test_the_key_away_and_no_copy_pass(self):
+        self.key_off()
+        res, rows = self.check("left")
+        self.assertEqual(rows, ["PASS  the authority's key is off the server (ca.crt stays)", *self.clean()])
+        self.assertEqual(res.returncode, 0, res.stdout)
+
+    def test_every_old_copy_is_named_and_none_of_its_values_printed(self):
+        self.key_off()
+        secrets = self.home / "secrets"
+        (secrets / "worker.env.bak").write_text(FILES["worker"].replace(NOW["qdrant"], OLD))
+        (secrets / "backend.env.orig").write_text(FILES["backend"])
+        (secrets / "old").mkdir()
+        (secrets / "old" / "frontend.env.save").write_text(FILES["frontend"])
+        (secrets / "it's.old").write_text(FILES["frontend"])          # a quote in a name: still listed
+        (self.stack / ".env~").write_text("POSTGRES_PASSWORD=super\n")
+        (self.stack / "redis-users.acl.bak").write_text("user\n")
+        res, rows = self.check("left")
+        self.assertEqual(rows[2], f"FAIL  old copies in {secrets}: backend.env.orig it's.old old/frontend.env.save "
+                                  "worker.env.bak (compare each with its live file, then delete it: README, "
+                                  "\"Secrets left behind\")")
+        self.assertEqual(rows[3], f"FAIL  old copies in {self.stack}: .env~ redis-users.acl.bak (compare each with its "
+                                  "live file, then delete it: README, \"Secrets left behind\")")
+        self.assertEqual(res.returncode, 1)
+
+    def test_a_folder_that_cannot_be_read_is_a_failure(self):
+        self.key_off()
+        secrets = self.home / "secrets"
+        secrets.chmod(0)
+        self.addCleanup(secrets.chmod, 0o700)
+        res, rows = self.check("left")
+        self.assertIn(f"FAIL  cannot read {secrets} for old copies of its files", rows)
+        self.assertEqual(res.returncode, 1)
+        secrets.chmod(0o700)
+        (secrets / "sub").mkdir()
+        (secrets / "sub").chmod(0)                        # a folder inside it that cannot be read
+        self.addCleanup((secrets / "sub").chmod, 0o700)
+        res, rows = self.check("left")
+        self.assertIn(f"FAIL  cannot read {secrets} for old copies of its files", rows)
+
+    def test_a_copy_an_interrupted_authority_on_left_is_a_row_of_its_own_even_with_the_key_there(self):
+        (self.home / "ca" / ".ca.key.Ab12Cd").write_text("left over\n")
+        res, rows = self.check("left")
+        self.assertTrue(rows[0].startswith("FAIL  the authority's key is on the server"))
+        self.assertEqual(rows[1], "FAIL  a copy of the authority's key that certs.sh authority-on left behind is in "
+                                  f"{self.home}/ca: .ca.key.Ab12Cd (delete it)")
+        self.assertEqual(res.returncode, 1)
+
+    def test_no_authority_at_all_is_a_failure(self):
+        for f in (self.home / "ca").iterdir():
+            f.unlink()
+        res, rows = self.check("left")
+        self.assertEqual(rows[0], f"FAIL  there is no authority: {self.home}/ca/ca.crt is missing")
+        self.assertEqual(res.returncode, 1)
 
 
 def load_tests(loader, tests, pattern):

@@ -15,6 +15,8 @@
 # The rules of deploy/secure-network.sh name the production subnets, so they never apply to the trial's
 # networks: here those rows of stack_check.sh SKIP, or probe the production networks when the rules are in place.
 # Production's apps are no part of a trial: the rows of their health SKIP, and stack.sh restarts none of them.
+# Security report F10: the throwaway authority's key is taken off (certs.sh authority-off) before the first check,
+# so every check of the trial runs with ca.crt alone, as on roberto-server once Dalton has taken the key off.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(dirname "$HERE")
@@ -81,6 +83,13 @@ holder() {   # holder <app>: create that app's stand-in again
 }
 
 bash "$REPO/deploy/certs.sh" issue >/dev/null
+# Security report F10: the authority's key off the server, as on roberto-server after `certs.sh authority-off`
+# (the trial pastes the key file itself). Every row below runs with ca.crt alone, `certs.sh issue` rerun included.
+# A throwaway key only: GMSHIELD_CERTS_PASTE_FROM_STDIN lets authority-off read it from a file (never on the server).
+if ! GMSHIELD_CERTS_PASTE_FROM_STDIN=1 bash "$REPO/deploy/certs.sh" authority-off < "$GMSHIELD_HOME/ca/ca.key" >/dev/null ||
+   [ -e "$GMSHIELD_HOME/ca/ca.key" ]; then
+  echo "certs.sh authority-off did not take the trial's key off; stopping" >&2; exit 1
+fi
 bash "$REPO/deploy/data-credentials.sh" >/dev/null
 bash "$REPO/deploy/stack.sh" up
 rc=0
