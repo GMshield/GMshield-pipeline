@@ -35,7 +35,9 @@ STAGES = {
                 ("sonar", "Sonr", "SonarQube"), ("image", "Img", "image"), ("integration_tests", "Intg", "integration tests"),
                 ("dast", "DAST", "ZAP active"), ("nfr1", "NFR1", "known text at rest"),
                 ("e2e", "E2E", "end-to-end"), ("leak", "Leak", "SM-1 leak test")],
-    "main": [("resolve", "Res", "resolve"), ("promotion", "Prom", "passed develop"), ("image", "Img", "image"),
+    # main: the approval (security report F18) in place of resolve, which the 170-column console has no room for
+    # beside develop's 13 stages; a run whose resolve fails still shows FAILED.
+    "main": [("approval", "Appr", "signed approval tag"), ("promotion", "Prom", "passed develop"), ("image", "Img", "image"),
              ("publish", "Publ", "registry"), ("deploy", "Depl", "deploy"), ("dast_prod", "DAST", "ZAP passive"),
              ("release", "Rel", "release")],
 }
