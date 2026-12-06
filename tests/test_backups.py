@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from gmshield_ci import backups, pipeline
@@ -65,6 +66,19 @@ class FakeShell(backups.Shell):
         self.copy_rc = 0
         self.missing_images: set[str] = set()
         self.explode_on: str | None = None             # a docker verb that raises (an unexpected error)
+        self.keys: dict[str, dict] = {"local": {}, "offsite": {}}   # restic's keys per repository: id -> password
+        self.key_counter = 0
+        self.kill_after: str | None = None             # "key add": the run is killed right after it
+        self.kill_in = "local"
+
+    def _key_id(self) -> str:
+        self.key_counter += 1
+        return f"{self.key_counter:02d}" + "ab" * 31
+
+    @staticmethod
+    def assertion(ok: bool, what: str) -> None:
+        if not ok:
+            raise AssertionError(what)
 
     # --- helpers
     def _record(self, cmd, env):
@@ -86,13 +100,39 @@ class FakeShell(backups.Shell):
             return backups.Result(1, b"", "Fatal: unable to open repository")
         repo = self.repos[which]
         verb = args[0]
-        if verb == "cat":
-            return backups.Result(0 if repo is not None else 10)
         if verb == "init":
             self.repos[which] = []
+            self.keys[which] = {self._key_id(): env.get("RESTIC_PASSWORD")}
             return backups.Result(0)
         if repo is None:
             return backups.Result(10)
+        keys = self.keys[which]
+        current = next((k for k, pw in keys.items() if pw == env.get("RESTIC_PASSWORD")), None)
+        if keys and current is None:                    # a repository a test made by hand has no key: any opens it
+            return backups.Result(12, b"", "Fatal: wrong password or no key found")
+        if verb == "cat":
+            return backups.Result(0)
+        if verb == "key":
+            sub = args[1]
+            if sub == "list":
+                return backups.Result(0, json.dumps([{"current": k == current, "id": k, "userName": "root",
+                                                      "hostName": "gmshield"} for k in keys]).encode())
+            if sub == "add":
+                self.assertion(args[2:] == ["--new-password-file", "/dev/stdin"] and "-i" in cmd, "key add")
+                password = (stdin or b"").decode().rstrip("\n")
+                self.assertion(bool(password), "a new password on standard input")
+                key = self._key_id()
+                keys[key] = password
+                if self.kill_after == "key add" and which == self.kill_in:
+                    raise Killed()
+                return backups.Result(0, f"saved new key with ID {key}".encode())
+            if sub == "remove":
+                if args[2] == current:
+                    return backups.Result(1, b"", "Fatal: refusing to remove key currently used")
+                if args[2] not in keys:
+                    return backups.Result(1, b"", "no matching ID found")
+                del keys[args[2]]
+                return backups.Result(0)
         if verb == "unlock":
             return backups.Result(0)
         if verb == "backup":
@@ -158,7 +198,7 @@ class FakeShell(backups.Shell):
             if self._label_kind(cmd):
                 self.scratch["ps"].add(cmd[cmd.index("--name") + 1])
                 self.scratch["ps"].discard(cmd[cmd.index("--name") + 1])     # --rm
-            return self._restic(cmd[cmd.index(RESTIC) + 1:], env or {}, cmd)
+            return self._restic(cmd[cmd.index(RESTIC) + 1:], env or {}, cmd, stdin=input)
         if cmd[:3] == ["docker", "volume", "inspect"]:
             return backups.Result(0)
         if cmd[:3] == ["docker", "network", "create"]:
@@ -219,6 +259,10 @@ class FakeShell(backups.Shell):
         return backups.Relayed(r.rc, 0, b"", len(r.out), r.rc == 0)
 
 
+class Killed(BaseException):
+    """A kill -9 of the command at that point: nothing after it runs, no handler catches it."""
+
+
 class FakeSMTP:
     sent: list = []
 
@@ -258,7 +302,7 @@ class BackupsTest(unittest.TestCase):
         FakeSMTP.sent = []
         self.out = io.StringIO()
         journal = backups.Journal(self.s.state_dir, self.out)
-        self.ctx = backups.Context(self.s, shell=self.shell, journal=journal,
+        self.ctx = backups.Context(self.s, shell=self.shell, journal=journal, out=self.out,
                                    alerts=backups.Alerts(self.s.secrets_dir, journal, smtp_factory=FakeSMTP),
                                    source_wait=0)
 
@@ -643,6 +687,356 @@ class BackupsTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
                 cli.main([cmd, "--help"])
             self.assertEqual(e.exception.code, 0)
+
+
+class BackupPasswordTest(unittest.TestCase):
+    """`backup-password begin` and `finish` (security report F5 part B) against the fake restic and its keys."""
+
+    setUp = BackupsTest.setUp
+    events = BackupsTest.events
+
+    def lines(self) -> list[dict]:                  # the journal's lines; the others are the messages for Dalton
+        return [json.loads(l) for l in self.out.getvalue().splitlines() if l.startswith("{")]
+    write_backup_env = BackupsTest.write_backup_env
+
+    OLD = SECRETS["GMSHIELD_BACKUP_PASSWORD"]
+
+    def backed_up(self):
+        self.assertEqual(backups.backup(self.ctx), backups.EXIT_OK)     # both repositories, one key each
+        self.assertEqual([len(self.shell.keys[r]) for r in ("local", "offsite")], [1, 1])
+        self.old_keys = {r: next(iter(self.shell.keys[r])) for r in ("local", "offsite")}
+        self.shell.calls.clear()
+        self.reset_out()
+
+    def reset_out(self):
+        self.out.truncate(0)
+        self.out.seek(0)
+
+    def password(self) -> str:
+        return backups.read_env(self.s.secrets_dir / "backup.env")["GMSHIELD_BACKUP_PASSWORD"]
+
+    @property
+    def staged(self) -> Path:
+        return self.s.secrets_dir / backups.STAGED_PASSWORD
+
+    @property
+    def state(self) -> Path:
+        return self.s.state_dir / "backups" / backups.PASSWORD_STATE
+
+    def opens(self, repo: str, password: str) -> bool:
+        return password in self.shell.keys[repo].values()
+
+    def key_adds(self) -> list[str]:
+        return [self.shell._repo(env) for a, env, _ in self.shell.restic_calls() if a[:2] == ["key", "add"]]
+
+    def assert_no_value_anywhere(self, *values: str):
+        history = self.s.state_dir / "backups" / "history.jsonl"
+        printed = self.out.getvalue() + (history.read_text() if history.exists() else "")
+        printed += self.state.read_text() if self.state.exists() else ""
+        for value in [*values, *(v for k, v in SECRETS.items() if "SECRET" in v)]:
+            for cmd, _ in self.shell.calls:
+                self.assertNotIn(value, " ".join(cmd))
+            self.assertNotIn(value, printed)
+
+    def begin(self) -> int:
+        with mock.patch.object(backups.os, "geteuid", return_value=1000):
+            return backups.password_begin(self.ctx)
+
+    def finish(self) -> int:
+        with mock.patch.object(backups.os, "geteuid", return_value=1000):
+            return backups.password_finish(self.ctx)
+
+    # ---------------------------------------------------------------- begin
+
+    def test_begin_adds_and_proves_a_key_on_both_repositories_before_backup_env_changes(self):
+        self.backed_up()
+        env_before = (self.s.secrets_dir / "backup.env").read_text()
+        swapped_after: list[str] = []
+        real_write = backups.write_whole
+
+        def watch(path, text):                  # when backup.env changes, both repositories open with the new one
+            if path.name == "backup.env":
+                new = self.staged.read_text().strip()
+                swapped_after.extend(r for r in ("local", "offsite") if self.opens(r, new) and self.opens(r, self.OLD))
+            real_write(path, text)
+
+        with mock.patch.object(backups, "write_whole", side_effect=watch):
+            self.assertEqual(self.begin(), backups.EXIT_OK)
+
+        new = self.password()
+        self.assertRegex(new, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(new, self.OLD)
+        self.assertEqual(swapped_after, ["local", "offsite"])
+        for repo in ("local", "offsite"):
+            self.assertEqual(len(self.shell.keys[repo]), 2)
+            self.assertTrue(self.opens(repo, new) and self.opens(repo, self.OLD))
+        # backup.env: the password line alone changed, mode 600; the staged copy is gone; the old ids recorded.
+        self.assertEqual(env_before.replace(self.OLD, new), (self.s.secrets_dir / "backup.env").read_text())
+        self.assertEqual((self.s.secrets_dir / "backup.env").stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.staged.exists())
+        self.assertEqual(json.loads(self.state.read_text())["oldKeys"],
+                         {"local": [self.old_keys["local"]], "offsite": [self.old_keys["offsite"]]})
+        self.assertIn("backup_password.begun", self.events())
+        self.assertIn("python3 -m gmshield_ci backup-password finish)", self.out.getvalue())
+        self.assertIn("Then clear the terminal.", self.out.getvalue())
+        self.assertIn("Store it in the password manager", self.out.getvalue())
+        self.assert_no_value_anywhere(new, self.OLD)
+        # The new password reached restic on standard input only.
+        add = [c for c, _ in self.shell.calls if "add" in c and "key" in c]
+        self.assertEqual(len(add), 2)
+        self.assertTrue(all("-i" in c for c in add))
+
+    def test_after_begin_the_nightly_backup_and_restore_test_use_the_new_password_and_pass(self):
+        self.backed_up()
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+        self.assertEqual(self.finish(), backups.EXIT_OK)
+        self.reset_out()
+        self.shell.calls.clear()
+
+        self.assertEqual(backups.backup(self.ctx), backups.EXIT_OK)
+        self.assertEqual(backups.restore_test(self.ctx, poll_lock_wait=0), backups.EXIT_OK)
+
+        self.assertEqual(self.events(), ["backup.done", "backup.offsite_done", "restore_test.passed"])
+        self.assertEqual({env["RESTIC_PASSWORD"] for _, env, _ in self.shell.restic_calls()}, {self.password()})
+
+    def test_off_site_down_leaves_backup_env_unchanged_names_it_and_a_rerun_continues(self):
+        self.backed_up()
+        self.shell.offsite_up = False
+
+        self.assertEqual(self.begin(), backups.EXIT_FAILED)
+
+        self.assertEqual(self.password(), self.OLD)
+        self.assertEqual(self.lines()[-1]["code"], "repository_unreadable")
+        self.assertEqual(self.lines()[-1]["repository"], "offsite")
+        self.assertIn("repository: offsite", self.out.getvalue())
+        self.assertEqual(len(self.shell.keys["local"]), 2)          # the local key stays: harmless
+        self.assertFalse(self.state.exists())
+        staged = self.staged.read_text().strip()
+
+        self.shell.offsite_up = True
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+
+        self.assertEqual(self.password(), staged)
+        self.assertEqual([len(self.shell.keys[r]) for r in ("local", "offsite")], [2, 2])
+        self.assertEqual(self.key_adds(), ["local", "offsite"])     # the local key once, across both runs
+        self.assertIn("local: the new password opens it already", self.out.getvalue())
+
+    def test_a_begin_killed_after_a_key_add_or_before_the_swap_is_completed_by_running_it_again(self):
+        for where in ("key add", "swap"):
+            with self.subTest(where=where):
+                self.doCleanups()               # the previous subtest's folders, then fresh ones
+                self.setUp()
+                self.backed_up()
+                if where == "key add":
+                    self.shell.kill_after, self.shell.kill_in = "key add", "offsite"
+                    with self.assertRaises(Killed):
+                        self.begin()
+                    self.shell.kill_after = None
+                else:
+                    real_write = backups.write_whole
+
+                    def killed_at_swap(path, text):
+                        if path.name == "backup.env":
+                            raise Killed()
+                        real_write(path, text)
+
+                    with mock.patch.object(backups, "write_whole", side_effect=killed_at_swap), \
+                            self.assertRaises(Killed):
+                        self.begin()
+                self.assertEqual(self.password(), self.OLD)            # every repository still opens with it
+                self.assertTrue(all(self.opens(r, self.OLD) for r in ("local", "offsite")))
+                staged = self.staged.read_text().strip()
+                self.assertEqual(self.staged.stat().st_mode & 0o777, 0o600)
+
+                self.assertEqual(self.begin(), backups.EXIT_OK)
+
+                self.assertEqual(self.password(), staged)
+                self.assertEqual([len(self.shell.keys[r]) for r in ("local", "offsite")], [2, 2])
+                self.assertEqual(json.loads(self.state.read_text())["oldKeys"],
+                                 {"local": [self.old_keys["local"]], "offsite": [self.old_keys["offsite"]]})
+                self.assertEqual(self.finish(), backups.EXIT_OK)
+                self.assertEqual(list(self.shell.keys["local"].values()), [staged])
+                self.assertEqual(list(self.shell.keys["offsite"].values()), [staged])
+
+    def test_a_begin_stopped_after_the_swap_only_removes_the_staged_copy_when_run_again(self):
+        self.backed_up()
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+        backups.write_whole(self.staged, self.password() + "\n")      # as if stopped before the unlink
+        self.shell.calls.clear()
+
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+
+        self.assertFalse(self.staged.exists())
+        self.assertEqual(self.shell.calls, [])
+        self.assertEqual(json.loads(self.state.read_text())["oldKeys"]["local"], [self.old_keys["local"]])
+
+    def test_a_second_begin_after_a_finished_one_changes_nothing_and_points_to_finish(self):
+        self.backed_up()
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+        new = self.password()
+        self.shell.calls.clear()
+        self.reset_out()
+
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+
+        self.assertEqual(self.password(), new)
+        self.assertEqual(self.shell.calls, [])
+        self.assertIn("Already begun", self.out.getvalue())
+
+    def test_without_the_off_site_values_only_the_local_repository_is_handled_and_it_says_so(self):
+        self.write_backup_env(**{k: v for k, v in SECRETS.items() if k not in backups.OFFSITE})
+        self.assertEqual(backups.backup(self.ctx), backups.EXIT_OK)
+        self.reset_out()
+
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+        self.assertIn("off-site: not configured in backup.env, skipped", self.out.getvalue())
+        self.assertEqual(self.finish(), backups.EXIT_OK)
+
+        self.assertEqual(list(self.shell.keys["local"].values()), [self.password()])
+        self.assertFalse([a for a, env, _ in self.shell.restic_calls() if self.shell._repo(env) == "offsite"])
+
+    def test_a_repository_that_does_not_exist_yet_is_left_to_the_next_backup(self):
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+
+        self.assertEqual(json.loads(self.state.read_text())["oldKeys"], {"local": [], "offsite": []})
+        self.assertIn("local: no repository yet", self.out.getvalue())
+        self.assertEqual(self.finish(), backups.EXIT_OK)
+        self.assertEqual(backups.backup(self.ctx), backups.EXIT_OK)
+        self.assertEqual(list(self.shell.keys["local"].values()), [self.password()])
+
+    # ---------------------------------------------------------------- finish
+
+    def test_finish_leaves_exactly_one_key_per_repository_and_it_opens_it(self):
+        self.backed_up()
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+        new = self.password()
+
+        self.assertEqual(self.finish(), backups.EXIT_OK)
+
+        for repo in ("local", "offsite"):
+            self.assertEqual(list(self.shell.keys[repo].values()), [new])
+            self.assertNotIn(self.old_keys[repo], self.shell.keys[repo])
+        removed = [a[2] for a, _, _ in self.shell.restic_calls() if a[:2] == ["key", "remove"]]
+        self.assertEqual(removed, [self.old_keys["local"], self.old_keys["offsite"]])
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.lines()[-1]["event"], "backup_password.finished")
+        self.assertEqual(self.lines()[-1]["keysLeft"], {"local": 1, "offsite": 1})
+        self.assert_no_value_anywhere(new, self.OLD)
+
+    def test_finish_refuses_without_a_finished_begin(self):
+        self.backed_up()
+        self.assertEqual(self.finish(), backups.EXIT_FAILED)
+        self.assertEqual(self.lines()[-1]["code"], "not_begun")
+
+        self.shell.offsite_up = False
+        self.assertEqual(self.begin(), backups.EXIT_FAILED)          # stopped: the staged copy is still there
+        self.shell.offsite_up = True
+        self.shell.calls.clear()
+        self.assertEqual(self.finish(), backups.EXIT_FAILED)
+        self.assertEqual(self.lines()[-1]["code"], "begin_unfinished")
+        self.assertEqual(self.shell.calls, [])
+        self.assertEqual([len(self.shell.keys[r]) for r in ("local", "offsite")], [2, 1])
+
+    def test_finish_refuses_while_off_site_old_keys_are_recorded_but_off_site_is_no_longer_configured(self):
+        self.backed_up()
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+        new = self.password()
+        self.write_backup_env(**{**{k: v for k, v in SECRETS.items() if k not in backups.OFFSITE},
+                                 "GMSHIELD_BACKUP_PASSWORD": new})
+        self.shell.calls.clear()
+
+        self.assertEqual(self.finish(), backups.EXIT_FAILED)
+
+        self.assertEqual(self.lines()[-1]["code"], "offsite_not_configured")
+        self.assertIn("put the off-site settings back in backup.env", self.out.getvalue())
+        self.assertFalse([a for a, env, _ in self.shell.restic_calls() if self.shell._repo(env) == "offsite"])
+        self.assertFalse([a for a, _, _ in self.shell.restic_calls() if a[:2] == ["key", "remove"]])
+        self.assertEqual([len(self.shell.keys[r]) for r in ("local", "offsite")], [2, 2])
+        self.assertTrue(self.state.exists())
+
+    def test_finish_names_another_key_it_did_not_record(self):
+        self.backed_up()
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+        orphan = self.shell._key_id()
+        self.shell.keys["local"][orphan] = "lost-staged-SECRET"
+
+        self.assertEqual(self.finish(), backups.EXIT_OK)
+
+        self.assertEqual(len(self.shell.keys["local"]), 2)
+        out = self.out.getvalue()
+        self.assertIn(f"local: 1 other key(s) besides the current one: {orphan[:8]}", out)
+        self.assertIn("Remove it by hand if you do not know it", out)
+        self.assertIn("other keys remain", out)
+        self.assertEqual(self.lines()[-1]["otherKeys"], {"local": [orphan[:8]]})
+        self.assertEqual(self.lines()[-1]["keysLeft"], {"local": 2, "offsite": 1})
+
+    def test_finish_never_removes_the_current_key(self):
+        self.backed_up()
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+        current = next(k for k, pw in self.shell.keys["local"].items() if pw == self.password())
+        backups.write_whole(self.state, json.dumps({"oldKeys": {"local": [current]}}))
+
+        self.assertEqual(self.finish(), backups.EXIT_FAILED)
+
+        self.assertEqual(self.lines()[-1]["code"], "current_key_recorded")
+        self.assertEqual(len(self.shell.keys["local"]), 2)
+        self.assertFalse([a for a, _, _ in self.shell.restic_calls() if a[:2] == ["key", "remove"]])
+
+    def test_a_finish_stopped_by_the_off_site_repository_is_completed_by_running_it_again(self):
+        self.backed_up()
+        self.assertEqual(self.begin(), backups.EXIT_OK)
+        self.shell.offsite_up = False
+
+        self.assertEqual(self.finish(), backups.EXIT_FAILED)
+
+        self.assertEqual(self.lines()[-1]["repository"], "offsite")
+        self.assertEqual([len(self.shell.keys[r]) for r in ("local", "offsite")], [1, 2])
+        self.shell.offsite_up = True
+        self.assertEqual(self.finish(), backups.EXIT_OK)
+        self.assertEqual([len(self.shell.keys[r]) for r in ("local", "offsite")], [1, 1])
+
+    # ---------------------------------------------------------------- both
+
+    def test_both_refuse_at_once_while_a_backup_holds_the_lock(self):
+        self.backed_up()
+        with backups.file_lock(self.s.state_dir / "backup.lock") as ok:
+            self.assertTrue(ok)
+            self.assertEqual(self.begin(), backups.EXIT_BUSY)
+            self.assertEqual(self.finish(), backups.EXIT_BUSY)
+        self.assertIn("a backup or restore test is running, try later", self.out.getvalue())
+        self.assertEqual(self.shell.calls, [])
+        self.assertEqual(self.password(), self.OLD)
+        self.assertFalse(self.staged.exists())
+
+    def test_both_refuse_root(self):
+        self.backed_up()
+        with mock.patch.object(backups.os, "geteuid", return_value=0):
+            self.assertEqual(backups.password_begin(self.ctx), backups.EXIT_FAILED)
+            self.assertEqual(backups.password_finish(self.ctx), backups.EXIT_FAILED)
+        self.assertEqual(self.out.getvalue().count("not as root"), 2)
+        self.assertEqual(self.shell.calls, [])
+        self.assertFalse(self.staged.exists())
+
+    def test_the_cli_runs_each_step_and_returns_its_exit(self):
+        from gmshield_ci import __main__ as cli
+        with mock.patch.object(cli, "load_settings", return_value=self.s), \
+                mock.patch.object(backups, "password_begin", return_value=7) as begin, \
+                mock.patch.object(backups, "password_finish", return_value=9) as finish:
+            self.assertEqual(cli.main(["backup-password", "begin"]), 7)
+            self.assertEqual((begin.call_count, finish.call_count), (1, 0))
+            self.assertEqual(cli.main(["backup-password", "finish"]), 9)
+            self.assertEqual((begin.call_count, finish.call_count), (1, 1))
+        self.assertIs(begin.call_args.args[0].s, self.s)
+
+    def test_the_cli_names_both_steps(self):
+        from gmshield_ci import __main__ as cli
+        for step in ("begin", "finish"):
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
+                cli.main(["backup-password", step, "--help"])
+            self.assertEqual(e.exception.code, 0)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
+            cli.main(["backup-password", "rotate"])
+        self.assertEqual(e.exception.code, 2)
 
 
 class RelayTest(unittest.TestCase):
