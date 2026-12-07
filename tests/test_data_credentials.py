@@ -715,6 +715,59 @@ class DataCredentialsTest(unittest.TestCase):
         return ("vault.master_rewrapped", {"rewrapped": rewrapped, "current": 3, "left": left, "unreadable": unreadable,
                                            "gone": 0, "previousKey": previous, "write": True, "failedLinesOmitted": 0})
 
+    def rotate_master(self):
+        """rotate vault-master-key beside a running part A backend created from backend.env."""
+        self.deploy()
+        self.log_lines(self.rewrapped(previous=False, rewrapped=0))
+        return self.rotate("vault-master-key")
+
+    def test_rotate_vault_master_key_needs_a_running_part_a_backend_holding_the_files_master_key(self):
+        self.ok()
+        old = self.keys()[MASTER]
+        part_a = [self.rewrapped(previous=False, rewrapped=0)]
+        cases = {
+            "not deployed": (lambda: self.deployed.unlink(missing_ok=True), part_a, "is not deployed"),
+            "stopped": (lambda: (self.deploy(), self.state.write_text(f"false {STARTED}\n")), part_a, "is not running"),
+            "another master": (lambda: self.deploy(master=base64.b64encode(bytes(32)).decode()), part_a,
+                               f"does not hold the {MASTER} of {self.base / BACKEND}"),
+            "no master held": (lambda: self.deployed.write_text("GMSHIELD_DB_USER=gmshield_backend\n"), part_a,
+                               f"does not hold the {MASTER}"),
+            "before part A": (self.deploy, [], "its release cannot read a previous key"),
+        }
+        for name, (arrange, records, said) in cases.items():
+            with self.subTest(name):
+                self.state.unlink(missing_ok=True)
+                arrange()
+                self.log_lines(*records)
+                before = self.digests()
+                res = self.run_script("rotate", "vault-master-key")
+                self.assertEqual(res.returncode, 1, res.stdout)
+                self.assertIn(said, res.stderr)
+                self.assertIn("nothing was changed", res.stderr)
+                self.assertEqual(self.digests(), before)
+                self.assertEqual(self.staged(), [])
+                self.assertNotIn(old, res.stdout + res.stderr)
+        self.state.unlink(missing_ok=True)
+        self.rotate_master()                                          # and with all of it, it rotates
+
+    def test_rotate_vault_master_key_drops_a_repeated_key_line(self):
+        self.ok()
+        b = self.base / BACKEND
+        old = self.keys()[MASTER]
+        b.write_text(b.read_text() + f"{MASTER}={old}\n# kept\n")
+        self.rotate_master()
+        text = b.read_text()
+        self.assertEqual(text.count(f"{MASTER}="), 1)
+        self.assertEqual(text.count(f"{PREVIOUS}="), 1)
+        self.assertIn("# kept\n", text)
+        b.write_text(text + f"{PREVIOUS}={old}\n")                       # finish drops every previous line
+        self.deploy()
+        self.log_lines(self.rewrapped())
+        res = self.run_script("finish", "vault-master-key")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn(PREVIOUS, b.read_text())
+        self.assertIn("# kept\n", b.read_text())
+
     def test_rotate_vault_master_key_moves_the_old_key_to_previous_and_prints_the_next_steps(self):
         self.ok()
         log = self.wrap_tools()
@@ -725,7 +778,7 @@ class DataCredentialsTest(unittest.TestCase):
                     b.write_text(re.sub(f"{PREVIOUS}=.*\n", "", b.read_text()) + f"{PREVIOUS}=\n# a comment\n")
                 before = b.read_text().splitlines()
                 old, known = self.keys(), self.secrets()
-                res = self.rotate("vault-master-key")
+                res = self.rotate_master()
                 now = b.read_text().splitlines()
                 keys = self.keys()
                 self.assertEqual(len(base64.b64decode(keys[MASTER], validate=True)), 32)
@@ -739,9 +792,9 @@ class DataCredentialsTest(unittest.TestCase):
                 self.assertEqual(now, expected)
                 self.assertEqual(b.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(self.staged(), [])
-                steps = [f"0. touch {self.base / 'gmshield-ci' / 'PAUSED'}", "password manager",
-                         f"(cd {REPO} && python3 -m gmshield_ci redeploy backend)",
-                         f"bash {REPO}/deploy/data-credentials.sh finish vault-master-key"]
+                steps = [f"step 1, the CI pause, comes before this command:\nif {self.base / 'gmshield-ci' / 'PAUSED'}",
+                         "3. Store the new", f"4. (cd {REPO} && python3 -m gmshield_ci redeploy backend)",
+                         f"5. bash {REPO}/deploy/data-credentials.sh finish vault-master-key", "run step 4 again"]
                 at = [res.stdout.find(s) for s in steps]
                 self.assertTrue(all(i >= 0 for i in at) and at == sorted(at), res.stdout)
                 self.assertIn("before the next nightly backup", res.stdout)
@@ -758,7 +811,7 @@ class DataCredentialsTest(unittest.TestCase):
 
     def test_rotate_vault_master_key_twice_is_refused_and_names_finish(self):
         self.ok()
-        self.rotate("vault-master-key")
+        self.rotate_master()
         before = self.digests()
         res = self.run_script("rotate", "vault-master-key")
         self.assertEqual(res.returncode, 1)
@@ -788,7 +841,7 @@ class DataCredentialsTest(unittest.TestCase):
     def test_finish_vault_master_key_removes_the_previous_key_once_the_backend_left_nothing_under_it(self):
         self.ok()
         old = self.keys()[MASTER]
-        self.rotate("vault-master-key")
+        self.rotate_master()
         rotated = (self.base / BACKEND).read_text()
         known = self.secrets() | {old}
         self.deploy()
@@ -803,8 +856,9 @@ class DataCredentialsTest(unittest.TestCase):
         self.assertEqual((self.base / BACKEND).stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.staged(), [])
         self.assertIn(f"logs --since {STARTED} gmshield-backend", self.docker_args.read_text())
-        steps = [f"(cd {REPO} && python3 -m gmshield_ci redeploy backend)", '"previousKey":false',
-                 f"rm {self.base / 'gmshield-ci' / 'PAUSED'}", "30 days"]
+        steps = [f"6. (cd {REPO} && python3 -m gmshield_ci redeploy backend)", '"previousKey":false',
+                 "run finish again once its checks pass", f"7. rm {self.base / 'gmshield-ci' / 'PAUSED'}",
+                 "8. Keep the old key's entry", "30 days", "no backup snapshot older than step 4"]
         at = [res.stdout.find(s) for s in steps]
         self.assertTrue(all(i >= 0 for i in at) and at == sorted(at), res.stdout)
         shown = res.stdout + res.stderr + log.read_text() + self.docker_args.read_text()
@@ -821,7 +875,7 @@ class DataCredentialsTest(unittest.TestCase):
     def test_finish_vault_master_key_too_early_changes_nothing_and_names_the_condition(self):
         self.ok()
         old = self.keys()[MASTER]
-        self.rotate("vault-master-key")
+        self.rotate_master()
         new = self.keys()[MASTER]
         ready = self.rewrapped()
         cases = {
@@ -845,7 +899,7 @@ class DataCredentialsTest(unittest.TestCase):
                                                ready], "vault.master_key_mismatch"),
             "started without": (self.deploy, [self.rewrapped(previous=False)], "previousKey=false"),
             "counts not numbers": (self.deploy, [("vault.master_rewrapped", {"left": "0", "unreadable": 0,
-                                                                             "previousKey": True})], "left=-1"),
+                                                                             "previousKey": True})], "counts that are not numbers"),
         }
         for name, (arrange, records, said) in cases.items():
             with self.subTest(name):
@@ -892,7 +946,7 @@ class DataCredentialsTest(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertFalse((self.base / "gmshield-ci").exists())
         self.ok()
-        self.rotate("vault-master-key")
+        self.rotate_master()
         self.deploy()
         self.log_lines(self.rewrapped())
         before = self.digests()

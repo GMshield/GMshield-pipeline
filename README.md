@@ -1569,20 +1569,30 @@ start wraps such keys again under the master key and logs one line, `vault.maste
 (`rewrapped`, `current`, `left` still under the previous key, `unreadable` under neither, `previousKey`; the
 backend's README, "Encryption at rest"). Two commands of `data-credentials.sh` drive it; no key is ever printed or
 put on a command line, `backend.env` is written whole beside itself, flushed and renamed (mode 600, every other
-line unchanged), and neither command restarts anything.
+line unchanged; a repeated line of either key is dropped, only one is kept), and neither command restarts anything.
 
 **When.** The key, `backend.env` or its off-server copy was exposed, or you want to retire it. With the database it
 opens every account's content; without the database it opens nothing. If `backend.env` itself leaked, replace its
 other credentials too ("Several at once"); the order does not matter, but do this one in its own CI pause.
 
-**The steps**, as roberto on roberto-server. Each command prints the next ones with these paths.
+**Before you start.** Rotate only once a nightly backup has been taken (`backup.done` and `restore_test.passed` in
+`~/gmshield-ci/state/backups/history.jsonl`) with a backend image that has F6 part A (the 2026-12-07 release or
+later). The restore test starts the image a backup was taken with; an older image reads no previous key, so a
+backup taken with one restores only with the old key as `GMSHIELD_VAULT_MASTER_KEY`.
 
-1. `bash ~/gmshield-ci/runner/deploy/data-credentials.sh rotate vault-master-key`. A new random key (32 bytes,
+**The steps**, as roberto on roberto-server. Each command prints the next ones with these step numbers and full
+paths.
+
+1. `touch ~/gmshield-ci/PAUSED`, and wait until `systemctl is-active gmshield-ci` says `inactive`.
+2. `bash ~/gmshield-ci/runner/deploy/data-credentials.sh rotate vault-master-key`. A new random key (32 bytes,
    Base64) becomes `GMSHIELD_VAULT_MASTER_KEY`, and the old one `GMSHIELD_VAULT_PREVIOUS_MASTER_KEY`. Refused,
-   with nothing changed, while the previous key already holds a value (a rotation is unfinished: run `finish`) or
-   when the master key is missing (run the script without arguments first). The running backend still holds the
-   old key alone, and everything works.
-2. `touch ~/gmshield-ci/PAUSED`, and wait until `systemctl is-active gmshield-ci` says `inactive`.
+   with nothing changed:
+   - while the previous key already holds a value (a rotation is unfinished: run `finish`);
+   - when the master key is missing (run the script without arguments first);
+   - unless `gmshield-backend` is running, holds the master key of `backend.env` (by digest) and has logged
+     `vault.master_rewrapped` since it started (proof that its release reads a previous key): otherwise, after
+     step 4, it could open no data key.
+   The running backend still holds the old key alone, and everything works.
 3. Store the new key in the password manager as a new entry beside the old one (`INFRASTRUCTURE.md`, "Key copy"):
    in your own SSH session `sed -n 's/^GMSHIELD_VAULT_MASTER_KEY=//p' ~/gmshield-ci/secrets/backend.env`, then
    clear the terminal. Do it before the next nightly backup (03:30 São Paulo time): from that backup on, the
@@ -1606,15 +1616,24 @@ other credentials too ("Several at once"); the order does not matter, but do thi
    holds the old key. Check its start line: `docker logs gmshield-backend 2>&1 | grep -F '"vault.master_'` must
    show `vault.master_rewrapped` with `"previousKey":false`, `"left":0` and `"unreadable":0`, and no
    `vault.master_key_mismatch`. If it does not, put the old key back as `GMSHIELD_VAULT_PREVIOUS_MASTER_KEY` (by
-   hand, from the password manager, mode 600 stays) and redeploy.
+   hand, from the password manager, never shown and never on a command line; mode 600 stays):
+   ```
+   f=~/gmshield-ci/secrets/backend.env; read -rs -p 'Old key (not shown): ' k; echo
+   sed -i '/^GMSHIELD_VAULT_PREVIOUS_MASTER_KEY=/d' "$f" && printf 'GMSHIELD_VAULT_PREVIOUS_MASTER_KEY=%s\n' "$k" >> "$f"; unset k
+   ```
+   (`read` and `printf` are the shell's own, so the key is on no command line; `sed -i` keeps the file's mode.)
+   Then redeploy (step 4) and run `finish` (step 5) again once its checks pass.
 7. `rm ~/gmshield-ci/PAUSED`.
-8. Keep the old key's entry in the password manager 30 days, then delete it: the backups made before the
-   rotation (kept 30 days) hold data keys wrapped under it.
+8. Keep the old key's entry in the password manager at least 30 days: the backups made before the rotation hold
+   data keys wrapped under it. Before deleting the entry, check that no snapshot older than the redeploy of step 4
+   is left: retention (`forget --keep-within 30d`) counts from the newest snapshot, not from today, so missed
+   nights keep old ones longer. List them as `INFRASTRUCTURE.md`, "Restore from a backup", says (`restic
+   snapshots --tag gmshield-backup`), or read the `backup.done` lines in `~/gmshield-ci/state/backups/history.jsonl`.
 
 The monitor mails `vault.master_key_mismatch` and `vault.master_rewrap_failed` at once ("Security events"),
 like `vault.data_key_failed`, which also follows a mismatch for each account it touches.
 
-*During the window* (from step 1 to step 5): the nightly restore test passes `GMSHIELD_VAULT_PREVIOUS_MASTER_KEY`
+*During the window* (from step 2 to step 5): the nightly restore test passes `GMSHIELD_VAULT_PREVIOUS_MASTER_KEY`
 to its throwaway backend whenever `backend.env` holds one, so a backup made before the rotation still checks.
 A rollback, or a redeploy whose health check fails, brings back the previous container: created before step 4,
 it holds the old key alone and cannot open the data keys already re-wrapped (the monitor mails the mismatch).
@@ -1624,7 +1643,7 @@ previous key. After step 5 and before step 6, the running container still holds 
 *Restoring a backup older than the rotation* (`INFRASTRUCTURE.md`, "Restore from a backup"): its data keys are
 wrapped under the old key. Put the old key from the password manager into `backend.env` as
 `GMSHIELD_VAULT_PREVIOUS_MASTER_KEY` before the backend starts on the restored database; its start re-wraps
-them under the current key. Then `finish vault-master-key` and steps 6 to 7 as above. After the 30 days no
+them under the current key. Then `finish vault-master-key` and steps 6 and 7 as above. After the 30 days no
 backup needs the old key.
 
 ### The vault's index key
@@ -1638,15 +1657,19 @@ rest"). With a copy of the database and this key, someone can test guesses (is t
 key alone opens no content and forges no session. Replace it when it leaked together with a database copy or
 backups.
 
-Replacing it changes every one of those hashes at once, so it is a planned outage, done by hand, and it needs
-backend and worker support that does not exist yet: a one-off mode that, under the old and the new key together,
-recomputes each stored fingerprint from the decrypted value, and a way to run every indexed version's index jobs
-again. Until those exist, this is the procedure to follow once they do:
+**It cannot be done today.** Replacing it changes every one of those hashes at once, so it is a planned outage,
+done by hand, and it needs backend and worker support that does not exist: the backend has no mode that, under the
+old and the new key together, recomputes each stored fingerprint from the decrypted value, and there is no way to
+run every indexed version's index jobs again. Without the first, every account and record lookup fails after the
+switch. The steps below are the procedure to follow once that support is built:
 
-1. Announce the outage. `touch ~/gmshield-ci/PAUSED` and wait for `inactive`; run a backup and wait for
-   `restore_test.passed` (`sudo systemctl start --no-block gmshield-backup`, then `tail -n 4
-   ~/gmshield-ci/state/backups/history.jsonl`).
-2. Stop the frontend and the worker (`docker stop gmshield-frontend gmshield-worker`): the site is down from here.
+1. Announce the outage. `touch ~/gmshield-ci/PAUSED` and wait for `inactive`. Dalton, with sudo: run a backup
+   (`sudo systemctl start --no-block gmshield-backup`), then wait for `restore_test.passed` in `tail -n 4
+   ~/gmshield-ci/state/backups/history.jsonl`.
+2. Stop the frontend (`docker stop gmshield-frontend`): the site is down from here and no new work is queued. Let
+   the worker drain the Redis streams `gmshield:work:interactive` and `gmshield:work:ingestion`: wait until no
+   job is `queued` or `running` and the group `workers` has nothing pending on either stream (a job claimed under
+   the old key's grant hash fails after the switch). Then stop the worker (`docker stop gmshield-worker`).
 3. Put a new random key (`openssl rand -base64 32`, in your own SSH session, then clear the terminal) into
    `backend.env` in place of the old one with an editor (mode 600 stays; never as a command's argument), and store
    it in the password manager beside the old one. Keep the old key's entry 30 days, as for the master key: older backups need it.

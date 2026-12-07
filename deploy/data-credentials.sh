@@ -65,7 +65,9 @@
 # rotate vault-master-key (security report F6 part B) writes a new random master key (32 bytes in Base64) into
 # backend.env and moves the old one to GMSHIELD_VAULT_PREVIOUS_MASTER_KEY: the backend opens a data key under either,
 # and every start wraps the old ones again under the new key (its line vault.master_rewrapped). It is refused while
-# the previous key holds a value (an unfinished rotation). finish vault-master-key then removes the previous key, but
+# the previous key holds a value (an unfinished rotation), and unless the running gmshield-backend holds the file's
+# master key (by digest) and has logged vault.master_rewrapped since it started (its release reads a previous key).
+# A repeated line of either key is dropped. finish vault-master-key then removes the previous key, but
 # only when the running gmshield-backend holds both keys of backend.env (compared by digest) and its log since that
 # container started has vault.master_rewrapped with previousKey=true, left=0 and unreadable=0, and no
 # vault.master_key_mismatch; otherwise it names the condition that failed and changes nothing. Both write backend.env
@@ -422,7 +424,8 @@ master_key_files() {   # the files rotate and finish need, else refused before a
   [ -f "$B" ] || die "there is no $B: run $0 without arguments first; nothing was changed"
   has "$B" "$MASTER" || die "$MASTER is missing in $B: run $0 without arguments first; nothing was changed"
 }
-stage_master() {   # stage_master <master> <previous>: backend.env with both lines replaced; an empty previous drops its line
+stage_master() {   # stage_master <master> <previous>: backend.env with both lines replaced (a repeated line of either
+  # key is dropped); an empty previous drops its line
   local line sm=0 sp=0
   stage_to "$B"
   while IFS= read -r line || [ -n "$line" ]; do
@@ -449,61 +452,31 @@ write_master() {   # write_master <master> <previous>: staged, flushed, renamed,
   trap '' INT TERM HUP
   put_in_place vault-master-key
 }
-rotate_master() {
-  local old new
-  echo "==> Rotate vault-master-key"
-  master_key_files
-  has "$B" "$PREVIOUS" &&
-    die "a rotation is unfinished: $PREVIOUS in $B still holds the key replaced before. Finish it first: bash $0 finish vault-master-key; nothing was changed"
-  old=$(value "$B" "$MASTER")
-  new=$(openssl rand -base64 32)
-  [[ $new =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "openssl gave no random key; nothing was changed"
-  [ "$new" != "$old" ] && [ "$new" != "$(value "$B" "$INDEX")" ] || die "the new key equals a key in use; nothing was changed"
-  write_master "$new" "$old"
-  unset new old
-  echo "    $MASTER: replaced in $B"
-  echo "    $PREVIOUS: holds the key it replaced, until finish"
-  echo "DONE: nothing secret was printed. The running backend still holds the old master key alone."
-  echo "NEXT, in this order (README.md, \"The vault's master key\"):"
-  echo "    0. touch $CI_HOME/PAUSED"
-  echo "       Pause CI first, and wait until \`systemctl is-active gmshield-ci\` says inactive."
-  echo "    1. Store the new $MASTER in the password manager as a new entry, and keep the old key's entry"
-  echo "       (INFRASTRUCTURE.md, \"Key copy\"). In your own SSH session, read it with"
-  echo "       sed -n 's/^$MASTER=//p' $B"
-  echo "       then clear the terminal. Do it before the next nightly backup (03:30 Sao Paulo time): from then on the"
-  echo "       backups hold data keys under the new key, and no backup can be read without that copy."
-  echo "    2. (cd $RUNNER && python3 -m gmshield_ci redeploy backend)"
-  echo "       The site is down while the backend is created again; its start wraps every data key under the new key."
-  echo "    3. bash $RUNNER/deploy/data-credentials.sh finish vault-master-key"
-  echo "       It removes the old key from $B only once the backend's start line says nothing is left under it,"
-  echo "       and prints the last steps. Until then CI stays paused."
-  echo "    A rollback brings back the previous container, which holds the old key alone: run step 2 again."
-}
-finish_master() {
-  local state running started held verdict kind left unreadable prev mismatch failed k
-  echo "==> Finish vault-master-key"
-  master_key_files
-  if ! has "$B" "$PREVIOUS"; then
-    echo "    $PREVIOUS: already done (no rotation to finish)"
-    return 0
-  fi
+# The running backend, as rotate and finish read it: never restarted, its keys compared by digest, never printed.
+REDEPLOY_BACKEND="(cd $RUNNER && python3 -m gmshield_ci redeploy backend)"
+backend_started() {   # sets STARTED (the container's start time) or dies: the backend must be running
+  local state running
   command -v docker >/dev/null || die "docker is missing; nothing was changed"
   command -v python3 >/dev/null || die "python3 is missing; nothing was changed"
   state=$(docker inspect "$BACKEND_CONTAINER" --format '{{.State.Running}} {{.State.StartedAt}}' 2>/dev/null) ||
-    die "$BACKEND_CONTAINER is not deployed: (cd $RUNNER && python3 -m gmshield_ci redeploy backend) first; nothing was changed"
-  read -r running started <<< "$state"
-  [ "$running" = true ] && [ -n "$started" ] ||
-    die "$BACKEND_CONTAINER is not running: (cd $RUNNER && python3 -m gmshield_ci redeploy backend) first; nothing was changed"
-  # The keys the container was created with, compared with the file's by digest: searched, never printed.
+    die "$BACKEND_CONTAINER is not deployed: $REDEPLOY_BACKEND first; nothing was changed"
+  read -r running STARTED <<< "$state"
+  [ "$running" = true ] && [ -n "$STARTED" ] ||
+    die "$BACKEND_CONTAINER is not running: $REDEPLOY_BACKEND first; nothing was changed"
+}
+backend_holds() {   # backend_holds <key>...: 0 when the container was created with the file's value of each key
+  local held k
   held=$(docker inspect "$BACKEND_CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null) ||
     die "cannot read the settings of $BACKEND_CONTAINER; nothing was changed"
-  for k in "$MASTER" "$PREVIOUS"; do
+  for k in "$@"; do
     [ "$(hash_value "$(printf '%s\n' "$held" | sed -n "s/^$k=//p" | tail -n 1)")" = "$(hash_of "$B" "$k")" ] ||
-      die "$BACKEND_CONTAINER does not hold the $k of $B: it was not created again since the rotation. Run (cd $RUNNER && python3 -m gmshield_ci redeploy backend) first; nothing was changed"
+      { HELD_MISSING=$k; return 1; }
   done
-  held=""
-  # Its log since this container started (each redeploy creates a new one), read as JSON lines by their event.
-  verdict=$(docker logs --since "$started" "$BACKEND_CONTAINER" 2>&1 | python3 -c '
+}
+start_line() {   # sets KIND (line|none) LEFT UNREADABLE PREV MISMATCH FAILED from the log since $STARTED
+  local verdict
+  # Each redeploy creates a new container, so this is its current start; the lines are read as JSON, by "event".
+  verdict=$(docker logs --since "$STARTED" "$BACKEND_CONTAINER" 2>&1 | python3 -c '
 import json, sys
 last, mismatch, failed = None, 0, 0
 for raw in sys.stdin.buffer:
@@ -530,34 +503,86 @@ else:
     print("line", count("left"), count("unreadable"), "true" if last.get("previousKey") is True else "false",
           mismatch, failed)
 ') || die "cannot read the log of $BACKEND_CONTAINER; nothing was changed"
-  read -r kind left unreadable prev mismatch failed <<< "$verdict"
-  [ "$mismatch" = 0 ] ||
+  read -r KIND LEFT UNREADABLE PREV MISMATCH FAILED <<< "$verdict"
+}
+rotate_master() {
+  local old new
+  echo "==> Rotate vault-master-key"
+  master_key_files
+  has "$B" "$PREVIOUS" &&
+    die "a rotation is unfinished: $PREVIOUS in $B still holds the key replaced before. Finish it first: bash $0 finish vault-master-key; nothing was changed"
+  # The running backend must read a previous key (F6 part A: it logs vault.master_rewrapped at every start) and hold
+  # this file's master key: else, once redeployed, it could open no data key.
+  backend_started
+  backend_holds "$MASTER" ||
+    die "$BACKEND_CONTAINER does not hold the $MASTER of $B: settle that first (README.md, \"The vault's master key\"); nothing was changed"
+  start_line
+  [ "$KIND" = line ] ||
+    die "the log of $BACKEND_CONTAINER has no vault.master_rewrapped line since it started: its release cannot read a previous key (F6 part A, 2026-12-07), or its start is not complete; nothing was changed"
+  old=$(value "$B" "$MASTER")
+  new=$(openssl rand -base64 32)
+  [[ $new =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "openssl gave no random key; nothing was changed"
+  [ "$new" != "$old" ] && [ "$new" != "$(value "$B" "$INDEX")" ] || die "the new key equals a key in use; nothing was changed"
+  write_master "$new" "$old"
+  unset new old
+  echo "    $MASTER: replaced in $B"
+  echo "    $PREVIOUS: holds the key it replaced, until finish"
+  echo "DONE: nothing secret was printed. The running backend still holds the old master key alone."
+  echo "NEXT, the steps of README.md, \"The vault's master key\" (step 1, the CI pause, comes before this command:"
+  echo "if $CI_HOME/PAUSED is not there yet, touch it now and wait until \`systemctl is-active gmshield-ci\` says inactive):"
+  echo "    3. Store the new $MASTER in the password manager as a new entry, and keep the old key's entry"
+  echo "       (INFRASTRUCTURE.md, \"Key copy\"). In your own SSH session, read it with"
+  echo "       sed -n 's/^$MASTER=//p' $B"
+  echo "       then clear the terminal. Do it before the next nightly backup (03:30 Sao Paulo time): from then on the"
+  echo "       backups hold data keys under the new key, and no backup can be read without that copy."
+  echo "    4. $REDEPLOY_BACKEND"
+  echo "       The site is down while the backend is created again; its start wraps every data key under the new key."
+  echo "    5. bash $RUNNER/deploy/data-credentials.sh finish vault-master-key"
+  echo "       It removes the old key from $B only once the backend's start line says nothing is left under it,"
+  echo "       and prints the last steps. Until then CI stays paused."
+  echo "    A rollback brings back the previous container, which holds the old key alone: run step 4 again."
+}
+finish_master() {
+  echo "==> Finish vault-master-key"
+  master_key_files
+  if ! has "$B" "$PREVIOUS"; then
+    echo "    $PREVIOUS: already done (no rotation to finish)"
+    return 0
+  fi
+  backend_started
+  backend_holds "$MASTER" "$PREVIOUS" ||
+    die "$BACKEND_CONTAINER does not hold the $HELD_MISSING of $B: it was not created again since the rotation. Run $REDEPLOY_BACKEND first; nothing was changed"
+  start_line
+  [ "$MISMATCH" = 0 ] ||
     die "the log of $BACKEND_CONTAINER has vault.master_key_mismatch: data keys open under neither key it holds. Keep both keys; README.md, \"The vault's master key\"; nothing was changed"
-  if [ "$kind" != line ]; then
-    [ "$failed" = 0 ] ||
+  if [ "$KIND" != line ]; then
+    [ "$FAILED" = 0 ] ||
       die "the log of $BACKEND_CONTAINER has vault.master_rewrap_failed and no vault.master_rewrapped line: redeploy backend again; nothing was changed"
     die "the log of $BACKEND_CONTAINER has no vault.master_rewrapped line since it started: wait until its start is complete, then run finish again; nothing was changed"
   fi
-  [ "$prev" = true ] ||
+  [ "$LEFT" != -1 ] && [ "$UNREADABLE" != -1 ] ||
+    die "the vault.master_rewrapped line of $BACKEND_CONTAINER has counts that are not numbers: check the backend's version (F6 part A, 2026-12-07 or later); nothing was changed"
+  [ "$PREV" = true ] ||
     die "the vault.master_rewrapped line of $BACKEND_CONTAINER says previousKey=false: it started without the previous key; redeploy backend first; nothing was changed"
-  [ "$left" = 0 ] ||
-    die "the vault.master_rewrapped line of $BACKEND_CONTAINER says left=$left: data keys are still under the old key; redeploy backend again; nothing was changed"
-  [ "$unreadable" = 0 ] ||
-    die "the vault.master_rewrapped line of $BACKEND_CONTAINER says unreadable=$unreadable; README.md, \"The vault's master key\"; nothing was changed"
+  [ "$LEFT" = 0 ] ||
+    die "the vault.master_rewrapped line of $BACKEND_CONTAINER says left=$LEFT: data keys are still under the old key; redeploy backend again; nothing was changed"
+  [ "$UNREADABLE" = 0 ] ||
+    die "the vault.master_rewrapped line of $BACKEND_CONTAINER says unreadable=$UNREADABLE; README.md, \"The vault's master key\"; nothing was changed"
   echo "    $BACKEND_CONTAINER holds both keys and its start left nothing under the old one (left=0, unreadable=0)"
   write_master "$(value "$B" "$MASTER")" ""
   echo "    $PREVIOUS: removed from $B"
   echo "DONE: nothing secret was printed. The running backend still holds the old key as its previous one."
-  echo "NEXT (README.md, \"The vault's master key\"):"
-  echo "    1. (cd $RUNNER && python3 -m gmshield_ci redeploy backend)"
-  echo "       The site is down while the backend is created again."
-  echo "    2. docker logs $BACKEND_CONTAINER 2>&1 | grep -F '\"vault.master_'"
-  echo "       Its start line vault.master_rewrapped must say \"previousKey\":false, \"left\":0 and \"unreadable\":0, with no"
-  echo "       vault.master_key_mismatch line. If it does not, put the old key back as $PREVIOUS from the password"
-  echo "       manager and run step 1 again."
-  echo "    3. rm $CI_HOME/PAUSED"
-  echo "    4. Keep the old key's entry in the password manager 30 days (until $(date -d '+30 days' +%F)): the backups made"
-  echo "       before the rotation hold data keys under it, and restoring one needs it as $PREVIOUS."
+  echo "NEXT, the steps of README.md, \"The vault's master key\":"
+  echo "    6. $REDEPLOY_BACKEND"
+  echo "       The site is down while the backend is created again. Then check its start line:"
+  echo "       docker logs $BACKEND_CONTAINER 2>&1 | grep -F '\"vault.master_'"
+  echo "       vault.master_rewrapped must say \"previousKey\":false, \"left\":0 and \"unreadable\":0, with no"
+  echo "       vault.master_key_mismatch line. If it does not, put the old key back as $PREVIOUS (the README's step 6"
+  echo "       says how, without showing it), redeploy, and run finish again once its checks pass."
+  echo "    7. rm $CI_HOME/PAUSED"
+  echo "    8. Keep the old key's entry in the password manager 30 days (until $(date -d '+30 days' +%F)), and delete it only"
+  echo "       once no backup snapshot older than step 4 is left: those backups hold data keys under it, and restoring one"
+  echo "       needs it as $PREVIOUS."
 }
 if [ "$ROTATE" = vault-master-key ]; then rotate_master; exit 0; fi
 if [ -n "$FINISH" ]; then finish_master; exit 0; fi
