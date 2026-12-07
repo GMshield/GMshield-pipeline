@@ -2,13 +2,19 @@
 fake backend (tests/fixtures/sm2/stub.py) for each row of the story's matrix. No answer or passage text may reach
 the result or standard output. Run: python3 -m unittest tests.test_sm2 -v"""
 import contextlib
+import http.server
 import importlib.util
 import io
 import json
 import os
+import ssl
 import stat
+import subprocess
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -353,8 +359,13 @@ class TargetTest(unittest.TestCase):
     def test_address_and_credential_from_the_container(self):
         self.docker(**{"gm27-backend": {"networks": {"gm27-app": "172.30.9.4", "gm27-data": "172.30.8.4"},
                                         "env": ["GMSHIELD_X=1", "GMSHIELD_FRONTEND_CREDENTIAL=fake=fake"]}})
-        t = sm2.resolve_target("gm27-backend", "gm27-app")
-        self.assertEqual(t.base, "http://172.30.9.4:8080")
+        ca = self.state.parent / "ca.crt"
+        TlsFiles(self.state.parent / "tls").copy_ca(ca)
+        t = sm2.resolve_target("gm27-backend", "gm27-app", ca)
+        self.assertEqual(t.base, "https://gm27-backend:8443")              # L9 part B: by name, HTTPS only
+        handler = next(h for h in t.opener.handlers if isinstance(h, sm2._PinnedHTTPSHandler))
+        self.assertEqual(handler._connection.keywords["address"], "172.30.9.4")
+        self.assertNotIn("172.30.9.4", repr(t))
         self.assertEqual(t.credential, "fake=fake")
         self.assertNotIn("fake", repr(t))
 
@@ -367,7 +378,9 @@ class TargetTest(unittest.TestCase):
                   {"Destination": "/run/gmshield/secrets", "Source": str(folder), "RW": False}]
         self.docker(**{"gmshield-backend": {"networks": {"gmshield-app": "10.0.0.2"}, "mounts": mounts,
                                             "env": ["GMSHIELD_FRONTEND_CREDENTIAL=from-env"]}})
-        self.assertEqual(sm2.resolve_target("gmshield-backend", "gmshield-app").credential, "from-file=fake")
+        ca = self.state.parent / "ca.crt"
+        TlsFiles(self.state.parent / "tls").copy_ca(ca)
+        self.assertEqual(sm2.resolve_target("gmshield-backend", "gmshield-app", ca).credential, "from-file=fake")
         (folder / "GMSHIELD_FRONTEND_CREDENTIAL").write_bytes(b"crlf=fake\r\n")
         self.assertEqual(sm2.held_secret("gmshield-backend", "GMSHIELD_FRONTEND_CREDENTIAL"), "crlf=fake")
         # No file of that name in the folder: the environment (a name not on the service's list)
@@ -386,6 +399,12 @@ class TargetTest(unittest.TestCase):
         self.docker(**{"gmshield-backend": {"networks": {"gmshield-app": "10.0.0.2"}, "env": []}})
         with self.assertRaisesRegex(sm2.Refused, "GMSHIELD_FRONTEND_CREDENTIAL"):
             sm2.resolve_target("gmshield-backend", "gmshield-app")
+
+    def test_no_readable_authority_is_a_refusal(self):
+        self.docker(**{"gmshield-backend": {"networks": {"gmshield-app": "10.0.0.2"},
+                                            "env": ["GMSHIELD_FRONTEND_CREDENTIAL=fake"]}})
+        with self.assertRaisesRegex(sm2.Refused, "authority's certificate"):
+            sm2.resolve_target("gmshield-backend", "gmshield-app", self.state.parent / "missing.crt")
 
     def test_release_tags_from_labels_images_and_release_files(self):
         full = "abcdef1234567890abcdef1234567890abcdef12"
@@ -417,6 +436,96 @@ class PdfTest(unittest.TestCase):
         for i, off in enumerate(offsets, 1):
             self.assertTrue(pdf[off:].startswith(b"%d 0 obj" % i))
         self.assertNotEqual(pdf, sm2.generated_pdf(60, "20261120120001"))
+
+
+class TlsFiles:
+    """A throwaway authority and a leaf naming `name` (openssl), as deploy/certs.sh makes them."""
+
+    def __init__(self, folder: Path, name: str = "gm27-backend"):
+        folder.mkdir(parents=True, exist_ok=True)
+        self.ca, self.crt, self.key = folder / "ca.crt", folder / "tls.crt", folder / "tls.key"
+        ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+        run = lambda *a: subprocess.run(["openssl", *a], check=True, capture_output=True)
+        run("req", "-x509", *ec, "-keyout", str(folder / "ca.key"), "-out", str(self.ca), "-days", "2",
+            "-subj", "/CN=test authority", "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
+        run("req", *ec, "-keyout", str(self.key), "-out", str(folder / "tls.csr"), "-subj", f"/CN={name}")
+        (folder / "ext").write_text(f"subjectAltName=DNS:{name}\nbasicConstraints=critical,CA:FALSE\n"
+                                    "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
+                                    "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
+        run("x509", "-req", "-in", str(folder / "tls.csr"), "-CA", str(self.ca), "-CAkey", str(folder / "ca.key"),
+            "-set_serial", "7", "-days", "2", "-extfile", str(folder / "ext"), "-out", str(self.crt))
+
+    def copy_ca(self, to: Path) -> None:
+        to.write_bytes(self.ca.read_bytes())
+
+
+class PinnedTlsTest(unittest.TestCase):
+    """L9 part B: SM-2, SM-1 and the sample library reach the backend over HTTPS at its container's address, verifying
+    the chain and the container's name against the private authority only."""
+
+    def setUp(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.good = TlsFiles(tmp / "good")
+        self.other = TlsFiles(tmp / "other")                     # another authority, the same name
+        self.wrong_name = TlsFiles(tmp / "wrong", "somebody-else")
+
+    def serve(self, files: TlsFiles) -> int:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"host": self.headers.get("Host")}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_cert_chain(files.crt, files.key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def get(self, port: int, ca: Path):
+        opener = sm2.pinned_opener("127.0.0.1", sm2.tls_context(ca))
+        return opener.open(urllib.request.Request(f"https://gm27-backend:{port}/actuator/health"), timeout=10)
+
+    def test_the_leaf_of_the_authority_naming_the_container_is_reached_at_the_address(self):
+        with self.get(self.serve(self.good), self.good.ca) as r:
+            self.assertEqual(r.status, 200)
+            self.assertTrue(json.loads(r.read())["host"].startswith("gm27-backend:"))   # the name, not the address
+
+    def test_another_authority_or_another_name_is_refused(self):
+        for files in (self.other, self.wrong_name):
+            with self.subTest(files.crt.parent.name), self.assertRaises(urllib.error.URLError) as e:
+                self.get(self.serve(files), self.good.ca)
+            self.assertIsInstance(e.exception.reason, ssl.SSLCertVerificationError)
+
+    def test_plain_http_is_never_sent(self):
+        opener = sm2.pinned_opener("127.0.0.1", sm2.tls_context(self.good.ca))
+        with self.assertRaises(urllib.error.URLError):
+            opener.open("http://gm27-backend:9/actuator/health", timeout=5)
+
+    def test_the_api_and_the_sm1_runner_use_the_targets_opener(self):
+        port = self.serve(self.good)
+        target = sm2.Target(f"https://gm27-backend:{port}", "cred", "gm27-backend", "gm27-app",
+                            sm2.pinned_opener("127.0.0.1", sm2.tls_context(self.good.ca)))
+        api = sm2.Api(target, mock.Mock(token="tok"))
+        self.assertEqual(api.call("GET", "/actuator/health").status, 200)
+        from gmshield_ci import sm1
+        runner = sm1.load_runner()
+        r_api = runner.Api(target.base, target.credential, opener=target.opener)
+        self.assertEqual(r_api.call("GET", "/actuator/health").status, 200)
+        # The default opener reaches the address itself, so only the certificate check can fail: the authority is
+        # not among the system's.
+        unverified = runner.Api(f"https://127.0.0.1:{port}", "cred").call("GET", "/actuator/health")
+        self.assertEqual(unverified.status, 0)                    # the same server answered 200 when verified
 
 
 if __name__ == "__main__":

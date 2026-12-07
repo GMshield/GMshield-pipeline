@@ -200,7 +200,8 @@ class MonitorTest(unittest.TestCase):
         for svc in ("postgres", "redis", "qdrant"):
             (self.home / "certs" / svc).mkdir(parents=True)
             (self.home / "certs" / svc / "tls.crt").write_text("cert")
-        (self.home / "certs" / "backend").mkdir()         # a client's folder: the authority's copy, no leaf
+        (self.home / "certs" / "backend").mkdir()
+        (self.home / "certs" / "backend" / "ca.crt").write_text("authority")   # what the backend's probe verifies
         self.s = Settings(home=self.home, org="GMshield", branches=("develop", "main"), registry="localhost:5000",
                           prod_network="gmshield-app", ci_slice="ci.slice", repos=[], images={"zap": ZAP},
                           semgrep_rulesets=[], limits={}, gates={})
@@ -391,13 +392,33 @@ class MonitorTest(unittest.TestCase):
 
         probes = [c for c in self.host.calls if c[:2] == ["docker", "run"]]
         self.assertEqual(len(probes), 2)
-        for cmd, network, url in ((probes[0], "gmshield-app", "http://gmshield-backend:8080/actuator/health"),
-                                  (probes[1], "gmshield-edge", "http://gmshield-frontend:3000/api/health")):
-            self.assertEqual(backups_option(cmd, "--network"), [network])
+        backend, frontend = probes
+        self.assertEqual(backups_option(backend, "--network"), ["gmshield-app"])
+        self.assertEqual(backend[backend.index(ZAP) + 1:],             # L9 part B: verified HTTPS, by name
+                         ["-fsS", "-m", "10", "--cacert", "/certs/ca.crt", "-o", "/dev/null",
+                          "https://gmshield-backend:8443/actuator/health"])
+        self.assertEqual(backups_option(backend, "--mount"),
+                         [f"type=bind,src={self.home / 'certs' / 'backend' / 'ca.crt'},dst=/certs/ca.crt,readonly"])
+        self.assertNotIn("-k", backend)
+        self.assertNotIn("--insecure", backend)
+        self.assertEqual(backups_option(frontend, "--network"), ["gmshield-edge"])
+        self.assertEqual(frontend[frontend.index(ZAP) + 1:],
+                         ["-fsS", "-m", "10", "-o", "/dev/null", "http://gmshield-frontend:3000/api/health"])
+        self.assertEqual(backups_option(frontend, "--mount"), [])
+        for cmd in probes:
             self.assertEqual(backups_option(cmd, "--cgroup-parent"), ["ci.slice"])
             self.assertIn("--no-healthcheck", cmd)
             self.assertIn("--rm", cmd)
-            self.assertEqual(cmd[cmd.index(ZAP) + 1:], ["-fsS", "-m", "10", "-o", "/dev/null", url])
+
+    def test_the_backends_probe_without_its_authority_is_app_down_and_not_run(self):
+        self.settled()
+        (self.home / "certs" / "backend" / "ca.crt").unlink()
+        self.host.calls.clear()
+        lines = self.once()
+        probes = [c for c in self.host.calls if c[:2] == ["docker", "run"]]
+        self.assertEqual([c[-1] for c in probes], ["http://gmshield-frontend:3000/api/health"])
+        self.assertIn({"event": "app.down", "part": "gmshield-backend", "reason": "ca_missing"},
+                      [{k: v for k, v in l.items() if k != "time"} for l in lines])
 
     def test_an_open_problem_is_mailed_again_each_day_it_lasts(self):
         self.settled()

@@ -26,12 +26,16 @@ UP = f"bash {REPO}/deploy/stack.sh up"
 #   $FAKE/accepts/<kind>     the one value that service takes now (postgres, redis-backend, redis-worker, qdrant;
 #                            frontend and worker: the backend's check of that service credential)
 #   $FAKE/down/<kind>        present: that service gives no answer
+#   $FAKE/stopped            present: `docker inspect -f {{.State.Running}}` says no container runs
+#   $FAKE/http8080, tls12    present: the backend still answers plain HTTP on 8080, or accepts TLS 1.2
+#   $FAKE/tls12-unchecked    present: the TLS 1.2 probe never reaches a handshake (curl exit 6)
 # Every command line it is given goes to $FAKE/argv.log. The values reach it as they reach the real probes:
 # through the environment.
 DOCKER = r'''#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE/argv.log"
 case $1 in
   inspect)
+    if [ "$2" = -f ]; then [ -f "$FAKE/containers/$4" ] && [ ! -e "$FAKE/stopped" ] && echo true; exit 0; fi
     [ -f "$FAKE/containers/$2" ] || exit 1
     case " $* " in
       *.Mounts*.Source*) sed -n 1p "$FAKE/mounts/$2" 2>/dev/null ;;
@@ -68,6 +72,11 @@ case " $* " in
       *qdrant:6333*) kind=qdrant ;;
       */api/v1/version*) kind=frontend ;;
       */internal/v1/version*) kind=worker ;;
+      *--tls-max*) [ -e "$FAKE/tls12" ] && exit 0; [ -e "$FAKE/tls12-unchecked" ] && exit 6; exit 35 ;;
+      *http://gmshield-backend:8080*) [ -e "$FAKE/http8080" ] && exit 0; exit 7 ;;
+      *https://gmshield-backend:8443/actuator/health*)
+        case "$*" in *other.crt*) printf 000; exit 60 ;; esac
+        printf 200; exit 0 ;;
       *) exit 9 ;;
     esac
     answer "$kind" "${QAPI:-}"
@@ -380,7 +389,7 @@ class ReplacedRowsTest(StackCheckCase):
     def test_usage(self):
         res, _ = self.check("everything")
         self.assertEqual(res.returncode, 2)
-        self.assertIn("[replaced|left]", res.stderr)
+        self.assertIn("[replaced|left|https]", res.stderr)
         self.assertFalse((self.fake / "argv.log").exists())  # nothing was asked
 
 
@@ -467,6 +476,82 @@ class LeftBehindRowsTest(StackCheckCase):
         res, rows = self.check("left")
         self.assertEqual(rows[0], f"FAIL  there is no authority: {self.home}/ca/ca.crt is missing")
         self.assertEqual(res.returncode, 1)
+
+
+class HttpsRowsTest(StackCheckCase):
+    """`stack_check.sh https` (L9 part B): the backend over verified HTTPS from both callers' networks, and nothing
+    on 8080."""
+
+    HTTPS_ROWS = [
+        "PASS  backend: HTTPS health with the frontend's authority file, from gmshield-app",
+        "PASS  backend: another authority is refused, from gmshield-app",
+        "PASS  backend: HTTPS health with the worker's authority file, from gmshield-work",
+        "PASS  backend: another authority is refused, from gmshield-work",
+        "PASS  backend: TLS 1.2 is refused",
+        "PASS  backend: /api/v1 over HTTPS needs the frontend's credential",
+        "PASS  backend: /internal/v1 over HTTPS needs the worker's credential"]
+
+    def setUp(self):
+        super().setUp()
+        for client in ("frontend", "worker"):                # each caller's copy of the authority's certificate
+            (self.home / "certs" / client).mkdir(parents=True)
+            (self.home / "certs" / client / "ca.crt").write_text("authority")
+
+    def test_a_backend_with_https_only_passes_every_row(self):
+        res, rows = self.check("https")
+        self.assertEqual(rows, self.HTTPS_ROWS + [
+            "PASS  backend: nothing answers on gmshield-backend:8080, from gmshield-app",
+            "PASS  backend: nothing answers on gmshield-backend:8080, from gmshield-work",
+            "PASS  frontend.env: the backend's address is HTTPS",
+            "PASS  gmshield-frontend calls the backend over HTTPS",
+            "PASS  worker.env: the backend's address is HTTPS",
+            "PASS  gmshield-worker calls the backend over HTTPS"])
+        self.assertEqual(res.returncode, 0)
+        argv = (self.fake / "argv.log").read_text()
+        self.assertNotIn(" -k ", argv)
+        self.assertNotIn("--insecure", argv)
+
+    def test_a_backend_released_before_part_b_fails_only_the_8080_rows_with_their_message(self):
+        (self.fake / "http8080").touch()
+        res, rows = self.check("https")
+        self.assertEqual([r for r in rows if r.startswith("FAIL")], [
+            f"FAIL  backend: gmshield-backend:8080 still answers from gmshield-{n} (expected until the backend "
+            "release with L9 part B)" for n in ("app", "work")])
+        self.assertEqual(rows[:7], self.HTTPS_ROWS)
+        self.assertEqual(res.returncode, 1)
+
+    def test_a_caller_created_before_the_move_must_be_redeployed_before_the_backend_release(self):
+        self.holds("worker", "GMSHIELD_BACKEND_URL", "http://gmshield-backend:8080")
+        (self.fake / "containers" / "gmshield-frontend").unlink()
+        res, rows = self.check("https")
+        self.assertIn("FAIL  gmshield-worker does not call https://gmshield-backend:8443: redeploy worker before the "
+                      "backend release", rows)
+        self.assertIn("SKIP  gmshield-frontend is not deployed here: its backend address", rows)
+        self.assertEqual(res.returncode, 1)
+
+    def test_a_missing_authority_file_is_named_and_never_mounted(self):
+        (self.home / "certs" / "worker" / "ca.crt").unlink()
+        res, rows = self.check("https")
+        self.assertIn(f"FAIL  backend: HTTPS health from gmshield-work: {self.home}/certs/worker/ca.crt missing", rows)
+        self.assertNotIn(f"{self.home}/certs/worker/ca.crt:", (self.fake / "argv.log").read_text())
+        self.assertEqual(res.returncode, 1)
+
+    def test_tls_12_an_http_address_and_a_stopped_backend(self):
+        (self.fake / "tls12").touch()
+        worker = self.home / "secrets" / "worker.env"
+        worker.write_text(worker.read_text().replace("https://gmshield-backend:8443", "http://gmshield-backend:8080"))
+        res, rows = self.check("https")
+        self.assertIn("FAIL  backend: TLS 1.2 was accepted", rows)
+        self.assertIn("FAIL  worker.env: the backend's address is not HTTPS (rerun deploy/data-credentials.sh)", rows)
+        self.assertEqual(res.returncode, 1)
+        (self.fake / "tls12").unlink()
+        (self.fake / "tls12-unchecked").touch()                 # no handshake at all: not a refusal
+        res, rows = self.check("https")
+        self.assertIn("FAIL  backend: TLS 1.2 could not be checked (curl exit 6)", rows)
+        (self.fake / "stopped").touch()
+        res, rows = self.check("https")
+        self.assertEqual(rows, ["SKIP  gmshield-backend is not running here: the backend's HTTPS rows"])
+        self.assertEqual(res.returncode, 0)
 
 
 def load_tests(loader, tests, pattern):
