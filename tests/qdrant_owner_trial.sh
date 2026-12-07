@@ -48,22 +48,27 @@ rm -f "$T/ca.key" "$T/tls.csr" "$T/leaf.ext"       # the folder is mounted into 
 chmod 600 "$T/tls.key"; chmod 644 "$T/tls.crt" "$T/ca.crt"; chmod 755 "$T"
 KEY=$(openssl rand -hex 16)
 printf 'api-key: %s\nContent-Type: application/json\n' "$KEY" > "$T/headers"; chmod 600 "$T/headers"
+# The new setup reads the key as compose.yaml gives it (security report F17 part C): a file of this user, mode 600,
+# mounted at /run/secrets/qdrant_api_key. The previous one takes it as a variable, from this shell's environment.
+mkdir -m 700 "$T/secrets"; printf '%s\n' "$KEY" > "$T/secrets/qdrant_api_key"; chmod 600 "$T/secrets/qdrant_api_key"
+export QDRANT__SERVICE__API_KEY=$KEY
 docker rm -f "$NAME" >/dev/null 2>&1; docker volume rm "$NAME" >/dev/null 2>&1
 docker volume create "$NAME" >/dev/null || { echo "cannot create the volume"; exit 1; }
 
 common=(-d --name "$NAME" --security-opt no-new-privileges -v "$NAME:/qdrant/storage" -v "$T:/certs:ro"
-        -e "QDRANT__SERVICE__API_KEY=$KEY" -e QDRANT__SERVICE__ENABLE_TLS=true -e QDRANT__TLS__CERT=/certs/tls.crt
+        -e QDRANT__SERVICE__ENABLE_TLS=true -e QDRANT__TLS__CERT=/certs/tls.crt
         -e QDRANT__TLS__CA_CERT=/certs/ca.crt -e QDRANT__TELEMETRY_DISABLED=true)
 previous() {   # the service as compose.yaml ran it before F7
   docker rm -f "$NAME" >/dev/null 2>&1
-  docker run "${common[@]}" -e QDRANT__TLS__KEY=/certs/tls.key "$IMAGE" >/dev/null
+  docker run "${common[@]}" -e QDRANT__SERVICE__API_KEY -e QDRANT__TLS__KEY=/certs/tls.key "$IMAGE" >/dev/null
 }
 new() {        # the service as compose.yaml runs it now
   local caps=() cap
   for cap in ${CAPS//,/ }; do caps+=(--cap-add "$cap"); done
   docker rm -f "$NAME" >/dev/null 2>&1
   docker run "${common[@]}" --cap-drop ALL "${caps[@]}" --pids-limit "$PIDS" --tmpfs /run/gmshield-qdrant:size=1m \
-    -v "$REPO/infra/qdrant/start.sh:/gmshield/start.sh:ro" --entrypoint /bin/sh \
+    -v "$REPO/infra/qdrant/start.sh:/gmshield/start.sh:ro" -v "$T/secrets/qdrant_api_key:/run/secrets/qdrant_api_key:ro" \
+    --entrypoint /bin/sh \
     -e QDRANT__TLS__KEY=/run/gmshield-qdrant/tls.key -e QDRANT_INIT_FILE_PATH=/run/gmshield-qdrant/.qdrant-initialized \
     "$IMAGE" /gmshield/start.sh >/dev/null
 }
@@ -95,6 +100,12 @@ if ready; then
   expect_count 5 "new setup"
   [ "$(server_uid)" = "$USER_ID" ] && pass "the server runs as user $USER_ID" || fail "the server runs as user $(server_uid)"
   [ "$(owners)" = "$USER_ID" ] && pass "every file is user $USER_ID's" || fail "file owners: $(owners)"
+  [ -z "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$NAME" | grep '^QDRANT__SERVICE__API_KEY=')" ] &&
+    pass "the key is no variable of the container" || fail "the container holds QDRANT__SERVICE__API_KEY"
+  [ "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' --cacert "$T/ca.crt" \
+         --resolve "qdrant:6333:$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$NAME")" \
+         https://qdrant:6333/collections 2>/dev/null)" = 401 ] &&
+    pass "without the key, the new setup answers 401" || fail "without the key, the new setup does not answer 401"
   add 6 && expect_count 6 "new setup after a write" || fail "the new setup cannot write"
   docker logs "$NAME" 2>&1 | grep -qiE 'denied|not permitted' && fail "its log has a permission error" || pass "no permission error in its log"
 else fail "the new setup does not start on a volume root wrote"; fi

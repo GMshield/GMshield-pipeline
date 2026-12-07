@@ -5,6 +5,7 @@ Run: python3 -m unittest tests.test_compose -v
 """
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,6 +17,8 @@ SECURE_NETWORK = REPO / "deploy" / "secure-network.sh"
 # mode-600 key of another owner, change user. Nothing here reaches the network or the host.
 START_ONLY = {"CHOWN", "DAC_READ_SEARCH", "SETGID", "SETUID"}
 WITH_START_SCRIPT = {"postgres", "redis", "qdrant"}
+# Security report F17 part C: the one Compose secret each data service mounts at /run/secrets/<name>.
+SECRETS = {"postgres": "postgres_password", "redis": "redis_probe_password", "qdrant": "qdrant_api_key"}
 
 
 def services(text: str, section: str = "services", until: str = "networks") -> dict[str, dict[str, str]]:
@@ -84,7 +87,13 @@ class ComposeTest(unittest.TestCase):
             block = text.split(f"\n  {name}:", 1)[1].split("\n\n", 1)[0]
             self.assertNotIn("CMD-SHELL", block, name)
         redis = text.split("\n  redis:", 1)[1].split("\n\n", 1)[0]
-        self.assertIn('test: ["CMD", "redis-cli", "-e", ', redis)
+        test = re.search(r'\n      test: (\[.*\])\n', redis).group(1)
+        # Security report F17 part C: a shell that only opens the password file as redis-cli's input and replaces
+        # itself with it; no pipe, no second command, no command substitution.
+        self.assertTrue(test.startswith('["CMD", "sh", "-c", "exec redis-cli -e '), test)
+        self.assertTrue(test.endswith(' --askpass ping < /run/secrets/redis_probe_password"]'), test)
+        for c in ("|", ";", "&", "$", "`"):
+            self.assertNotIn(c, test)
 
     def test_qdrant_starts_through_its_script_and_reads_the_copied_key(self):
         text = COMPOSE.read_text()
@@ -93,6 +102,27 @@ class ComposeTest(unittest.TestCase):
         self.assertIn('tmpfs: ["/run/gmshield-qdrant:size=1m"]', qdrant)
         self.assertRegex(qdrant, r"QDRANT__TLS__KEY: /run/gmshield-qdrant/tls\.key\b")
         self.assertNotRegex(qdrant, r"\n    user:")            # the script changes user: it must start as root
+
+    def test_no_secret_is_in_an_environment_or_interpolated(self):
+        """Security report F17 part C: what `environment:` holds shows in `docker inspect` and /proc/<pid>/environ."""
+        text = COMPOSE.read_text()
+        for name in ("POSTGRES_PASSWORD", "REDISCLI_AUTH", "QDRANT__SERVICE__API_KEY", "REDIS_PROBE_PASSWORD",
+                     "QDRANT_API_KEY"):
+            self.assertNotRegex(text, rf"(?m)^\s+{name}:", name)       # no variable of that name
+            self.assertNotIn("${" + name, text)                        # no value of ~/stack/.env interpolated
+        self.assertNotIn("env_file", text)
+        # Interpolation reaches ~/stack/.env: only the certificates' folder may come from there.
+        self.assertEqual(set(re.findall(r"\$\{[A-Za-z_]*", text)), {"${GMSHIELD_CERTS"})
+
+    def test_each_data_service_mounts_its_own_secret_from_the_stack_s_secrets_folder(self):
+        text = COMPOSE.read_text()
+        declared = dict(re.findall(r"(?m)^  ([a-z_]+):\n    file: \./secrets/([a-z_]+)$", text.split("\nsecrets:", 1)[1]))
+        self.assertEqual(declared, {name: name for name in SECRETS.values()})
+        for name, svc in self.services.items():
+            self.assertEqual(items(svc.get("secrets", "")), [SECRETS[name]] if name in SECRETS else [], name)
+        stack = (REPO / "deploy" / "stack.sh").read_text()             # the files stack.sh writes, from .env
+        for name in SECRETS.values():
+            self.assertRegex(stack, rf"\b{name}:[A-Z_]+\b")
 
     def test_what_the_script_hands_over_is_never_what_a_link_points_to(self):
         self.assertIn(" -exec chown -h ", QDRANT_START.read_text())
@@ -163,13 +193,74 @@ class QdrantStartTest(unittest.TestCase):
         user = next(x.split("=", 1)[1] for x in self.lines if x.startswith("user="))
         self.assertRegex(user, r"^[1-9][0-9]{3,}$")
         self.assertNotEqual(user, "10001")                       # the apps' user: Qdrant has a number of its own
-        self.assertEqual(self.lines[-1], 'exec setpriv --reuid "$user" --regid "$user" --clear-groups ./entrypoint.sh')
+        self.assertEqual(self.lines[-1], 'exec setpriv --reuid "$user" --regid "$user" --clear-groups ./entrypoint.sh '
+                                         '--config-path "$dir/secret.yaml"')
 
     def test_the_key_copy_gets_its_mode_before_its_owner(self):
         """Without FOWNER, root cannot change the mode of a file it has given away."""
         text = "\n".join(self.lines)
         self.assertLess(text.index('chmod 600 "$dir/tls.key"'), text.index('chown "$user:$user" "$dir/tls.key"'))
         self.assertLess(text.index('chmod 700 "$dir"'), text.index('chown "$user:$user"'))
+
+    def test_the_api_key_goes_to_a_file_of_the_server_s_user_and_never_into_a_variable(self):
+        """Security report F17 part C: written by cat into the tmpfs, mode 600 before it is handed over."""
+        text = "\n".join(self.lines)
+        self.assertIn("key=/run/secrets/qdrant_api_key", text)
+        self.assertIn("{ printf \"service:\\n  api_key: '\"; tr -d '\\n' < \"$key\"; printf \"'\\n\"; } > \"$dir/secret.yaml\"", text)
+        self.assertLess(text.index('chmod 600 "$dir/secret.yaml"'), text.index('chown "$user:$user" "$dir/tls.key" "$dir/secret.yaml"'))
+        self.assertNotRegex(text, r"\$\(\s*(cat|<)[^)]*\$key")              # never read into the shell
+        self.assertNotIn("export", text)
+        self.assertNotIn("QDRANT__SERVICE__API_KEY", QDRANT_START.read_text())
+
+
+    def test_the_server_must_read_the_file_before_it_starts(self):
+        """Qdrant fails open: a --config-path file it cannot read is skipped and the server runs without a key."""
+        text = "\n".join(self.lines)
+        check = 'setpriv --reuid "$user" --regid "$user" --clear-groups test -r "$dir/secret.yaml"'
+        self.assertIn(check, text)
+        self.assertLess(text.index(check), text.index("exec setpriv"))
+
+    def key_file(self, content: bytes):
+        """Run start.sh's lines between key-file-begin and key-file-end on a key file holding `content`."""
+        text = QDRANT_START.read_text()
+        part = text.split("# key-file-begin", 1)[1].split("# key-file-end", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            key, out = Path(tmp) / "key", Path(tmp) / "out"
+            out.mkdir()
+            if content is not None:
+                key.write_bytes(content)
+            res = subprocess.run(["sh", "-c", f'set -eu\nkey="{key}"\ndir="{out}"\n' + part.split("\n", 1)[1]],
+                                 capture_output=True, text=True)
+            written = (out / "secret.yaml").read_text() if (out / "secret.yaml").exists() else None
+        return res, written
+
+    def test_the_key_guard_refuses_anything_but_one_line_of_letters_digits_dash_underscore(self):
+        for name, content in (("missing", None), ("empty", b""), ("a line feed alone", b"\n"),
+                              ("two lines", b"abc\ndef\n"), ("a colon and a space", b"abc: def\n"),
+                              ("a quote", b"ab'c\n"), ("a blank line after", b"abc\n\n")):
+            with self.subTest(name):
+                res, written = self.key_file(content)
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertIn("refused:", res.stderr)
+                self.assertIsNone(written)
+
+    def test_a_valid_key_is_written_single_quoted(self):
+        for content in (b"0123456789abcdef\n", b"0123456789abcdef", b"null\n", b"true\n"):
+            with self.subTest(content):
+                res, written = self.key_file(content)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                value = content.decode().strip()
+                self.assertEqual(written, f"service:\n  api_key: '{value}'\n")
+
+
+class PostgresStartTest(unittest.TestCase):
+    def test_the_password_is_a_file_of_postgres_and_the_entrypoint_gets_its_path(self):
+        text = (REPO / "infra" / "postgres" / "start.sh").read_text()
+        self.assertEqual(subprocess.run(["sh", "-n", str(REPO / "infra" / "postgres" / "start.sh")]).returncode, 0)
+        self.assertIn("put 600 /run/secrets/postgres_password postgres_password\n", text)
+        self.assertIn('export POSTGRES_PASSWORD_FILE="$dir/postgres_password"\n', text)
+        self.assertLess(text.index("export POSTGRES_PASSWORD_FILE"), text.index("exec docker-entrypoint.sh"))
+        self.assertNotRegex(text, r"(?m)^[^#]*POSTGRES_PASSWORD=")
 
 
 if __name__ == "__main__":

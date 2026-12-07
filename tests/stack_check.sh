@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Story 1.6: every row of the I/O matrix against the live data stack on roberto-server. Run as roberto:
 #   bash tests/stack_check.sh             every row
-#   bash tests/stack_check.sh replaced    only the rows of replaced credentials (security report F5) and of the
-#                                         apps' secrets folders (F17 part B), in seconds: the step between
-#                                         `stack.sh up` and `redeploy` of a rotation
+#   bash tests/stack_check.sh replaced    only the rows of replaced credentials (security report F5), of the
+#                                         apps' secrets folders (F17 part B) and of the data stack's secrets
+#                                         (F17 part C), in seconds: the step between `stack.sh up` and
+#                                         `redeploy` of a rotation
 #   bash tests/stack_check.sh left        only the rows of secrets left behind (security report F10): the
 #                                         authority's key and old copies of the env files, in a second
 #   bash tests/stack_check.sh https       only the rows of the backend's HTTPS listener (L9), in seconds
@@ -380,6 +381,65 @@ else
     esac
   done
 fi
+
+section "The data stack's secrets as files (security report F17 part C): none in a data service's environment"
+# Since F17 part C compose.yaml mounts the three values of ~/stack/.env as Compose secrets (/run/secrets/<name>), and no
+# `environment:` holds one. For postgres, redis and qdrant: the container's environment (`docker inspect`) holds none
+# of the three names, and no value of it holds one of the three values (compared in this shell, never printed); the
+# server's own process holds none of the three names (/proc/<pid>/environ, read inside the container as the server's
+# user, which is who may read it: names only leave the container). A container created by the compose.yaml before
+# F17 part C fails, with the command that creates it again. For Postgres only the `docker inspect` row can catch such a
+# container: the image's entrypoint takes every POSTGRES_ variable out before it starts the server, so the server
+# row passes either way.
+DATA_SECRET_NAMES="POSTGRES_PASSWORD REDISCLI_AUTH QDRANT__SERVICE__API_KEY"
+PROBE=$(value "$STACK/.env" REDIS_PROBE_PASSWORD)
+data_env_secrets() {   # data_env_secrets <container>: the names of its environment that are, or hold, a stack secret
+  local line name v s
+  docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+    while IFS= read -r line; do
+      name=${line%%=*}; v=${line#*=}
+      case " $DATA_SECRET_NAMES " in *" $name "*) echo "$name"; continue ;; esac
+      for s in "$SUPER" "$PROBE" "$Q_KEY"; do
+        case $v in *"$s"*) if [ -n "$s" ]; then echo "$name"; break; fi ;; esac
+      done
+    done | LC_ALL=C sort -u | xargs
+}
+# server_env_names <container> <the server's command name>: the names of that process's environment, one per line;
+# exit 3 when no such process runs, 4 when its environment cannot be read. Run as the user and group of the
+# container's first process (the server's: the start scripts change to them and every process after them runs as
+# them). Both: the kernel shows a process's environment to a caller of the same user and group alone (Qdrant's user
+# 10002 has no name in its image, so `-u 10002` alone would run as group 0 and be refused).
+server_env_names() {
+  local status uid gid
+  status=$(docker exec -u 0 "$1" cat /proc/1/status 2>/dev/null)
+  uid=$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' <<<"$status")
+  gid=$(sed -n 's/^Gid:[[:space:]]*\([0-9]*\).*/\1/p' <<<"$status")
+  [ -n "$uid" ] && [ -n "$gid" ] || return 4
+  # shellcheck disable=SC2016  # expanded by the container's shell
+  docker exec -u "$uid:$gid" "$1" sh -c '
+    for p in /proc/[0-9]*; do
+      [ "$(cat "$p/comm" 2>/dev/null)" = "$0" ] || continue
+      tr "\0" "\n" < "$p/environ" > /dev/null 2>&1 || exit 4
+      tr "\0" "\n" < "$p/environ" | sed "s/=.*//"
+      exit 0
+    done
+    exit 3' "$2" 2>/dev/null
+}
+for pair in postgres:postgres redis:redis-server qdrant:qdrant; do
+  svc=${pair%%:*}; server=${pair#*:}; c=$PFX$svc
+  if ! docker inspect "$c" >/dev/null 2>&1; then fail "$c does not exist: $UP"; continue; fi
+  found=$(data_env_secrets "$c")
+  if [ -z "$found" ]; then pass "$c holds none of the data stack's secrets in its environment"
+  else fail "$c holds the data stack's secrets in its environment ($found): $UP"; fi
+  names=$(server_env_names "$c" "$server"); rc=$?
+  case $rc in
+    0) found=$(grep -xF -f <(tr ' ' '\n' <<<"$DATA_SECRET_NAMES") <<<"$names" | LC_ALL=C sort -u | xargs)
+       if [ -z "$found" ]; then pass "$c: its server process ($server) holds none of the three names in its environment"
+       else fail "$c: its server process ($server) holds $found in its environment: $UP"; fi ;;
+    3) fail "$c: no process named $server runs in it (is it running?)" ;;
+    *) fail "$c: cannot read the environment of its server process ($server)" ;;
+  esac
+done
 if [ "$ONLY" = replaced ]; then finish; exit $?; fi
 
 section "Right client: its own credential over verified TLS"

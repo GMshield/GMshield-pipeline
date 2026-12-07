@@ -26,6 +26,11 @@
 #   redirect a neighbour's traffic. tests/test_compose.py refuses a service without these lines.
 # - pids_limit: the processes and threads a container may hold, several times what it uses (2026-12-05:
 #   postgres 19, redis 6, qdrant 16, registry 5), so that one container cannot use up the host's.
+# - Secrets (security report F17 part C): no secret is in any `environment:` here, where `docker inspect` and
+#   /proc/<pid>/environ would show it. deploy/stack.sh writes the three values of ~/stack/.env (data-credentials.sh
+#   keeps them there) into ~/stack/secrets/ (folder 700, files 600, roberto's) at each `up`; each service mounts
+#   its own read-only at /run/secrets/<name> (Compose's `secrets:`, a bind mount outside Swarm), and its start
+#   script or health check reads it there, as root, through DAC_READ_SEARCH.
 name: rpg
 
 services:
@@ -36,7 +41,9 @@ services:
     environment:
       POSTGRES_USER: rpg                     # superuser: the container's local socket only (pg_hba.conf)
       POSTGRES_DB: rpg
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run deploy/data-credentials.sh}
+      # The superuser's password: start.sh hands a copy to the image's entrypoint (POSTGRES_PASSWORD_FILE), which
+      # uses it only to initialise an empty volume.
+    secrets: [postgres_password]
     entrypoint: ["/bin/sh", "/gmshield/start.sh"]
     networks: [data]
     volumes:
@@ -65,8 +72,7 @@ services:
     container_name: redis
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/gmshield/start.sh"]
-    environment:
-      REDISCLI_AUTH: ${REDIS_PROBE_PASSWORD:?run deploy/data-credentials.sh}   # the health check's account (PING only)
+    secrets: [redis_probe_password]          # the health check's account (PING only)
     networks: [work]
     volumes:
       - redis_data:/data
@@ -81,10 +87,12 @@ services:
     mem_limit: 256m
     cpus: 0.5
     healthcheck:
-      # One process, no shell and no pipe: `-e` makes redis-cli exit non-zero on any error reply. A check that
-      # times out is killed by Docker; a pipeline's other processes would be left to redis-server, which does
-      # not collect them, and each one left counts against pids_limit until the container restarts.
-      test: ["CMD", "redis-cli", "-e", "--tls", "--cacert", "/certs/ca.crt", "-h", "localhost", "--user", "probe", "--no-auth-warning", "ping"]
+      # One process, no pipe: the shell only opens the probe's password file as redis-cli's standard input and
+      # replaces itself with redis-cli (exec), which reads the password there (--askpass): it is on no command line
+      # and in no environment. `-e` makes redis-cli exit non-zero on any error reply. A check that times out is
+      # killed by Docker; a pipeline's other processes would be left to redis-server, which does not collect them,
+      # and each one left counts against pids_limit until the container restarts.
+      test: ["CMD", "sh", "-c", "exec redis-cli -e --tls --cacert /certs/ca.crt -h localhost --user probe --no-auth-warning --askpass ping < /run/secrets/redis_probe_password"]
       interval: 30s
       timeout: 5s
       retries: 5
@@ -101,8 +109,10 @@ services:
     container_name: qdrant
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/gmshield/start.sh"]
+    # The API key: start.sh writes it into a configuration file in its tmpfs, the server's user alone reads it, and
+    # starts the server with --config-path on it.
+    secrets: [qdrant_api_key]
     environment:
-      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?run deploy/data-credentials.sh}
       QDRANT__SERVICE__ENABLE_TLS: "true"    # REST (6333) and gRPC (6334)
       QDRANT__SERVICE__VERIFY_HTTPS_CLIENT_CERTIFICATE: "false"
       QDRANT__TLS__CERT: /certs/tls.crt
@@ -203,3 +213,11 @@ volumes:
   redis_data: {}
   qdrant_data:
     external: true     # created earlier by `docker run`; kept so no data is lost
+
+secrets:               # written by deploy/stack.sh from ~/stack/.env at each `up`; never in this repository
+  postgres_password:
+    file: ./secrets/postgres_password
+  redis_probe_password:
+    file: ./secrets/redis_probe_password
+  qdrant_api_key:
+    file: ./secrets/qdrant_api_key
