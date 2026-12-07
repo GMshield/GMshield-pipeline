@@ -45,7 +45,9 @@ case $KEY in
   key::*) die "user.signingkey holds a key's text, not a file: pass --key <private key file>" ;;
   "~/"*) KEY=$HOME/${KEY#\~/} ;;
 esac
-case $KEY in /*) ;; *) KEY=$PWD/$KEY ;; esac      # git signs from the copy's folder, not from this one
+# Made absolute: git signs from the copy's folder, not from this one. A test, not a one-line case, which Semgrep
+# cannot parse (PartialParsing).
+[ "${KEY#/}" != "$KEY" ] || KEY=$PWD/$KEY
 PRIVATE=${KEY%.pub}
 [ -f "$PRIVATE" ] || die "no private key file $PRIVATE (its passphrase must be checked)"
 # An empty passphrase that opens the key means it has none. Nothing ssh-keygen prints is shown.
