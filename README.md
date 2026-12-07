@@ -1569,15 +1569,17 @@ superuser's password is never replaced: it has no network login. The private aut
 `~/gmshield-ci/ca/ca.key` signs every leaf (Postgres, Redis, Qdrant, the backend) and its `ca.crt` is trusted by
 every app. Replace it when its key has leaked or may have (a copy of `~/gmshield-ci/ca`, of the password-manager
 entry, or of a terminal that showed it), when the password-manager copy is lost (no renewal is possible without
-it), or when `certs.sh check` (the monitor's `cert.expiring`, the deploy's warnings) says "a new authority is
-needed" (the authority expires in 2036). `bash ~/gmshield-ci/runner/deploy/certs.sh authority-new` builds a new
+it), or when the authority nears its expiry (2036): the monitor's `cert.expiring` mails it 30 days ahead, and
+`certs.sh check` and the deploy's warnings say "a new authority is needed" and name `authority-new`. `bash ~/gmshield-ci/runner/deploy/certs.sh authority-new` builds a new
 authority and a new leaf for every service in `~/gmshield-ci/.authority-new`, with the names, lifetimes, modes and
 curve of `issue`, checks that each leaf chains to the new authority, and only then swaps them in at once: every
 `certs/<service>/` leaf and `ca.crt` first, `ca/` last. There is no period where both authorities are trusted
-(the usual reason is a leaked key), the old key and leaves are deleted, no copy is kept, and the old key is never
-needed: it may be off the server. It restarts nothing.
+(the usual reason is a leaked key), and the old key and leaves are removed from their folders (unlinked, not
+shredded: the old key counts as exposed anyway, which is why it is replaced). The old key is never needed: it
+may be off the server. It restarts nothing.
 
-For Dalton, on roberto-server, as roberto, one command after the other:
+For Dalton, on roberto-server, as roberto, one command after the other. Start when no ingestion or other worker
+job is running (the worker is refused from step 3 until its redeploy), and look for failed jobs afterwards:
 
 1. `touch ~/gmshield-ci/PAUSED`, and wait until `systemctl is-active gmshield-ci` answers `inactive` (as in
    "Pause CI first", above: a run in the middle makes a redeploy answer "try again").
@@ -1590,7 +1592,8 @@ For Dalton, on roberto-server, as roberto, one command after the other:
 4. In `~/gmshield-ci/runner`: `python3 -m gmshield_ci redeploy backend`, then `python3 -m gmshield_ci redeploy
    worker`, then `python3 -m gmshield_ci redeploy frontend`. Each app reads its leaf and `ca.crt` at start; until
    its redeploy, an app that still trusts the old authority is refused by the services that present the new
-   leaves. Expect a minute or two of errors between step 3 and the last redeploy.
+   leaves. Expect a minute or two of errors between step 3 and the last redeploy. Run the redeploys right
+   after `stack.sh up`: the running apps trust the old authority until they are redeployed.
 5. `bash ~/gmshield-ci/runner/tests/stack_check.sh`: no FAIL but the key row (the new `ca.key` is on the server
    until step 6), and `bash ~/gmshield-ci/runner/deploy/certs.sh check`: "ok", every leaf and copy from the new
    `ca.crt`, no WARNING.

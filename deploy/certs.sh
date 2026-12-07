@@ -292,7 +292,7 @@ cmd_check() {
     if [ -z "$end" ]; then echo "WARNING: $f is not a readable certificate"; warned=1; continue; fi
     if ! openssl x509 -in "$f" -noout -checkend $((WARN_DAYS * 86400)) >/dev/null 2>&1; then
       if [ "$f" = "$CA_DIR/ca.crt" ]; then
-        echo "WARNING: the authority $f expires on $end (within $WARN_DAYS days): a new authority is needed: bash deploy/certs.sh authority-new (README, \"The private authority (part C)\")"
+        echo "WARNING: the authority $f expires on $end (within $WARN_DAYS days): a new authority is needed: bash ~/gmshield-ci/runner/deploy/certs.sh authority-new (README, \"The private authority (part C)\")"
       else
         echo "WARNING: $f expires on $end (within $WARN_DAYS days): run deploy/certs.sh issue --renew, then deploy/stack.sh up"
       fi
@@ -300,7 +300,7 @@ cmd_check() {
     fi
     # A leaf of another authority (an old one after authority-new, a swap that was interrupted) is no valid leaf.
     if [ "$f" != "$CA_DIR/ca.crt" ] && [ -s "$CA_DIR/ca.crt" ] &&
-       ! openssl verify -CAfile "$CA_DIR/ca.crt" "$f" >/dev/null 2>&1; then
+       ! openssl verify -no_check_time -CAfile "$CA_DIR/ca.crt" "$f" >/dev/null 2>&1; then
       echo "WARNING: $f is not signed by the authority $CA_DIR/ca.crt: run deploy/certs.sh pending"; warned=1
     fi
   done
@@ -353,6 +353,7 @@ stage_all() {
   new_pub=$(openssl x509 -in "$CA_DIR/ca.crt" -noout -pubkey 2>/dev/null) || new_pub=""
   [ -n "$new_pub" ] && [ "$new_pub" != "$old_pub" ] || die "the new authority's public key could not be read or is the old one"
   CA_DIR=$old_ca; CERTS=$old_certs
+  sync                            # the staged files are on the disk before `ready` says they are complete
   : > "$STAGE/ready"
   trap - EXIT
 }
@@ -373,6 +374,7 @@ swap_in() {
   for f in ca.key ca.crt; do
     if [ -e "$STAGE/ca/$f" ]; then mv -f "$STAGE/ca/$f" "$CA_DIR/$f"; fi
   done
+  sync                            # the renames are on the disk before the staging folder goes
   rm -rf "$STAGE"
   trap - INT HUP TERM
 }
@@ -399,16 +401,14 @@ cmd_authority_new() {
   for svc in "${APPS[@]}"; do app_leaf_ok "$svc" && ca_copied "$svc" || die "$CERTS/$svc does not chain to the new authority: run $NEW again"; done
   for svc in "${CLIENTS[@]}"; do ca_copied "$svc" || die "$CERTS/$svc/ca.crt is not the new authority's: run $NEW again"; done
   echo "    every leaf and ca.crt copy is from the new authority, valid until $(openssl x509 -in "$CA_DIR/ca.crt" -noout -enddate | cut -d= -f2)"
-  echo "NEXT, in this order and without a pause (README.md, \"The private authority (part C)\"). From step 1 until each app's"
-  echo "redeploy, that app is refused (the data services and the backend present the new leaves):"
-  echo "    1. bash $RUNNER/deploy/stack.sh up"
-  echo "    2. (cd $RUNNER && python3 -m gmshield_ci redeploy backend)"
-  echo "    3. (cd $RUNNER && python3 -m gmshield_ci redeploy worker)"
-  echo "    4. (cd $RUNNER && python3 -m gmshield_ci redeploy frontend)"
-  echo "    5. bash $RUNNER/tests/stack_check.sh"
-  echo "    6. Store the new $CA_DIR/ca.key in the password manager as a new entry, then: bash $0 authority-off"
+  echo "NEXT, steps 3 to 8 of README.md, \"The private authority (part C)\", one after another, at once. From step 3 until"
+  echo "each app's redeploy, that app is refused (the data services and the backend present the new leaves):"
+  echo "    3. bash $RUNNER/deploy/stack.sh up"
+  echo "    4. (cd $RUNNER && python3 -m gmshield_ci redeploy backend), then redeploy worker, then redeploy frontend"
+  echo "    5. bash $RUNNER/tests/stack_check.sh and bash $RUNNER/deploy/certs.sh check"
+  echo "    6. Store the new $CA_DIR/ca.key in the password manager as a new entry, then: bash $RUNNER/deploy/certs.sh authority-off"
   echo "    7. Delete the old authority's entry from the password manager"
-  echo "    8. rm $CI_HOME/PAUSED (if you paused CI first)"
+  echo "    8. rm $CI_HOME/PAUSED (if you paused CI at step 1)"
 }
 
 case $CMD in

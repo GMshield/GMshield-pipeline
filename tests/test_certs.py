@@ -465,10 +465,10 @@ class CertsTest(unittest.TestCase):
         self.assertNotIn("PRIVATE KEY", res.stdout + res.stderr)
         steps = [l.strip() for l in res.stdout.splitlines() if l.startswith("    ") and l.strip()[:2] in
                  {f"{n}." for n in range(1, 9)}]
-        self.assertEqual(steps[0], f"1. bash {REPO}/deploy/stack.sh up")
+        self.assertEqual(steps[0], f"3. bash {REPO}/deploy/stack.sh up")          # the README's step numbers
         for app in ("backend", "worker", "frontend"):
             self.assertIn(f"redeploy {app}", res.stdout)
-        self.assertIn("authority-off", res.stdout)
+        self.assertIn(f"bash {SCRIPT} authority-off", res.stdout)
         check = self.run_script("check")
         self.assertEqual(check.returncode, 0)
         self.assertNotIn("WARNING", check.stdout)
@@ -539,7 +539,8 @@ class CertsTest(unittest.TestCase):
         self.issue()
         old_crt, old_key = self.keep_old()
         stage = self.home / ".authority-new"
-        env = self.fake_tool("mv", f'[ "$1" = -f ] && [ "$2" = "{stage}/certs/redis/tls.crt" ] && kill -9 $PPID')
+        # killed before it moves the file it interrupts
+        env = self.fake_tool("mv", f'[ "$1" = -f ] && [ "$2" = "{stage}/certs/redis/tls.crt" ] && {{ kill -9 $PPID; exit 1; }}')
         res = self.new_authority("--yes", env=env)
         self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertTrue((stage / "ready").exists())
@@ -557,6 +558,80 @@ class CertsTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual((self.ca / "ca.crt").read_bytes(), staged_crt)        # the staged set, not another one
         self.assert_replaced(old_crt, old_key)
+
+    def interrupted(self) -> Path:
+        """A swap killed half-way; answers the staging folder."""
+        stage = self.home / ".authority-new"
+        env = self.fake_tool("mv", f'[ "$1" = -f ] && [ "$2" = "{stage}/certs/redis/tls.crt" ] && {{ kill -9 $PPID; exit 1; }}')
+        self.assertNotEqual(self.new_authority("--yes", env=env).returncode, 0)
+        self.assertTrue((stage / "ready").exists())
+        return stage
+
+    def test_a_staged_rerun_without_a_terminal_or_yes_changes_nothing(self):
+        self.issue()
+        self.interrupted()
+        before = self.tree()
+        res = self.new_authority()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("--yes", res.stderr)
+        self.assertEqual(self.tree(), before)
+
+    def test_authority_new_refuses_half_an_authority(self):
+        self.ca.mkdir(parents=True)
+        (self.ca / "ca.crt").write_text("left over\n")
+        before = self.tree()
+        res = self.new_authority("--yes")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("half an authority", res.stderr)
+        self.assertEqual(self.tree(), before)
+
+    def test_a_copy_of_the_old_key_left_by_authority_on_is_removed(self):
+        self.issue()
+        old_crt, old_key = self.keep_old()
+        (self.ca / ".ca.key.abc123").write_bytes(old_key)
+        self.assertEqual(self.new_authority("--yes").returncode, 0)
+        self.assert_replaced(old_crt, old_key)
+        self.assertEqual(list(self.ca.glob(".ca.key.*")), [])
+
+    def test_the_swap_ignores_int_and_hup(self):
+        for sig in ("INT", "HUP"):
+            with self.subTest(sig):
+                shutil.rmtree(self.home, ignore_errors=True)
+                self.issue()
+                old_crt, old_key = self.keep_old()
+                stage = self.home / ".authority-new"
+                env = self.fake_tool("mv", f'[ "$1" = -f ] && [ "$2" = "{stage}/certs/postgres/tls.key" ] && kill -{sig} $PPID')
+                res = self.new_authority("--yes", env=env)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assert_replaced(old_crt, old_key)
+                self.assertFalse(stage.exists())
+
+    def test_check_does_not_call_an_expired_leaf_or_authority_foreign(self):
+        self.issue()
+        work = Path(self.tmp.name)
+        past = ("-not_before", "20200101000000Z", "-not_after", "20210101000000Z")
+        d = self.certs / "redis"
+        (work / "ext").write_text("subjectAltName=DNS:redis\nauthorityKeyIdentifier=keyid\n")
+        res = openssl("req", "-new", "-key", str(d / "tls.key"), "-subj", "/CN=redis", "-out", str(work / "csr"))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = openssl("x509", "-req", "-in", str(work / "csr"), "-CA", str(self.ca / "ca.crt"), "-CAkey",
+                      str(self.ca / "ca.key"), "-set_serial", "8", *past, "-extfile", str(work / "ext"),
+                      "-out", str(d / "tls.crt"))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res = self.run_script("check")
+        self.assertIn(f"{d / 'tls.crt'} expires on", res.stdout)
+        self.assertNotIn("not signed", res.stdout)
+        res = openssl("req", "-x509", "-key", str(self.ca / "ca.key"), "-out", str(self.ca / "ca.crt"), *past,
+                      "-subj", "/CN=GMshield private authority",
+                      "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                      "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for svc in SERVERS + APPS + CLIENTS:
+            shutil.copy(self.ca / "ca.crt", self.certs / svc / "ca.crt")
+        res = self.run_script("check")
+        self.assertIn("a new authority is needed", res.stdout)
+        self.assertNotIn("not signed", res.stdout)
+        self.assertNotIn("not the authority's certificate", res.stdout)
 
     def test_authority_off_and_on_work_with_the_new_key(self):
         self.issue()
