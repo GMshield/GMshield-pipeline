@@ -8,7 +8,7 @@
 # for its health over HTTPS (L9 part B: and nothing on 8080). It then runs tests/qdrant_owner_trial.sh (a
 # volume of its own). Everything it created is removed at the end, including the trial's own volumes.
 # Security report F5: it then replaces every credential of deploy/data-credentials.sh, as the README's "Replacing
-# secrets" does on the server (two alone, each with its own `stack.sh up`, then all of them at once), and shows
+# secrets" does on the server (three alone, each with its own `stack.sh up`, then all of them at once), and shows
 # each old value refused and each new one accepted. Three stand-ins take
 # the apps' part (trial-gmshield-backend, -worker, -frontend): like an app's container, each keeps the env file it
 # was created with until it is created again, which is what `python3 -m gmshield_ci redeploy` does to an app.
@@ -140,9 +140,11 @@ before=$(sha256sum "${FILES[@]}" "$GMSHIELD_STACK/redis-users.acl")
 
 # One rotation alone, as the README's table gives it: `stack.sh up` must apply it by itself, not only as part of
 # the seven below. redis-worker changes nothing but redis-users.acl (Compose sees no change: the stamp of the last
-# `up` makes it create Redis again); db-password changes nothing but the role's password (no container replaced).
-single() {   # single <name> <the app that holds it> <what `up` must print>
-  local out
+# `up` makes it create Redis again); db-password changes nothing but the role's password (no container replaced);
+# qdrant-key changes ~/stack/.env, which no `environment:` reads since security report F17 part C: the stamp sees
+# the secret file `up` writes from it, and Qdrant alone is created again.
+single() {   # single <name> <the app that holds it> <what `up` must print last on a line> <the containers it creates again>
+  local out again
   run bash "$REPO/deploy/data-credentials.sh" rotate "$1"; row $? "rotate $1 alone"
   # Before `up` the service still takes the value the stand-in holds, and the check must say so.
   out=$(bash "$HERE/stack_check.sh" replaced 2>&1 || true); shown+=$out
@@ -152,12 +154,15 @@ single() {   # single <name> <the app that holds it> <what `up` must print>
   row $? "$1 alone, before stack.sh up: no row says refused"
   started=$SECONDS
   run bash "$REPO/deploy/stack.sh" up; row $? "stack.sh up after $1 alone ($((SECONDS - started)) s)"
-  grep -q "$3" <<<"$last"; row $? "stack.sh up after $1 alone: $3"
+  grep -q "$3\$" <<<"$last"; row $? "stack.sh up after $1 alone: $3"
+  again=$(grep -oE 'trial-(postgres|redis|qdrant) +Recreated' <<<"$last" | awk '{ print $1 }' | sort -u | xargs)
+  [ "$again" = "$4" ]; row $? "stack.sh up after $1 alone created again: ${again:-none} (expected ${4:-none})"
   replaced_step "$1 alone, after stack.sh up" 1
   holder "$2"
 }
-single redis-worker worker "accounts or start scripts changed: redis"
-single db-password backend "no container was replaced"
+single redis-worker worker "secrets or start scripts changed: redis" trial-redis
+single db-password backend "no container was replaced: nothing to restart" ""
+single qdrant-key worker "secrets or start scripts changed: qdrant" trial-qdrant
 mids=$(secrets_of)
 
 # All seven at once, in the order of the README's "Several at once": every rotation, one `stack.sh up`, then the
@@ -167,8 +172,11 @@ for name in db-password redis-backend redis-worker redis-probe qdrant-key fronte
 done
 started=$SECONDS
 run bash "$REPO/deploy/stack.sh" up; row $? "stack.sh up after the seven rotations ($((SECONDS - started)) s, Redis and Qdrant created again)"
-# redis-probe changes both ~/stack/.env (Compose creates Redis again) and the account list (the stamp does, again).
-echo "NOTE  in that up, Redis was created again $(grep -c 'redis  *Recreated' <<<"$last" || true) time(s) and Qdrant $(grep -c 'qdrant  *Recreated' <<<"$last" || true)"
+# redis-probe changes both ~/stack/.env and the account list; since security report F17 part C Compose reads nothing
+# of .env for Redis, and the stamp (account list and secret file) creates it again once.
+n_redis=$(grep -c 'redis  *Recreated' <<<"$last" || true); n_qdrant=$(grep -c 'qdrant  *Recreated' <<<"$last" || true)
+[ "$n_redis" = 1 ] && [ "$n_qdrant" = 1 ]
+row $? "in that up, Redis was created again $n_redis time(s) and Qdrant $n_qdrant (expected once each)"
 # The four data values are refused and the new ones accepted. The two service credentials are not yet: the
 # backend's stand-in still holds them (2 more to redeploy) and so still takes the callers' old ones (4 failures
 # besides: "still accepts the replaced" and "does not accept the new" for each caller).

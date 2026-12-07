@@ -14,8 +14,10 @@ REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "deploy" / "stack.sh"
 STUB = Path(__file__).resolve().parent / "fixtures" / "stack" / "stub.py"
 DB_PW = "a" * 64
-ENV = "POSTGRES_PASSWORD=p1\nREDIS_PROBE_PASSWORD=p2\nQDRANT_API_KEY=p3\n"
+PG, PROBE, QKEY = "super" + "1" * 20, "probe" + "2" * 20, "qkey" + "3" * 20
+ENV = f"POSTGRES_PASSWORD={PG}\nREDIS_PROBE_PASSWORD={PROBE}\nQDRANT_API_KEY={QKEY}\n"
 ACL = "user default off\nuser probe on #abc -@all +ping\n"
+SECRETS = {"postgres_password": PG, "redis_probe_password": PROBE, "qdrant_api_key": QKEY}   # their files
 OLD_COMPOSE = "name: rpg\nservices: {}\n"
 COPIED = ["compose.yaml", "postgres/start.sh", "postgres/pg_hba.conf", "postgres/pg_ident.conf", "redis/start.sh",
           "qdrant/start.sh"]
@@ -167,6 +169,71 @@ class StackTest(unittest.TestCase):
             self.up(GMSHIELD_INFRA=str(infra))
             self.assertEqual(len(self.recreated()), 1, svc)
             self.assertTrue(self.recreated()[0].endswith(f"--force-recreate {svc}"), svc)
+
+    # ---------- the data stack's secrets as files (security report F17 part C) ----------
+    def test_up_writes_each_value_of_env_into_its_secret_file_700_and_600(self):
+        res = self.up()
+        folder = self.stack / "secrets"
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(sorted(f.name for f in folder.iterdir()), sorted(SECRETS))
+        for name, value in SECRETS.items():
+            self.assertEqual((folder / name).read_text(), value + "\n", name)
+            self.assertEqual((folder / name).stat().st_mode & 0o777, 0o600, name)
+        self.assertEqual((self.stack / ".env").read_text(), ENV)             # .env stays the one source
+        for value in SECRETS.values():                                       # never printed, never an argument
+            self.assertNotIn(value, res.stdout + res.stderr)
+            self.assertNotIn(value, self.log.read_text())
+
+    def test_a_loose_folder_or_file_mode_and_a_leftover_are_put_right(self):
+        self.up()
+        folder = self.stack / "secrets"
+        folder.chmod(0o755)
+        (folder / "qdrant_api_key").chmod(0o644)
+        (folder / ".qdrant_api_key.abc123").write_text("half\n")          # an interrupted run's
+        self.up()
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((folder / "qdrant_api_key").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(f.name for f in folder.iterdir()), sorted(SECRETS))
+
+    def test_an_unchanged_value_keeps_its_file_and_recreates_nothing(self):
+        self.up()
+        inodes = {f.name: f.stat().st_ino for f in (self.stack / "secrets").iterdir()}
+        self.log.write_text("")
+        self.up()
+        self.assertEqual({f.name: f.stat().st_ino for f in (self.stack / "secrets").iterdir()}, inodes)
+        self.assertEqual(self.recreated(), [])
+
+    def test_a_rotated_value_recreates_that_service_only(self):
+        """`data-credentials.sh rotate qdrant-key` or `redis-probe` changes .env alone: Compose no longer sees it."""
+        self.up()
+        for key, name, svc in (("QDRANT_API_KEY", "qdrant_api_key", "qdrant"),
+                               ("REDIS_PROBE_PASSWORD", "redis_probe_password", "redis")):
+            with self.subTest(key):
+                env = (self.stack / ".env").read_text()
+                (self.stack / ".env").write_text(env.replace(f"{key}=", f"{key}=rotated"))
+                self.log.write_text("")
+                res = self.up()
+                self.assertEqual(len(self.recreated()), 1)
+                self.assertTrue(self.recreated()[0].endswith(f"--force-recreate {svc}"), self.recreated())
+                self.assertIn(f"secrets or start scripts changed: {svc}\n", res.stdout)
+                self.assertTrue((self.stack / "secrets" / name).read_text().startswith("rotated"))
+                self.assertEqual(self.restarted(), ["gmshield-backend"])  # a replaced data container (pipeline #83)
+
+    def test_a_new_superuser_password_writes_its_file_and_recreates_nothing(self):
+        """The entrypoint uses it only to initialise an empty volume: Postgres is not created again for it."""
+        self.up()
+        (self.stack / ".env").write_text(ENV.replace(f"POSTGRES_PASSWORD={PG}", "POSTGRES_PASSWORD=changed" + "4" * 20))
+        self.log.write_text("")
+        res = self.up()
+        self.assertEqual(self.recreated(), [])
+        self.assertIn("no container was replaced", res.stdout)
+        self.assertEqual((self.stack / "secrets" / "postgres_password").read_text(), "changed" + "4" * 20 + "\n")
+
+    def test_the_secret_files_are_written_before_the_new_compose_file(self):
+        """A compose.yaml that names the files is never in place without them."""
+        script = SCRIPT.read_text()
+        step = next(l for l in script.splitlines() if "==> 2/6" in l)
+        self.assertLess(step.index("write_secrets"), step.index("copy_infra"))
 
     def test_a_failed_up_writes_no_stamp(self):
         self.up()

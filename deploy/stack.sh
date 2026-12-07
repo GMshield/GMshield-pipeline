@@ -9,8 +9,11 @@
 #   bash deploy/stack.sh status   the containers, their health and the networks
 #
 # Before the first `up`: bash deploy/certs.sh issue && bash deploy/data-credentials.sh
-# ~/stack keeps .env and redis-users.acl (written by data-credentials.sh); everything else there is
-# replaced by infra/ on each `up`, so never edit ~/stack by hand. Nothing secret is ever printed.
+# ~/stack keeps .env and redis-users.acl (written by data-credentials.sh) and secrets/ (written by `up` from .env);
+# everything else there is replaced by infra/ on each `up`, so never edit ~/stack by hand. Nothing secret is ever
+# printed.
+# Security report F17 part C: each `up` writes the three values of .env into ~/stack/secrets/ (folder 700, files
+# 600), which compose.yaml mounts as Compose secrets; .env stays the one place where they are kept and changed.
 set -euo pipefail
 umask 077
 
@@ -66,7 +69,7 @@ preconditions() {
   fi
 }
 
-copy_infra() {   # infra/ -> ~/stack, keeping .env and redis-users.acl
+copy_infra() {   # infra/ -> ~/stack, keeping .env, redis-users.acl and secrets/ (it never deletes anything)
   install -d -m 755 "$STACK" "$STACK/postgres" "$STACK/redis" "$STACK/qdrant"
   if [ -f "$STACK/compose.yaml" ] && [ ! -e "$STACK/compose.yaml.before-1-6" ] &&
      ! grep -q 'Story 1.6' "$STACK/compose.yaml"; then
@@ -78,6 +81,26 @@ copy_infra() {   # infra/ -> ~/stack, keeping .env and redis-users.acl
   install -m 644 "$INFRA/postgres/pg_hba.conf" "$INFRA/postgres/pg_ident.conf" "$STACK/postgres/"
   install -m 755 "$INFRA/redis/start.sh" "$STACK/redis/start.sh"
   install -m 755 "$INFRA/qdrant/start.sh" "$STACK/qdrant/start.sh"
+}
+
+# The data stack's own secrets (security report F17 part C): <file in ~/stack/secrets>:<its name in .env>.
+SECRET_FILES=(postgres_password:POSTGRES_PASSWORD redis_probe_password:REDIS_PROBE_PASSWORD qdrant_api_key:QDRANT_API_KEY)
+# Each value of .env into its file, with one line feed: written beside it and moved over it only when it differs,
+# so that an unchanged value keeps its file (a running container's mount keeps the file it was started with).
+# The value goes through printf, a builtin of this shell: it is on no command line.
+write_secrets() {
+  local pair file key tmp
+  install -d -m 700 "$STACK/secrets"
+  chmod 700 "$STACK/secrets"
+  find "$STACK/secrets" -maxdepth 1 -type f -name '.*' -delete   # what an interrupted run left beside them
+  for pair in "${SECRET_FILES[@]}"; do
+    file=$STACK/secrets/${pair%%:*}; key=${pair#*:}
+    tmp=$(mktemp "$STACK/secrets/.${pair%%:*}.XXXXXX")
+    printf '%s\n' "$(value "$STACK/.env" "$key")" > "$tmp"
+    chmod 600 "$tmp"
+    if cmp -s "$tmp" "$file"; then rm -f "$tmp"; else mv -f "$tmp" "$file"; fi
+    chmod 600 "$file"
+  done
 }
 
 # The backend's role and database, created when absent; the password is set from backend.env each time
@@ -104,14 +127,17 @@ SQL
 }
 
 # What each service reads through a bind mount; a digest that differs from the stamp of the last
-# successful `up` recreates that service (certs.sh issue --renew, a new redis-users.acl, a new start script).
+# successful `up` recreates that service (certs.sh issue --renew, a new redis-users.acl, a new start script, a
+# rotated secret: `data-credentials.sh rotate redis-probe` or `qdrant-key`, which Compose no longer sees in .env).
 STAMPED=(postgres redis qdrant)
 inputs_digest() {
   local files=("$GMSHIELD_CERTS/$1/tls.crt" "$GMSHIELD_CERTS/$1/tls.key" "$GMSHIELD_CERTS/$1/ca.crt")
   case $1 in
+    # Not postgres_password: the image's entrypoint uses it only to initialise an empty volume, so a new value would
+    # change nothing in a running database, and creating Postgres again for it would only stop the site.
     postgres) files+=("$STACK/postgres/start.sh" "$STACK/postgres/pg_hba.conf" "$STACK/postgres/pg_ident.conf") ;;
-    redis) files+=("$STACK/redis/start.sh" "$STACK/redis-users.acl") ;;
-    qdrant) files+=("$STACK/qdrant/start.sh") ;;
+    redis) files+=("$STACK/redis/start.sh" "$STACK/redis-users.acl" "$STACK/secrets/redis_probe_password") ;;
+    qdrant) files+=("$STACK/qdrant/start.sh" "$STACK/secrets/qdrant_api_key") ;;
   esac
   cat "${files[@]}" 2>/dev/null | sha256sum | cut -d' ' -f1
 }
@@ -163,15 +189,16 @@ restart_apps() {   # restart_apps <container id before this run, one per STAMPED
 
 cmd_up() {
   echo "==> 1/6 Preconditions"; preconditions; echo "    ok"
-  echo "==> 2/6 Copy infra/ to $STACK"; copy_infra; echo "    done"
+  # The secret files first: a compose.yaml that names them is never in place without them.
+  echo "==> 2/6 The secrets of .env to $STACK/secrets, and infra/ to $STACK"; write_secrets; copy_infra; echo "    done"
   echo "==> 3/6 Start or update the stack"
   local svc changed=() before=()
   for svc in "${STAMPED[@]}"; do before+=("$(container_id "$svc")"); done
   for svc in "${STAMPED[@]}"; do [ "$(inputs_digest "$svc")" = "$(cat "$STACK/.stamp-$svc" 2>/dev/null)" ] || changed+=("$svc"); done
   compose up -d --quiet-pull 2>&1 | sed 's/^/    /'
-  # Compose does not see a changed certificate, account list or start script behind a bind mount.
+  # Compose does not see a changed certificate, account list, secret or start script behind a bind mount.
   if [ "${#changed[@]}" -gt 0 ]; then
-    echo "    recreating, their certificates, accounts or start scripts changed: ${changed[*]}"
+    echo "    recreating, their certificates, accounts, secrets or start scripts changed: ${changed[*]}"
     compose up -d --no-deps --force-recreate "${changed[@]}" 2>&1 | sed 's/^/    /'
   fi
   echo "==> 4/6 Wait until postgres, redis and qdrant are healthy"
