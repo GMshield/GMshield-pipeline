@@ -91,10 +91,6 @@ if ! GMSHIELD_CERTS_PASTE_FROM_STDIN=1 bash "$REPO/deploy/certs.sh" authority-of
   echo "certs.sh authority-off did not take the trial's key off; stopping" >&2; exit 1
 fi
 bash "$REPO/deploy/data-credentials.sh" >/dev/null
-# Security report F18: the approvers of main, as on roberto-server once Dalton has added his key (a throwaway one).
-ssh-keygen -q -t ed25519 -N "" -C trial -f "$T/approver" </dev/null
-printf 'trial namespaces="git" %s\n' "$(cat "$T/approver.pub")" > "$GMSHIELD_HOME/allowed_signers"
-chmod 600 "$GMSHIELD_HOME/allowed_signers"
 bash "$REPO/deploy/stack.sh" up
 rc=0
 for app in backend worker frontend; do holder "$app"; done

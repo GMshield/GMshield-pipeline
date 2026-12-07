@@ -30,10 +30,7 @@ push to develop ──► Resolve flow
                     ► Quality gate ──pass──► code is promotable (recorded by its git tree)
                                              + GitHub status gmshield-ci/develop = success
 
-push to main ────► Approval (signed tag)     (Dalton's SSH-signed tag approved/<sha>, checked against
-                                              ~/gmshield-ci/allowed_signers, else BLOCKED and nothing of
-                                              the commit runs; see "Approving main" below)
-                    ► Resolve flow           (only via pull request from develop; GitHub requires
+push to main ────► Resolve flow              (only via pull request from develop; GitHub requires
                                               gmshield-ci/develop = success before it allows the merge)
                     ► Promotion check        (this exact tree must have passed develop, else BLOCKED)
                     ► Container image        (rebuild + image gate, catches CVEs published since)
@@ -47,7 +44,6 @@ push to main ────► Approval (signed tag)     (Dalton's SSH-signed tag 
 Earlier commits of a multi-commit push to `develop` each get a light run (secrets, SAST, SCA/IaC),
 so every commit has reports. Repositories without a Dockerfile run the source checks only. For this
 repository, "deploy" on `main` means the runner updates itself (after the new code's tests pass).
-A commit of `main` runs here only once Dalton has approved it with a signed tag (security report F18).
 
 ## Quality gates
 
@@ -1615,87 +1611,7 @@ roberto-server, as roberto, in this order (each command prints names, never a va
    question answered in the app. The value was a placeholder, never a real key: nothing to revoke at Anthropic.
 4. **The authority's key:** `certs.sh authority-off` ("The authority's key off the server", under "Data stack and its networks").
 5. `bash ~/gmshield-ci/runner/tests/stack_check.sh left`: every row PASS. Then the whole check: every
-   certificate row passes as before. Its row of the approvers of main (security report F18) FAILs until Dalton has
-   put his key in `~/gmshield-ci/allowed_signers` ("Approving main", step 2): that FAIL is expected until then.
-
-## Approving main (security report F18)
-
-A merge into `main` happens on GitHub, so whoever holds the GitHub account or a token with write access could put
-code in front of production's secrets: the image of an app's `main` is deployed with its env file, and this
-repository's `main` runs its unit tests as `roberto` before the runner updates itself. So the runner runs a commit
-of `main` only once Dalton has approved it with an **SSH-signed tag**, made on his own machine with a key that never
-goes to GitHub and that only the server's `~/gmshield-ci/allowed_signers` lists.
-
-The tag is annotated, named `approved/<full 40-character sha>`, points at that commit and carries an SSH signature
-(`gpg.format=ssh`). At the start of every run of `main` (polled, or `python3 -m gmshield_ci run <repo> main`),
-before the commit's files are even exported, the runner reads the tag in its mirror and runs `git verify-tag` with
-`gpg.ssh.allowedSignersFile=~/gmshield-ci/allowed_signers` given on the command line (no git configuration
-changes; any other kind of signature, such as GitHub's own, is refused). `gmshield_ci/approval.py` holds the check.
-A lightweight tag, an unsigned one, one signed by another key, or one whose name or target is not this commit's,
-is refused. The runner also refuses an approved commit that is neither the last approved commit of that repository
-nor a descendant of it ("not a descendant of the last approved commit"): moving `main` back to an older approved
-commit does not run it again (`~/gmshield-ci/state/approval.json` keeps the last approved sha per repository; after
-a deliberate rewrite of `main`'s history Dalton removes that repository's line there). A `redeploy` is not checked
-again: it re-creates the release that runs. A release made before the check was enforced was never approved, and a
-redeploy of it stays unapproved: release each app once after step 2. `develop` is not checked.
-
-**1. The key (Dalton's machine, once).** With a passphrase: `deploy/approve.sh` refuses a key without one.
-
-```bash
-ssh-keygen -t ed25519 -C "gmshield approvals" -f ~/.ssh/gmshield_approve
-```
-
-Neither file goes to GitHub (not as an SSH key, not as a signing key). Keep the private file and its passphrase as
-you keep the vault keys. Leave it out of the ssh-agent; if you do load it, use `ssh-add -c ~/.ssh/gmshield_approve`,
-so the agent asks before each use. Optional: `git config --global user.signingkey ~/.ssh/gmshield_approve`, so
-`approve.sh` needs no `--key` (git signs with it only when asked to sign).
-
-**2. The approver list (Dalton, on roberto-server, as roberto).** Copy the one line of
-`~/.ssh/gmshield_approve.pub` (a public key: not a secret), then:
-
-```bash
-read -r line   # paste the line of gmshield_approve.pub, Enter
-printf 'dalton namespaces="git" %s\n' "$line" >> ~/gmshield-ci/allowed_signers && chmod 600 ~/gmshield-ci/allowed_signers; unset line
-bash ~/gmshield-ci/runner/tests/stack_check.sh approvals     # PASS: lists 1 approver key(s)
-```
-
-`namespaces="git"` limits the key to git signatures. From then on every new commit of `main` waits for its tag;
-commits already run are not run again. Without the file the check is **not enforced** (the roll-out): each run of
-`main` passes it with the warning "not enforced: no allowed_signers", and `stack_check.sh` (the whole check, or
-`approvals`) has a FAIL row. Once the runner has seen the file it remembers it (`signers_seen` in
-`~/gmshield-ci/state/approval.json`, never unset): a file deleted or renamed afterwards blocks every run of `main`
-("allowed_signers was here and is gone"), as does an empty or unreadable file, or one that group or others can write
-or that is not roberto's. No setting switches the check off.
-
-Retiring a key (lost, leaked, or replaced): make the new one as in step 1, add its line, then delete the old key's
-line (`sed -i '/<the old key's base64 part>/d' ~/gmshield-ci/allowed_signers`, keeping mode 600). Tags the old key
-signed stop counting at once; approve again what is waiting. For a key that may have leaked, the runner then refuses
-its tags, and anything it approved and the runner already ran is a release to look at.
-
-**3. Approving (Dalton's machine, after each merge into `main`).**
-
-```bash
-bash ~/agentic-RPG/GMshield-pipeline/deploy/approve.sh backend     # or frontend, worker, pipeline; [--key <file>]
-```
-
-It fetches `main` and the `approved/*` tags into its own bare copy (`~/.cache/gmshield-approve`, never a working
-checkout) and prints, on your machine, the head's sha, subject and author, then `git log --stat` of every commit
-since the newest earlier approval in the head's history that your own key signed (the tags come from GitHub, so a tag
-counts only once your key's signature on it is verified), or of the last 20 commits when there is none. Read that
-list: it is what will run with production's secrets, whatever GitHub's pages show. Then type `yes` and the key's
-passphrase (asked by `ssh-keygen`; the script never reads or prints the private key). It signs `approved/<sha>` and
-pushes that tag alone. The next poll, within a minute, runs that commit of `main`. For a release of several apps,
-approve each one in the release order (backend, frontend, worker).
-
-**4. What a blocked run looks like.** The run's result is `BLOCKED` and its only stage is "Approval (signed tag)",
-FAIL, with "awaiting approval: no tag approved/<sha>" or "awaiting approval: the signature of approved/<sha> is not
-accepted by allowed_signers: ..." (or the tag's other fault). The note says "Awaiting approval" and why: the tag is missing, the tag or its signature is invalid, the tag could not be checked, or the commit is not a descendant of the last approved one; then that nothing of the commit was built, deployed or run, and the `approve.sh`
-command. GitHub's status `gmshield-ci/main` is a failure, "BLOCKED on roberto-server: Approval (signed tag)".
-Production and the runner are unchanged. Once a valid tag for that head is there, the next poll runs it again
-(`state.json` marks the head `awaiting_approval`); no new commit is needed. A tag with an invalid signature is
-replaced by running `approve.sh` again. Only the current head is retried: a blocked head that a newer commit has
-replaced on `main` is not run again even if it gets its tag later, so approve the newest head (its log includes the
-older commits).
+   certificate row passes as before.
 
 ## Setup
 
