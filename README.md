@@ -474,7 +474,7 @@ per run. The seventh check, `security.events`, is security report F12's (below t
 | `jobs.failing` | 3 or more jobs (all kinds together) reached `failed` in the last 60 minutes, read with `psql` in the `postgres` container (`JOBS_SQL`); Postgres unreachable or the query failed (psql exit 3): the line `jobs.unknown` with that reason, and the check is not judged (`app.down` covers postgres) | `jobs`, with the counts by kind and up to 10 job ids per kind |
 | `security.events` | the backend's log of the last 60 minutes (`docker logs --since 60m gmshield-backend`) holds a watched event (the table below): one of the five that count at once, or a threshold reached; a log that cannot be read (Docker slow or down, the container missing, the read past 60 s) is the line `security.unknown`, and the check is not judged | the event's name, with `count`, `windowMinutes` and `newest` |
 | `reboot.required` | `/var/run/reboot-required` exists: an update (most often the kernel's, installed by `unattended-upgrades`) waits for a reboot. The monitor never reboots; mailed and reminded daily like any problem, cleared by the reboot | `server`, with `packages` from `reboot-required.pkgs` (names only, at most 20), or `unknown` when that file cannot be read |
-| `images.vulnerable` | the last scan of a container's image (the weekly rescan, or the scan after it changed image) found a fixable critical or high vulnerability (below the security events) | the container, with `image`, `count` and `findings` (CVE id, package, installed and fixed versions, severity; at most 10) |
+| `images.vulnerable` | not a problem: the Monday rescan mails one weekly report, `images.report`, with every image's fixable critical and high vulnerabilities (below the security events); only `images.vulnerable:unjudged` is mailed as a problem | the report's day, with a row per image |
 
 **Security events** (`security.events`, security report F12). The backend already logs what signals tampering or
 an attack; this check reads those lines and mails their names and counts.
@@ -555,12 +555,13 @@ builds it; the rescan looks again at what runs, with the vulnerability database 
 - **What:** the images of `gmshield-backend`, `gmshield-frontend`, `gmshield-worker`, `postgres`, `redis` and
   `qdrant` (`RESCAN`), as each container runs it (its image id). Not the registry and no CI tool image (ZAP,
   Trivy, Semgrep, SonarQube). `cloudflared` joins the list when it is deployed (launch step D3).
-- **When:** a pass starts at most once in 7 days (`rescan.started` in `state/monitor/state.json`) and queues every
-  container of the list that exists; each run scans the first image of the queue, so a pass ends within about half
-  an hour. A container that does not exist is left out, and at the end of the pass it loses its last result (its
-  problem clears). A container that runs another image than the one scanned (a release, `stack.sh up` with a new
-  pin) goes to the front of the queue, also between passes: the next run scans it, and its problem stays as it was
-  until then. A run starts a scan only while it is at most 40 s old (`RESCAN_START_BY`), so that a save (45 s at
+- **When:** every Monday: a pass starts on the first run at or after 10:00 UTC (07:00 in Brasília; `RESCAN_WEEKDAY`,
+  `RESCAN_HOUR`), or, when the server was off then, on the first run after it (`rescan.started` in
+  `state/monitor/state.json` is before the latest Monday 10:00). It queues every container of the list that exists;
+  each run scans the first image of the queue, so a pass ends within about half an hour. A container that does not
+  exist is left out, and at the end of the pass it loses its last result. A container that runs another image than
+  the one scanned (a release, `stack.sh up` with a new pin) goes to the front of the queue, also between passes: the
+  next run scans it and updates its result, with no mail; the next Monday's report tells it. A run starts a scan only while it is at most 40 s old (`RESCAN_START_BY`), so that a save (45 s at
   most) and a scan (80 s at most) end before the mails' budget; a later run is the line `images.scan_late` and is
   not judged. While `disk.full` is found in the same run no archive is written: the line `images.scan_deferred`,
   judged from the last results, nothing counted as a failure. A dry run never scans.
@@ -571,17 +572,20 @@ builds it; the rescan looks again at what runs, with the vulnerability database 
   included), in `ci.slice`, as roberto, no capability, `--pull never`, no Docker socket: `trivy image --input
   --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed`. Lines: `images.rescan_started`, `images.scanned`
   (per image, with the count), `images.rescanned` (the pass's totals).
-- **Mails:** one problem per container. It opens by the usual rule (the second run that finds it, right after the
-  pass) with the image and each finding's CVE id, package, installed and fixed versions. It has **no daily
-  reminder**: the same finding is never mailed twice while the problem stays open; a later pass mails again only
-  for the findings new to the problem (`note: new since the last mail`, with those alone). It clears
-  (`images.vulnerable.cleared`) when a scan of that container (in a pass, or after it changed image) finds none.
-  After a reboot the degraded boot report names the problem without its findings; the next run mails them.
+- **Mails: one weekly report.** The run that ends the pass mails `images.report` (subject `GMshield images.report:
+  <the pass's day>`), sent also when nothing is found, so that its absence on a Monday is itself a sign. It holds
+  `images` (scanned), `withFindings`, `findings`, `new` (not in the last report), `fixed` (in the last report, no
+  longer found), then one row per image: its reference, `N found, M new:` and its findings (CVE id, package,
+  installed and fixed versions, severity, `new` when new; at most 10, then `+K more`). Findings are not problems:
+  no opening, reminder or `.cleared` mail, and the boot report does not name them. A report that cannot go
+  (`alert.not_sent`, the day's cap) is tried on every run until it goes (`images.reported`); it waits while the boot
+  report waits. The problems of a container from before the weekly report are dropped without a mail
+  (`images.problem_dropped`).
 - **Not judged:** a `docker save` or a Trivy run that fails or runs out of time is the line `images.unknown`
-  (part and reason); nothing opens, clears or is mailed about findings that run, and that image goes to the end of
+  (part and reason); that run tells nothing about findings, and that image goes to the end of
   the queue, so one image that keeps failing never blocks the others. Twelve such runs in a row (late runs
   included) are the problem `images.vulnerable:unjudged`, reminded daily like any problem. Without a Trivy pin in
-  `tools.toml` the check is skipped, or, once results exist, not judged (so no problem clears on its own). A
+  `tools.toml` the check is skipped, or, once results exist, not judged. A
   `rescan` entry of `state.json` in an unexpected shape is reset (`images.state_reset`). Trivy shares its cache
   with the pipeline: a scan that meets a pipeline run's lock on it fails and is tried again later.
 - **What to do with a finding:** for an app, a release rebuilds its image on a current base (the pipeline's gate
@@ -589,7 +593,7 @@ builds it; the rescan looks again at what runs, with the vulnerability database 
 
 A problem (one code and part) opens on its second failing run in a row, so within 10 minutes; a single miss is a
 line only (the at-once security events open on the first). It is mailed when it opens, again every 24 h while it
-lasts (`note: still open`; not `images.vulnerable`, above), and once when it clears (`<code>.cleared`): on the first run that finds it no more,
+lasts (`note: still open`), and once when it clears (`<code>.cleared`): on the first run that finds it no more,
 but a security event 24 hours after it was last seen (above). A mail that cannot be sent is the line
 `alert.not_sent` and is tried again on the next run. At most 20 monitor mails sent a UTC day (a mail refused or
 not sent does not count): past that, one `monitor.mail_cap` line and no more mails until midnight UTC. A check not
