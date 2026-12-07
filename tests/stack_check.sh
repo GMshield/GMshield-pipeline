@@ -180,10 +180,15 @@ container_lines() {   # container_lines <container>: its environment's lines, an
     printf '%s=%s\n' "${f##*/}" "$(from_file "$f")"
   done
 }
-# The secret lists of the three apps, one line each ("<app> NAME NAME..."), from gmshield_ci/config.py.
-SECRET_LISTS=$(cd "$REPO" && python3 -c "
+# The secret lists of the three apps, one line each ("<app> NAME NAME..."), from gmshield_ci/config.py, read once.
+# Without them the comparison below cannot tell an empty secret from a change, and the rows of F17 part B cannot
+# run: one FAIL says so, before either.
+if ! SECRET_LISTS=$(cd "$REPO" && python3 -c "
 from gmshield_ci.config import SECRET_FILES
-for app, names in SECRET_FILES.items(): print(app, *names)" 2>/dev/null)
+for app, names in SECRET_FILES.items(): print(app, *names)" 2>&1) || [ -z "$SECRET_LISTS" ]; then
+  fail "cannot read the apps' secret lists from $REPO/gmshield_ci/config.py (python3 -c 'from gmshield_ci.config import SECRET_FILES')"
+  SECRET_LISTS=""
+fi
 listed() { sed -n "s/^$1 //p" <<<"$SECRET_LISTS" | tr ' ' '\n'; }
 ask_backend() {   # ask_backend <network> <client's env file> <path>, with $QAPI: 0 accepted, 1 refused, 2 no answer
   local url=${STACK_CHECK_BACKEND:-$(value "$2" GMSHIELD_BACKEND_URL)} code
@@ -295,7 +300,7 @@ section "Secrets as files (security report F17 part B): each app's secrets in it
 if [ -n "$PFX" ] || [ "$NET" != gmshield- ]; then
   skip "the apps' secrets folders: this run checks a copy of the stack (containers '$PFX*', networks '$NET*'), not production"
 elif [ -z "$SECRET_LISTS" ]; then
-  fail "cannot read the apps' secret lists from gmshield_ci/config.py"
+  :   # the FAIL row above (the lists could not be read) stands for these rows
 else
   for app in backend worker frontend; do
     c=gmshield-$app; redeploy="(cd $REPO && python3 -m gmshield_ci redeploy $app)"

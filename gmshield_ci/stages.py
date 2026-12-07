@@ -1042,7 +1042,7 @@ def prune_secret_folders(s, log: Path | None = None) -> list[str]:
     deleted. Returns the names deleted. Never raises: a rollback or a cleanup goes on whatever happens here."""
     try:
         return _prune_secret_folders(s, log)
-    except OSError:
+    except Exception:                  # noqa: BLE001 - a rollback or a discard must go on whatever happens here
         return []
 
 
@@ -1067,6 +1067,8 @@ def _prune_secret_folders(s, log: Path | None) -> list[str]:
             if str(entry) in used or os.path.realpath(entry) in used:
                 continue
             shutil.rmtree(entry, ignore_errors=True)
+            if entry.exists():
+                continue               # not deleted: the next prune tries again
         else:
             try:
                 entry.unlink(missing_ok=True)

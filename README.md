@@ -133,7 +133,9 @@ as files", below).
 The env files stay the one place where secrets are kept and changed: `deploy/data-credentials.sh` (plain,
 `rotate`, `set`, `finish`), the restore test and the alerts work as before, and a changed value still reaches an
 app at its next deploy or `redeploy`. A folder is never reused or renamed: the container kept aside as
-`gmshield-<service>-previous` keeps its own, so a rollback restarts it with the secrets it had. A folder is
+`gmshield-<service>-previous` keeps its own, so a rollback restarts it with the secrets it had. That folder keeps
+the old values on disk until the previous container is discarded (once the new one is healthy, or at the next
+deploy if it could not be removed): after a rotation the replaced value stays in it meanwhile. A folder is
 deleted when no container, running or stopped, mounts it any more: when the previous container is discarded,
 after a rollback, at the end of every run and at the start of every poll (crash leftovers); when Docker cannot
 say which folders are mounted, nothing is deleted. Staging, the end-to-end and leak tests and the restore test
@@ -143,14 +145,18 @@ keeps its whole env file as variables. The checks that read a secret a container
 it from the container's mounted file, and from its environment for a name not on the list or a container created
 before.
 
-*Once, after the merge that brings it:* each app takes it at its next deploy or redeploy. Pause CI and create
-the three again, the backend first, then check (all as roberto on roberto-server):
+*Once, after the merge that brings it:* each app takes it at its next deploy or redeploy. That first deploy or
+redeploy keeps aside a container created with variables: if it rolls back, the container that comes back holds
+its secrets in its environment again, and the "Secrets as files" rows of `stack_check.sh` fail until another
+redeploy passes. Pause CI and create the three again, the backend first, then check (all as roberto on
+roberto-server). Stop at a redeploy that fails or rolls back: leave CI paused, read the `deploy.log` (and
+`deploy-app.log`) of the run it names before going on with the next app.
 
 ```bash
 touch ~/gmshield-ci/PAUSED      # then wait until `systemctl is-active gmshield-ci` answers inactive
 cd ~/gmshield-ci/runner && git log -1 --oneline   # the runner has updated itself to the merge
-python3 -m gmshield_ci redeploy backend
-python3 -m gmshield_ci redeploy worker
+python3 -m gmshield_ci redeploy backend       # exit 1 (failed or rolled back): stop here, CI stays paused
+python3 -m gmshield_ci redeploy worker        # the same after each
 python3 -m gmshield_ci redeploy frontend
 bash ~/gmshield-ci/runner/tests/stack_check.sh    # every row passes, the "Secrets as files" ones included
 rm ~/gmshield-ci/PAUSED

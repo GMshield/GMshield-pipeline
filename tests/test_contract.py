@@ -1258,7 +1258,6 @@ class RedeployCase(unittest.TestCase):
         return out + "".join(f.read_text(errors="replace") for f in files)
 
 
-
 class RedeployTest(RedeployCase):
     """`python3 -m gmshield_ci redeploy <repo>` (security report F5) from the command to the record, against a
     real mirror and a recorded Docker: the same image and release, the env file as it is now, the deploy stage's
@@ -1650,6 +1649,15 @@ class SecretsAsFilesTest(RedeployCase):
         self.assertEqual(stages.prune_secret_folders(self.s), [])
         self.assertEqual(list(self.folders.iterdir()), [kept])
 
+    def test_a_folder_that_could_not_be_deleted_is_not_reported_and_nothing_raises(self):
+        stray = self.folders / "api-x"
+        stray.mkdir(parents=True)
+        with mock.patch.object(stages.shutil, "rmtree", lambda path, ignore_errors=False: None):
+            self.assertEqual(stages.prune_secret_folders(self.s), [])
+        self.assertTrue(stray.is_dir())
+        with mock.patch.object(stages, "capture", side_effect=RuntimeError("boom")):
+            self.assertEqual(stages.prune_secret_folders(self.s), [])   # a rollback goes on
+
     def test_poll_deletes_crash_leftovers_first(self):
         stray = self.folders / "api-x"
         stray.mkdir(parents=True)
@@ -1690,8 +1698,13 @@ class SplitEnvFileTest(unittest.TestCase):
     def test_the_lists_are_the_apps_own(self):
         self.assertEqual(set(config.SECRET_FILES), {"backend", "worker", "frontend"})
         self.assertEqual(config.SECRET_FILES["frontend"], ("GMSHIELD_FRONTEND_CREDENTIAL",))
-        self.assertEqual(len(config.SECRET_FILES["backend"]), 10)
-        self.assertEqual(len(config.SECRET_FILES["worker"]), 6)
+        self.assertEqual(config.SECRET_FILES["backend"], (     # StartupSettings.SECRETS, in its order
+            "GMSHIELD_DB_PASSWORD", "GMSHIELD_REDIS_PASSWORD", "GMSHIELD_VAULT_MASTER_KEY", "GMSHIELD_VAULT_INDEX_KEY",
+            "GMSHIELD_GOOGLE_CLIENT_ID", "GMSHIELD_GOOGLE_CLIENT_SECRET", "GMSHIELD_FRONTEND_CREDENTIAL",
+            "GMSHIELD_WORKER_CREDENTIAL", "GMSHIELD_MAIL_APP_PASSWORD", "GMSHIELD_VAULT_PREVIOUS_MASTER_KEY"))
+        self.assertEqual(config.SECRET_FILES["worker"], (      # settings.FILE_SECRETS, MODEL_KEYS expanded
+            "GMSHIELD_WORKER_CREDENTIAL", "GMSHIELD_REDIS_PASSWORD", "GMSHIELD_QDRANT_API_KEY",
+            "GMSHIELD_AZURE_OPENAI_API_KEY", "GMSHIELD_ANTHROPIC_API_KEY", "GMSHIELD_OPENAI_API_KEY"))
 
 
 class ExportTest(unittest.TestCase):

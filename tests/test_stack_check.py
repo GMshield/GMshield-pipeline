@@ -348,6 +348,18 @@ class ReplacedRowsTest(StackCheckCase):
             "not created with: GMSHIELD_MAIL_APP_PASSWORD"])
         self.assertNotIn("7" * 16, res.stdout + res.stderr)
 
+    def test_lists_that_cannot_be_read_are_one_failure_before_both_uses(self):
+        (self.bin / "python3").write_text("#!/bin/sh\necho 'ModuleNotFoundError' >&2\nexit 1\n")
+        (self.bin / "python3").chmod(0o755)
+        res, rows = self.check()
+        failures = [r for r in rows if r.startswith("FAIL")]
+        self.assertEqual(len(failures), 1, rows)
+        self.assertTrue(failures[0].startswith("FAIL  cannot read the apps' secret lists from "))
+        self.assertEqual(rows[0], failures[0])                      # before the comparison and the F17 rows
+        self.assertFalse([r for r in rows if "secrets folder" in r])
+        self.assertNotIn("ModuleNotFoundError", res.stdout)
+        self.assertEqual(res.returncode, 1)
+
     def test_a_trial_copy_skips_the_secrets_folder_rows(self):
         res, rows = self.check(STACK_CHECK_PREFIX="trial-")
         self.assertIn("SKIP  the apps' secrets folders: this run checks a copy of the stack (containers 'trial-*', "
