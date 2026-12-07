@@ -385,7 +385,8 @@ service `gmshield-backup` runs two commands, each holding `state/backup.lock`:
    Docker network (no outbound, no production network), a new Postgres and Redis, the database through
    `psql -v ON_ERROR_STOP=1`, the files into a new volume, and a copy of the current ledger. It then starts
    the backend from the backup's image (its id from the manifest; the tag only when that id is gone) with
-   production's vault keys, dummy Google and mail settings, no
+   production's vault keys (`GMSHIELD_VAULT_PREVIOUS_MASTER_KEY` too while `backend.env` holds one: "The vault's
+   master key" under "Replacing secrets"), dummy Google and mail settings, no
    worker and no Qdrant, in its restore-check mode (`GMSHIELD_RESTORE_CHECK`, see the backend's README):
    Flyway and the ledger's replay run as at any start, then every passage and file piece of the sample
    library is decrypted as its reserved owner, the counts compared with the manifest, and every account
@@ -468,7 +469,7 @@ per run. The seventh check, `security.events`, is security report F12's (below t
 | `cert.expiring` | the authority or a leaf under `~/gmshield-ci/{ca,certs}` expires within 30 days, or cannot be read (`reason: unreadable`) | `authority` or the service, with `daysLeft` |
 | `backup.missing` | `gmshield-backup.timer` is installed and `state/backups/history.jsonl` has no `backup.done` or no `restore_test.passed` in the last 26 hours (a timer installed less than 26 hours ago is not late yet); without the timer the check is skipped and the run's line says so | the missing event |
 | `jobs.failing` | 3 or more jobs (all kinds together) reached `failed` in the last 60 minutes, read with `psql` in the `postgres` container (`JOBS_SQL`); Postgres unreachable or the query failed (psql exit 3): the line `jobs.unknown` with that reason, and the check is not judged (`app.down` covers postgres) | `jobs`, with the counts by kind and up to 10 job ids per kind |
-| `security.events` | the backend's log of the last 60 minutes (`docker logs --since 60m gmshield-backend`) holds a watched event (the table below): one of the five that count at once, or a threshold reached; a log that cannot be read (Docker slow or down, the container missing, the read past 60 s) is the line `security.unknown`, and the check is not judged | the event's name, with `count`, `windowMinutes` and `newest` |
+| `security.events` | the backend's log of the last 60 minutes (`docker logs --since 60m gmshield-backend`) holds a watched event (the table below): one of the seven that count at once, or a threshold reached; a log that cannot be read (Docker slow or down, the container missing, the read past 60 s) is the line `security.unknown`, and the check is not judged | the event's name, with `count`, `windowMinutes` and `newest` |
 | `reboot.required` | `/var/run/reboot-required` exists: an update (most often the kernel's, installed by `unattended-upgrades`) waits for a reboot. The monitor never reboots; mailed and reminded daily like any problem, cleared by the reboot | `server`, with `packages` from `reboot-required.pkgs` (names only, at most 20), or `unknown` when that file cannot be read |
 | `images.vulnerable` | not a problem: the Monday rescan mails one weekly report, `images.report`, with every image's fixable critical and high vulnerabilities (below the security events); only `images.vulnerable:unjudged` is mailed as a problem | the report's day, with a row per image |
 
@@ -480,12 +481,14 @@ an attack; this check reads those lines and mails their names and counts.
 | `vault.seal_failed` | a sealed field (one that grants power) does not match its signature | 1, at once |
 | `vault.integrity_failed` | a stored value did not decrypt under its binding (entity, field, row, owner), or is not in the vault's format | 1, at once |
 | `vault.data_key_failed` | an account's data key is missing or did not unwrap under the master key | 1, at once |
+| `vault.master_key_mismatch` | at the backend's start, data keys opened under no master key it holds: the previous master key was removed before the re-wrap ended, or the wrong key was set (F6, "The vault's master key"). Those accounts fail until the key is put back | 1, at once |
+| `vault.master_rewrap_failed` | the start's re-wrap of the data keys under the current master key stopped with an error (F6); the next start tries again | 1, at once |
 | `session.ended` with `reason` `token_reused` | a session token already replaced was presented again, and the session was ended (the same event with another reason, such as `sign_out`, is not watched) | 1, at once |
 | `audit.append_failed` | the audit entry of a reused session token could not be written. The backend logs this event in one place only today (`Sessions.java`), always right after a `session.ended` line with `token_reused`, so such an incident gives two mails, one per event | 1, at once |
 | `request.refused` with `reason` `service.unauthenticated` | a caller of `/api/v1` or `/internal/v1` without the frontend's or the worker's credential | 3 in 60 minutes. A release or a credential change that leaves the two sides out of step for a moment can reach it, and then gives one mail and its `.cleared` mail 24 hours later |
 | `guard.refused` | a caller made to wait by the guard (sign-in, the current password, sign-up and recovery requests, the day's mail limit) | 20 in 60 minutes |
 
-- **At once:** the five first events are facts that happened, not a state that may flap, so their problem opens
+- **At once:** the seven first events are facts that happened, not a state that may flap, so their problem opens
   and is mailed by the first run that sees one, within 5 minutes, also while the boot report waits. When that
   wait ends with the event still in the window, the boot report is `server.started_degraded`, naming
   `security.events:<event>` among its codes, and no second problem mail goes for it. The two thresholds follow
@@ -1155,8 +1158,10 @@ from the live containers.
 **Credentials (AD-23).** `bash deploy/data-credentials.sh` writes each secret once (32 random bytes,
 mode 600, never printed; a rerun says `already done`): the stack's own in `~/stack/.env`, the clients'
 in `~/gmshield-ci/secrets/<service>.env` (the backend's include `GMSHIELD_VAULT_MASTER_KEY` and
-`GMSHIELD_VAULT_INDEX_KEY`, Base64, Story 1.7: an existing vault key is never replaced, since data
-encrypted under it would be lost; Story 10.6 part B: copy them off the server once, as `INFRASTRUCTURE.md`
+`GMSHIELD_VAULT_INDEX_KEY`, Base64, Story 1.7: a plain run never replaces an existing vault key, since data
+encrypted under it would be lost; the master key is replaced only by `rotate vault-master-key` and `finish
+vault-master-key`, the index key never: "The vault's master key (F6 part B)" and "The vault's index key" under
+"Replacing secrets"; Story 10.6 part B: copy them off the server once, as `INFRASTRUCTURE.md`
 ("Key copy") says; Story 1.9 adds empty
 placeholders `GMSHIELD_GOOGLE_CLIENT_ID=` and `GMSHIELD_GOOGLE_CLIENT_SECRET=`, which Dalton fills by
 hand and the script never overwrites; Story 8.1 adds the empty placeholder `GMSHIELD_MAIL_APP_PASSWORD=`
@@ -1172,7 +1177,8 @@ the superuser `rpg` logs in only on the container's socket (`docker exec -u post
 rpg`). Redis: TLS only, `default` off; `backend` on `gmshield:*`; `worker` limited to `AUTH HELLO PING
 XREADGROUP XACK XAUTOCLAIM XCLAIM XPENDING` on the two work streams (the backend creates the group
 `workers`); `probe` (the health check) to `PING`. Qdrant: one API key, held by the worker. A plain run never
-replaces a value; `rotate <name>` replaces one credential ("Replacing secrets", below).
+replaces a value; `rotate <name>` replaces one credential ("Replacing secrets", below), `rotate
+vault-master-key` and `finish vault-master-key` the vault's master key.
 
 **Certificates.** `bash deploy/certs.sh issue` creates the private authority in `~/gmshield-ci/ca/`
 (mode 700, mounted nowhere) and a 365-day leaf for `postgres`, `redis` and `qdrant` in
@@ -1347,7 +1353,7 @@ is the tunnel token: its file belongs to the `cloudflared` image's user, so its 
 
 | Exposed | Rotate | Not replaced here |
 |---|---|---|
-| `~/gmshield-ci/secrets/backend.env` | `db-password`, `redis-backend`, `frontend-credential`, `worker-credential` | The vault's master and index keys (security report F6: what they protect would be lost). The Google client secret and the Gmail app password are replaced at the provider, then `set` ("A provider's secret") |
+| `~/gmshield-ci/secrets/backend.env` | `db-password`, `redis-backend`, `frontend-credential`, `worker-credential`, and `vault-master-key` with its own steps ("The vault's master key (F6 part B)") | The vault's index key ("The vault's index key": a written procedure with downtime, no command). The Google client secret and the Gmail app password are replaced at the provider, then `set` ("A provider's secret") |
 | `~/gmshield-ci/secrets/worker.env` | `redis-worker`, `qdrant-key`, `worker-credential` | The Azure key is replaced at the provider, then `set` ("A provider's secret") |
 | `~/gmshield-ci/secrets/frontend.env` | `frontend-credential` | |
 | `~/stack/.env` | `redis-probe`, `qdrant-key` | The Postgres superuser's password: it has no network login |
@@ -1554,13 +1560,112 @@ before `backup.env` changed; each time both repositories still opened with `back
 snapshot read back, the rerun completed, and after `finish` each repository held one key, the new password opened
 it and the old one was refused. The off-site repository was never a real R2 bucket.
 
+### The vault's master key (F6 part B)
+
+`GMSHIELD_VAULT_MASTER_KEY` in `backend.env` wraps every account's data key (one small row per account in
+`vault_data_key`); it encrypts no content itself. The backend also reads an optional
+`GMSHIELD_VAULT_PREVIOUS_MASTER_KEY`: a data key that the master key does not open is opened under it, and every
+start wraps such keys again under the master key and logs one line, `vault.master_rewrapped`, with counts only
+(`rewrapped`, `current`, `left` still under the previous key, `unreadable` under neither, `previousKey`; the
+backend's README, "Encryption at rest"). Two commands of `data-credentials.sh` drive it; no key is ever printed or
+put on a command line, `backend.env` is written whole beside itself, flushed and renamed (mode 600, every other
+line unchanged), and neither command restarts anything.
+
+**When.** The key, `backend.env` or its off-server copy was exposed, or you want to retire it. With the database it
+opens every account's content; without the database it opens nothing. If `backend.env` itself leaked, replace its
+other credentials too ("Several at once"); the order does not matter, but do this one in its own CI pause.
+
+**The steps**, as roberto on roberto-server. Each command prints the next ones with these paths.
+
+1. `bash ~/gmshield-ci/runner/deploy/data-credentials.sh rotate vault-master-key`. A new random key (32 bytes,
+   Base64) becomes `GMSHIELD_VAULT_MASTER_KEY`, and the old one `GMSHIELD_VAULT_PREVIOUS_MASTER_KEY`. Refused,
+   with nothing changed, while the previous key already holds a value (a rotation is unfinished: run `finish`) or
+   when the master key is missing (run the script without arguments first). The running backend still holds the
+   old key alone, and everything works.
+2. `touch ~/gmshield-ci/PAUSED`, and wait until `systemctl is-active gmshield-ci` says `inactive`.
+3. Store the new key in the password manager as a new entry beside the old one (`INFRASTRUCTURE.md`, "Key copy"):
+   in your own SSH session `sed -n 's/^GMSHIELD_VAULT_MASTER_KEY=//p' ~/gmshield-ci/secrets/backend.env`, then
+   clear the terminal. Do it before the next nightly backup (03:30 São Paulo time): from that backup on, the
+   database dump holds data keys under the new key only, and without the copy no backup survives a lost server.
+4. `(cd ~/gmshield-ci/runner && python3 -m gmshield_ci redeploy backend)`. The site is down while the backend is
+   created again (about half a minute). Its start re-wraps every data key under the new key.
+5. `bash ~/gmshield-ci/runner/deploy/data-credentials.sh finish vault-master-key`. It removes
+   `GMSHIELD_VAULT_PREVIOUS_MASTER_KEY` from `backend.env` only when all of these hold, and otherwise exits 1,
+   names the condition that failed and changes nothing:
+   - `gmshield-backend` is running and was created with both keys of `backend.env` (compared by SHA-256 digest,
+     as `stack_check.sh replaced` does): a container from before step 4 fails here;
+   - its log since that container started has `vault.master_rewrapped` with `previousKey` true, `left` 0 and
+     `unreadable` 0 (the last such line; the lines are read as JSON, by their `event`);
+   - its log has no `vault.master_key_mismatch`.
+   A start that has not logged its line yet: wait a minute and run `finish` again. `left` above 0 (a re-wrap that
+   stopped, `vault.master_rewrap_failed`): redeploy again, then `finish`. `unreadable` above 0 or a mismatch:
+   some data keys open under neither key; stop here, keep both keys, and find which key they were wrapped under
+   (a key from an earlier rotation, in the password manager) before anything else. With nothing to finish it
+   says `already done`.
+6. `(cd ~/gmshield-ci/runner && python3 -m gmshield_ci redeploy backend)` again, so that the container no longer
+   holds the old key. Check its start line: `docker logs gmshield-backend 2>&1 | grep -F '"vault.master_'` must
+   show `vault.master_rewrapped` with `"previousKey":false`, `"left":0` and `"unreadable":0`, and no
+   `vault.master_key_mismatch`. If it does not, put the old key back as `GMSHIELD_VAULT_PREVIOUS_MASTER_KEY` (by
+   hand, from the password manager, mode 600 stays) and redeploy.
+7. `rm ~/gmshield-ci/PAUSED`.
+8. Keep the old key's entry in the password manager 30 days, then delete it: the backups made before the
+   rotation (kept 30 days) hold data keys wrapped under it.
+
+The monitor mails `vault.master_key_mismatch` and `vault.master_rewrap_failed` at once ("Security events"),
+like `vault.data_key_failed`, which also follows a mismatch for each account it touches.
+
+*During the window* (from step 1 to step 5): the nightly restore test passes `GMSHIELD_VAULT_PREVIOUS_MASTER_KEY`
+to its throwaway backend whenever `backend.env` holds one, so a backup made before the rotation still checks.
+A rollback, or a redeploy whose health check fails, brings back the previous container: created before step 4,
+it holds the old key alone and cannot open the data keys already re-wrapped (the monitor mails the mismatch).
+Redeploy again (step 4); never roll back to a backend release older than F6 part A (2026-12-07), which reads no
+previous key. After step 5 and before step 6, the running container still holds both keys: harmless.
+
+*Restoring a backup older than the rotation* (`INFRASTRUCTURE.md`, "Restore from a backup"): its data keys are
+wrapped under the old key. Put the old key from the password manager into `backend.env` as
+`GMSHIELD_VAULT_PREVIOUS_MASTER_KEY` before the backend starts on the restored database; its start re-wraps
+them under the current key. Then `finish vault-master-key` and steps 6 to 7 as above. After the 30 days no
+backup needs the old key.
+
+### The vault's index key
+
+`GMSHIELD_VAULT_INDEX_KEY` has no command, and the backend reads no previous index key. It encrypts nothing;
+HKDF subkeys of it compute keyed hashes (HMAC-SHA256) that the database, Redis and Qdrant store in place of
+values: the fingerprints of usernames, e-mail addresses, Google ids and record names (exact lookups), the hashes
+of session, sign-in, confirmation, recovery and e-mail-change tokens, of job grants and of the guard's counters,
+and each owner's token key for the keyword part of search in Qdrant (the backend's README, "Encryption at
+rest"). With a copy of the database and this key, someone can test guesses (is this address an account?); the
+key alone opens no content and forges no session. Replace it when it leaked together with a database copy or
+backups.
+
+Replacing it changes every one of those hashes at once, so it is a planned outage, done by hand, and it needs
+backend and worker support that does not exist yet: a one-off mode that, under the old and the new key together,
+recomputes each stored fingerprint from the decrypted value, and a way to run every indexed version's index jobs
+again. Until those exist, this is the procedure to follow once they do:
+
+1. Announce the outage. `touch ~/gmshield-ci/PAUSED` and wait for `inactive`; run a backup and wait for
+   `restore_test.passed` (`sudo systemctl start --no-block gmshield-backup`, then `tail -n 4
+   ~/gmshield-ci/state/backups/history.jsonl`).
+2. Stop the frontend and the worker (`docker stop gmshield-frontend gmshield-worker`): the site is down from here.
+3. Put a new random key (`openssl rand -base64 32`, in your own SSH session, then clear the terminal) into
+   `backend.env` in place of the old one with an editor (mode 600 stays; never as a command's argument), and store
+   it in the password manager beside the old one. Keep the old key's entry 30 days, as for the master key: older backups need it.
+4. Run the recompute mode with both keys (the future backend release names its setting), then `redeploy backend`.
+   Every session ends (its token hash no longer matches) and every open link (confirmation, recovery, e-mail
+   change) stops working: users sign in again and ask for a new link. Redis's guard counters start again.
+5. `redeploy worker` and `redeploy frontend`, then run every indexed version's index jobs again: the keyword
+   vectors in Qdrant were hashed under the old owner token keys, so the keyword part of search finds nothing until
+   each version is indexed again.
+6. Check: sign in with a password and with Google, look up an account by its address, ask one question. Then
+   `rm ~/gmshield-ci/PAUSED`.
+
 ### The tunnel token
 
 After launch, `~/stack/cloudflared.token` lets whoever holds it run the tunnel. Its replacement is part of the
 launch plan (`docs/LAUNCH-READINESS.md`, "Tunnel token"): Cloudflare's "Rotate token" with "Also disconnect
 existing replicas", the new token into the file, `cloudflared` restarted, and exactly one connector checked.
 
-**Not here.** The vault's master and index keys cannot be replaced yet (security report F6). The Postgres
+**Not here.** The vault's index key has no command ("The vault's index key", below). The Postgres
 superuser's password is never replaced: it has no network login. The private authority
 (`~/gmshield-ci/ca/ca.key`) is replaced whole, with every leaf ("The private authority (part C)", next).
 

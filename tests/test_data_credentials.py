@@ -5,6 +5,7 @@ Run: python3 -m unittest tests.test_data_credentials -v
 import base64
 import fcntl
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -59,7 +60,9 @@ DOWN = {
 README = " ".join((Path(__file__).resolve().parent.parent / "README.md").read_text().split())
 # Every program the script starts. A test that wraps them sees each command line the script ever built.
 TOOLS = ["openssl", "sha256sum", "sed", "tail", "install", "chmod", "dirname", "mktemp", "mv", "cat", "cut", "grep",
-         "rm", "id", "flock", "sync"]
+         "rm", "id", "flock", "sync", "python3", "date"]
+MASTER, PREVIOUS, INDEX = "GMSHIELD_VAULT_MASTER_KEY", "GMSHIELD_VAULT_PREVIOUS_MASTER_KEY", "GMSHIELD_VAULT_INDEX_KEY"
+STARTED = "2026-12-07T10:00:00.123456789Z"
 
 
 def env_file(path: Path) -> dict:
@@ -70,14 +73,26 @@ class DataCredentialsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
-        # A stand-in for docker: `docker inspect gmshield-backend` prints the settings in backend-container.env,
-        # or fails as for a container that does not exist. The real docker is never asked.
+        # A stand-in for docker: `docker inspect gmshield-backend` prints the settings in backend-container.env (or,
+        # asked for its state, the line in backend-state, "true <STARTED>" by default), `docker logs --since <time>
+        # gmshield-backend` prints backend.log; both fail as for a container that does not exist when there is no
+        # backend-container.env. Every call's arguments go to docker.args. The real docker is never asked.
         self.bin = self.base / "bin"
         self.bin.mkdir()
         self.deployed = self.base / "backend-container.env"
+        self.state = self.base / "backend-state"
+        self.backend_log = self.base / "backend.log"
+        self.docker_args = self.base / "docker.args"
         stub = self.bin / "docker"
-        stub.write_text('#!/bin/sh\n[ "$1" = inspect ] && [ "$2" = gmshield-backend ] && [ -f "$DEPLOYED" ] '
-                        '&& cat "$DEPLOYED" && exit 0\nexit 1\n')
+        stub.write_text(
+            '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$DOCKER_ARGS"\n[ -f "$DEPLOYED" ] || exit 1\n'
+            'case "$1" in\n'
+            '  inspect) [ "$2" = gmshield-backend ] || exit 1\n'
+            f'    case "$*" in *State.Running*) cat "$STATE" 2>/dev/null || echo "true {STARTED}"; exit 0 ;; esac\n'
+            '    cat "$DEPLOYED"; exit 0 ;;\n'
+            '  logs) [ "$2" = --since ] && [ "$4" = gmshield-backend ] || exit 1\n'
+            '    cat "$BACKEND_LOG" 2>/dev/null; echo "docker says: on standard error" >&2; exit 0 ;;\n'
+            'esac\nexit 1\n')
         stub.chmod(0o755)
 
     def tearDown(self):
@@ -86,7 +101,9 @@ class DataCredentialsTest(unittest.TestCase):
     def run_script(self, *args, **extra):
         env = {**os.environ, "GMSHIELD_HOME": str(self.base / "gmshield-ci"),
                "GMSHIELD_STACK": str(self.base / "stack"), "LC_ALL": "C",
-               "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "DEPLOYED": str(self.deployed), **extra}
+               "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "DEPLOYED": str(self.deployed),
+               "STATE": str(self.state), "BACKEND_LOG": str(self.backend_log), "DOCKER_ARGS": str(self.docker_args),
+               **extra}
         return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=60)
 
     def ok(self):
@@ -96,7 +113,7 @@ class DataCredentialsTest(unittest.TestCase):
 
     def digests(self) -> dict:
         return {str(f.relative_to(self.base)): hashlib.sha256(f.read_bytes()).hexdigest()
-                for f in sorted(self.base.rglob("*")) if f.is_file()}
+                for f in sorted(self.base.rglob("*")) if f.is_file() and f != self.docker_args}   # docker's calls
 
     def addresses(self) -> dict:
         return {name: env_file(self.base / f"gmshield-ci/secrets/{name}.env")["GMSHIELD_BACKEND_URL"]
@@ -673,12 +690,232 @@ class DataCredentialsTest(unittest.TestCase):
                 self.assertIn(f"user worker on #{now} ", (self.base / ACL).read_text())
                 self.assertEqual(self.staged(), [])
 
+    # ---------- rotate and finish vault-master-key (security report F6 part B) ----------
+
+    def keys(self) -> dict:
+        return {k: v for k, v in env_file(self.base / BACKEND).items() if k in (MASTER, PREVIOUS, INDEX)}
+
+    def deploy(self, master=None, previous=None):
+        """The backend container as a redeploy creates it from backend.env (or with the keys given)."""
+        held = env_file(self.base / BACKEND)
+        held[MASTER] = master if master is not None else held[MASTER]
+        if previous is not None:
+            held[PREVIOUS] = previous
+        self.deployed.write_text("".join(f"{k}={v}\n" for k, v in held.items() if v))
+
+    def log_lines(self, *records):
+        """The backend's log: framework text, then one JSON line per record (as JsonLineLogFormatter writes it)."""
+        text = "  .   ____          _\nStarted GmshieldApplication\n"
+        for event, fields in records:
+            text += json.dumps({"timestamp": "2026-12-07T10:00:05Z", "level": "INFO", "traceId": "none",
+                                "unit": "vault.service", "event": event, **fields}) + "\n"
+        self.backend_log.write_text(text + "{not json\n")
+
+    def rewrapped(self, left=0, unreadable=0, previous=True, rewrapped=12):
+        return ("vault.master_rewrapped", {"rewrapped": rewrapped, "current": 3, "left": left, "unreadable": unreadable,
+                                           "gone": 0, "previousKey": previous, "write": True, "failedLinesOmitted": 0})
+
+    def test_rotate_vault_master_key_moves_the_old_key_to_previous_and_prints_the_next_steps(self):
+        self.ok()
+        log = self.wrap_tools()
+        b = self.base / BACKEND
+        for placeholder in (False, True):
+            with self.subTest(placeholder=placeholder):
+                if placeholder:                                       # an empty previous line is replaced in place
+                    b.write_text(re.sub(f"{PREVIOUS}=.*\n", "", b.read_text()) + f"{PREVIOUS}=\n# a comment\n")
+                before = b.read_text().splitlines()
+                old, known = self.keys(), self.secrets()
+                res = self.rotate("vault-master-key")
+                now = b.read_text().splitlines()
+                keys = self.keys()
+                self.assertEqual(len(base64.b64decode(keys[MASTER], validate=True)), 32)
+                self.assertNotIn(keys[MASTER], known)
+                self.assertEqual(keys[PREVIOUS], old[MASTER])
+                self.assertEqual(keys[INDEX], old[INDEX])
+                expected = [f"{MASTER}={keys[MASTER]}" if l.startswith(MASTER + "=")
+                            else f"{PREVIOUS}={old[MASTER]}" if l.startswith(PREVIOUS + "=") else l for l in before]
+                if not placeholder:
+                    expected.append(f"{PREVIOUS}={old[MASTER]}")      # added at the end; every other line as it was
+                self.assertEqual(now, expected)
+                self.assertEqual(b.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(self.staged(), [])
+                steps = [f"0. touch {self.base / 'gmshield-ci' / 'PAUSED'}", "password manager",
+                         f"(cd {REPO} && python3 -m gmshield_ci redeploy backend)",
+                         f"bash {REPO}/deploy/data-credentials.sh finish vault-master-key"]
+                at = [res.stdout.find(s) for s in steps]
+                self.assertTrue(all(i >= 0 for i in at) and at == sorted(at), res.stdout)
+                self.assertIn("before the next nightly backup", res.stdout)
+                shown = res.stdout + res.stderr + log.read_text()
+                for secret in known | self.secrets():
+                    self.assertNotIn(secret, shown)
+                # finish, so that the next round can rotate again
+                self.deploy()
+                self.log_lines(self.rewrapped())
+                self.assertEqual(self.run_script("finish", "vault-master-key").returncode, 0)
+                self.deployed.unlink()
+        for k in (MASTER, INDEX):                                     # a plain rerun keeps both keys
+            self.assertIn(f"{k}: already done", self.ok().stdout)
+
+    def test_rotate_vault_master_key_twice_is_refused_and_names_finish(self):
+        self.ok()
+        self.rotate("vault-master-key")
+        before = self.digests()
+        res = self.run_script("rotate", "vault-master-key")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("a rotation is unfinished", res.stderr)
+        self.assertIn(f"bash {SCRIPT} finish vault-master-key; nothing was changed", res.stderr)
+        self.assertEqual(self.digests(), before)
+        self.assertEqual(self.staged(), [])
+
+    def test_rotate_vault_master_key_without_a_master_key_is_refused_and_names_the_plain_run(self):
+        res = self.run_script("rotate", "vault-master-key")
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse((self.base / "gmshield-ci").exists())
+        self.ok()
+        b = self.base / BACKEND
+        for text in (re.sub(f"{MASTER}=.*\n", "", b.read_text()), re.sub(f"{MASTER}=.*\n", f"{MASTER}=\n", b.read_text())):
+            with self.subTest(text=text.count(MASTER)):
+                b.write_text(text)
+                before = self.digests()
+                res = self.run_script("rotate", "vault-master-key")
+                self.assertEqual(res.returncode, 1)
+                self.assertIn(f"{MASTER} is missing in {b}: run {SCRIPT} without arguments first; nothing was changed",
+                              res.stderr)
+                self.assertEqual(self.digests(), before)
+        b.unlink()
+        self.assertIn(f"there is no {b}", self.run_script("rotate", "vault-master-key").stderr)
+
+    def test_finish_vault_master_key_removes_the_previous_key_once_the_backend_left_nothing_under_it(self):
+        self.ok()
+        old = self.keys()[MASTER]
+        self.rotate("vault-master-key")
+        rotated = (self.base / BACKEND).read_text()
+        known = self.secrets() | {old}
+        self.deploy()
+        self.log_lines(("vault.master_rewrapped", {"rewrapped": 0, "left": 5, "unreadable": 0, "previousKey": True}),
+                       self.rewrapped())                              # an earlier start of this container: the last counts
+        log = self.wrap_tools()
+        res = self.run_script("finish", "vault-master-key")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.base / BACKEND).read_text(),
+                         "".join(l for l in rotated.splitlines(keepends=True) if not l.startswith(PREVIOUS + "=")))
+        self.assertNotIn(PREVIOUS, (self.base / BACKEND).read_text())
+        self.assertEqual((self.base / BACKEND).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.staged(), [])
+        self.assertIn(f"logs --since {STARTED} gmshield-backend", self.docker_args.read_text())
+        steps = [f"(cd {REPO} && python3 -m gmshield_ci redeploy backend)", '"previousKey":false',
+                 f"rm {self.base / 'gmshield-ci' / 'PAUSED'}", "30 days"]
+        at = [res.stdout.find(s) for s in steps]
+        self.assertTrue(all(i >= 0 for i in at) and at == sorted(at), res.stdout)
+        shown = res.stdout + res.stderr + log.read_text() + self.docker_args.read_text()
+        for secret in known:
+            self.assertNotIn(secret, shown)
+        # Run again: nothing left to finish
+        before = self.digests()
+        res = self.run_script("finish", "vault-master-key")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("already done", res.stdout)
+        self.assertEqual({k: v for k, v in self.digests().items() if k != "argv.log"},
+                         {k: v for k, v in before.items() if k != "argv.log"})
+
+    def test_finish_vault_master_key_too_early_changes_nothing_and_names_the_condition(self):
+        self.ok()
+        old = self.keys()[MASTER]
+        self.rotate("vault-master-key")
+        new = self.keys()[MASTER]
+        ready = self.rewrapped()
+        cases = {
+            "not deployed": (lambda: self.deployed.unlink(missing_ok=True), [ready], "is not deployed"),
+            "stopped": (lambda: (self.deploy(), self.state.write_text(f"false {STARTED}\n")), [ready], "is not running"),
+            "not redeployed": (lambda: self.deploy(master=old), [ready],
+                               f"does not hold the {MASTER} of {self.base / BACKEND}"),
+            "no previous held": (lambda: self.deployed.write_text(f"{MASTER}={new}\n"), [ready],
+                                 f"does not hold the {PREVIOUS}"),
+            "another previous": (lambda: self.deploy(previous=base64.b64encode(bytes(32)).decode()), [ready],
+                                 f"does not hold the {PREVIOUS}"),
+            "no line yet": (self.deploy, [], "no vault.master_rewrapped line since it started"),
+            "failed": (self.deploy, [("vault.master_rewrap_failed", {"errorType": "x.Boom"})],
+                       "vault.master_rewrap_failed"),
+            "left": (self.deploy, [self.rewrapped(left=4)], "left=4"),
+            "unreadable": (self.deploy, [self.rewrapped(unreadable=2),
+                                         ("vault.master_key_mismatch", {"unreadable": 2, "previousKey": True})],
+                           "vault.master_key_mismatch"),
+            "unreadable alone": (self.deploy, [self.rewrapped(unreadable=2)], "unreadable=2"),
+            "mismatch earlier": (self.deploy, [("vault.master_key_mismatch", {"unreadable": 1, "previousKey": True}),
+                                               ready], "vault.master_key_mismatch"),
+            "started without": (self.deploy, [self.rewrapped(previous=False)], "previousKey=false"),
+            "counts not numbers": (self.deploy, [("vault.master_rewrapped", {"left": "0", "unreadable": 0,
+                                                                             "previousKey": True})], "left=-1"),
+        }
+        for name, (arrange, records, said) in cases.items():
+            with self.subTest(name):
+                self.state.unlink(missing_ok=True)
+                arrange()
+                self.log_lines(*records)
+                before = self.digests()
+                res = self.run_script("finish", "vault-master-key")
+                self.assertEqual(res.returncode, 1, res.stdout)
+                self.assertIn(said, res.stderr)
+                self.assertIn("nothing was changed", res.stderr)
+                self.assertNotIn("NEXT", res.stdout)
+                self.assertEqual(self.digests(), before)
+                self.assertEqual(self.keys()[PREVIOUS], old)
+                for secret in (old, new):
+                    self.assertNotIn(secret, res.stdout + res.stderr)
+        # a text line that only mentions the event is not one
+        self.deploy()
+        self.backend_log.write_text('WARN vault.master_key_mismatch {"event": "vault.master_key_mismatch"}\n'
+                                    + json.dumps({"event": self.rewrapped()[0], **self.rewrapped()[1]}) + "\n")
+        self.assertEqual(self.run_script("finish", "vault-master-key").returncode, 0)
+
+    def test_finish_with_nothing_to_finish_says_already_done(self):
+        self.ok()
+        self.docker_args.unlink(missing_ok=True)                       # the plain run asked whether it serves HTTPS
+        b = self.base / BACKEND
+        for text in (b.read_text(), b.read_text() + f"{PREVIOUS}=\n"):
+            with self.subTest(text.count(PREVIOUS)):
+                b.write_text(text)
+                before = self.digests()
+                res = self.run_script("finish", "vault-master-key")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(f"{PREVIOUS}: already done", res.stdout)
+                self.assertEqual(self.digests(), before)
+        self.assertFalse(self.docker_args.exists())                   # the backend is not even asked
+
+    def test_finish_an_unknown_name_before_the_first_run_or_under_the_lock_changes_nothing(self):
+        for args in (["finish", "db-password"], ["finish"], ["finish", "vault-master-key", "x"]):
+            with self.subTest(args):
+                res = self.run_script(*args)
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("finish names: vault-master-key", res.stderr)
+        res = self.run_script("finish", "vault-master-key")
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse((self.base / "gmshield-ci").exists())
+        self.ok()
+        self.rotate("vault-master-key")
+        self.deploy()
+        self.log_lines(self.rewrapped())
+        before = self.digests()
+        fd = os.open(self.base / "gmshield-ci" / "secrets", os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        for args in (["finish", "vault-master-key"], ["rotate", "vault-master-key"]):
+            res = self.run_script(*args)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("another run of this script is in progress", res.stderr)
+        self.assertEqual(self.digests(), before)
+
+    def test_the_vault_master_key_steps_name_the_readme_section(self):
+        self.assertIn("### The vault's master key (F6 part B)", (REPO / "README.md").read_text())
+        self.assertIn("### The vault's index key", (REPO / "README.md").read_text())
+
     # ---------- set <NAME> (security report F5 part B) ----------
 
     def set_value(self, name, typed: str, **extra):
         env = {**os.environ, "GMSHIELD_HOME": str(self.base / "gmshield-ci"),
                "GMSHIELD_STACK": str(self.base / "stack"), "LC_ALL": "C",
-               "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "DEPLOYED": str(self.deployed), **extra}
+               "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "DEPLOYED": str(self.deployed),
+               "DOCKER_ARGS": str(self.docker_args), **extra}
         return subprocess.run(["bash", str(SCRIPT), "set", name], input=typed, capture_output=True, text=True,
                               env=env, timeout=60)
 

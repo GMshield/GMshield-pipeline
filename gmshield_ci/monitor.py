@@ -148,6 +148,8 @@ SECURITY_AT_ONCE = (                       # facts, not states: one is a finding
     ("vault.seal_failed", None),
     ("vault.integrity_failed", None),
     ("vault.data_key_failed", None),
+    ("vault.master_key_mismatch", None),   # F6: data keys open under no master key held (previous removed too early)
+    ("vault.master_rewrap_failed", None),  # F6: the start's re-wrap under the new master key stopped
     ("session.ended", "token_reused"),
     ("audit.append_failed", None))
 SECURITY_LIMITS = (                        # a finding from this many in the window, by the two-run rule

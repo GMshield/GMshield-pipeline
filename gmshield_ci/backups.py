@@ -75,6 +75,9 @@ REQUIRED = (PASSWORD, ALERT_TO)
 # its local backup, writes `backup.offsite_skipped` and sends no alert.
 OFFSITE = (OFFSITE_REPOSITORY, OFFSITE_KEY_ID, OFFSITE_SECRET)
 VAULT_KEYS = ("GMSHIELD_VAULT_MASTER_KEY", "GMSHIELD_VAULT_INDEX_KEY")
+# Set only while the master key is being replaced (security report F6 part B, deploy/data-credentials.sh rotate
+# vault-master-key): a data key still wrapped under the old key opens under it. Passed to the restore test when set.
+VAULT_PREVIOUS_KEY = "GMSHIELD_VAULT_PREVIOUS_MASTER_KEY"
 
 REPO_VOLUME = "gmshield-backup-repo"
 CACHE_VOLUME = "gmshield-backup-cache"
@@ -714,6 +717,8 @@ def _restore_and_check(ctx: Context, restic: Restic, test: str, newest: dict) ->
                   "GMSHIELD_FRONTEND_CREDENTIAL": secrets.token_hex(32),
                   "GMSHIELD_WORKER_CREDENTIAL": secrets.token_hex(32),
                   "GMSHIELD_GOOGLE_CLIENT_SECRET": secrets.token_hex(16)}
+    if backend_env.get(VAULT_PREVIOUS_KEY):        # during a master key rotation: older data keys open under it
+        secret_env[VAULT_PREVIOUS_KEY] = backend_env[VAULT_PREVIOUS_KEY]
     plain_env = {"GMSHIELD_DB_URL": "jdbc:postgresql://postgres:5432/gmshield", "GMSHIELD_DB_USER": "gmshield_backend",
                  "GMSHIELD_REDIS_HOST": "redis", "GMSHIELD_REDIS_USERNAME": "default", "GMSHIELD_REDIS_TLS": "false",
                  "GMSHIELD_GOOGLE_CLIENT_ID": "restore-check.invalid",
