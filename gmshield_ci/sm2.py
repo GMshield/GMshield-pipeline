@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from .config import RUNNER_DIR, load_settings
+from .config import RUNNER_DIR, SECRETS_TARGET, load_settings
 from .dockerops import capture
 
 QUESTIONS = RUNNER_DIR / "quality" / "sm2" / "questions.json"
@@ -182,8 +182,39 @@ def _inspect(container: str, fmt: str) -> tuple[int, str]:
         return 127, ""
 
 
+def secrets_source(container: str) -> str | None:
+    """The host folder mounted at SECRETS_TARGET in the container (security report F17 part B), or None."""
+    rc, out = _inspect(container, "{{json .Mounts}}")
+    try:
+        mounts = json.loads(out) if rc == 0 and out else []
+    except json.JSONDecodeError:
+        return None
+    return next((m.get("Source") for m in mounts or [] if isinstance(m, dict)
+                 and m.get("Destination") == SECRETS_TARGET and m.get("Source")), None)
+
+
+def held_secret(container: str, name: str) -> str:
+    """The value of `name` the container was created with: its file in the container's mounted secrets folder when
+    that is there (F17 part B: one trailing line end removed, as the apps read it), else its environment (a name not
+    on the service's list, or a container created before part B). "" when it has none. Never logged."""
+    source = secrets_source(container)
+    if source:
+        try:
+            raw = (Path(source) / name).read_bytes()
+        except FileNotFoundError:
+            raw = None
+        except OSError:
+            return ""
+        if raw is not None:
+            text = raw.decode("utf-8", errors="replace")
+            return text[:-2] if text.endswith("\r\n") else text[:-1] if text.endswith("\n") else text
+    rc, env = _inspect(container, "{{range .Config.Env}}{{println .}}{{end}}")
+    return next((line.split("=", 1)[1] for line in env.splitlines() if line.startswith(name + "=")), "") \
+        if rc == 0 else ""
+
+
 def resolve_target(backend_container: str, network: str) -> Target:
-    """The backend's address on `network` and the frontend's service credential, both from `docker inspect`."""
+    """The backend's address on `network` (`docker inspect`) and the frontend's service credential (held_secret)."""
     rc, out = _inspect(backend_container, "{{json .NetworkSettings.Networks}}")
     if rc != 0 or not out:
         raise Refused(f"container {backend_container} not found")
@@ -193,9 +224,7 @@ def resolve_target(backend_container: str, network: str) -> Target:
         ip = None
     if not ip:
         raise Refused(f"container {backend_container} has no address on network {network}")
-    rc, env = _inspect(backend_container, "{{range .Config.Env}}{{println .}}{{end}}")
-    cred = next((line.split("=", 1)[1] for line in env.splitlines()
-                 if line.startswith("GMSHIELD_FRONTEND_CREDENTIAL=")), "") if rc == 0 else ""
+    cred = held_secret(backend_container, "GMSHIELD_FRONTEND_CREDENTIAL")
     if not cred:
         raise Refused(f"container {backend_container} has no GMSHIELD_FRONTEND_CREDENTIAL")
     return Target(f"{SCHEME}://{ip}:{BACKEND_PORT}", cred, backend_container, network)
