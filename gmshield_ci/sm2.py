@@ -26,12 +26,15 @@ the runner rewrites (mode 600) after each renewal.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import http.client
 import json
 import math
 import os
 import re
+import socket
+import ssl
 import threading
 import time
 import unicodedata
@@ -49,10 +52,11 @@ QUESTIONS = RUNNER_DIR / "quality" / "sm2" / "questions.json"
 SERVICES = ("backend", "frontend", "worker")
 LANGUAGES = ("en", "pt-BR")
 MAX_PHRASE_WORDS = 15
-BACKEND_PORT = 8080
-# The backend serves plain HTTP on the internal app network only (no host port, README "Pipeline contract");
-# the runner reaches it there by the container's address, as the frontend does.
-SCHEME = "http"
+BACKEND_PORT = 8443
+# The backend serves HTTPS only on the internal app network (L9 part B; no host port, README "Pipeline contract").
+# The runner connects to the container's address there and verifies the leaf, which names the container, against
+# the private authority's certificate (certs/backend/ca.crt), as the frontend does: the URL holds the name.
+SCHEME = "https"
 EXIT_PASS, EXIT_FAIL, EXIT_STOPPED = 0, 1, 2
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 _HYPHEN_BREAK = re.compile(r"(?<=\w)-[ \t]*\n\s*(?=\w)")
@@ -168,10 +172,15 @@ def check_questions(qs: object, exact: bool = True) -> list[str]:
 
 @dataclass
 class Target:
-    base: str                     # scheme://address:port, no trailing slash
+    base: str                     # scheme://host:port, no trailing slash
     credential: str = field(repr=False)
     backend_container: str = "gmshield-backend"
     network: str = "gmshield-app"
+    # resolve_target's: the base's host reached at the container's address, verified against the authority
+    opener: urllib.request.OpenerDirector | None = field(default=None, repr=False, compare=False)
+
+    def open(self, req: urllib.request.Request, timeout: float):
+        return (self.opener or _OPENER).open(req, timeout=timeout)
 
 
 def _inspect(container: str, fmt: str) -> tuple[int, str]:
@@ -213,8 +222,10 @@ def held_secret(container: str, name: str) -> str:
         if rc == 0 else ""
 
 
-def resolve_target(backend_container: str, network: str) -> Target:
-    """The backend's address on `network` (`docker inspect`) and the frontend's service credential (held_secret)."""
+def resolve_target(backend_container: str, network: str, ca: Path | None = None) -> Target:
+    """The backend's address on `network` (`docker inspect`), the frontend's service credential (held_secret), and
+    an opener that reaches https://<backend_container>:8443 at that address, verified against `ca` (default
+    certs/backend/ca.crt)."""
     rc, out = _inspect(backend_container, "{{json .NetworkSettings.Networks}}")
     if rc != 0 or not out:
         raise Refused(f"container {backend_container} not found")
@@ -227,7 +238,47 @@ def resolve_target(backend_container: str, network: str) -> Target:
     cred = held_secret(backend_container, "GMSHIELD_FRONTEND_CREDENTIAL")
     if not cred:
         raise Refused(f"container {backend_container} has no GMSHIELD_FRONTEND_CREDENTIAL")
-    return Target(f"{SCHEME}://{ip}:{BACKEND_PORT}", cred, backend_container, network)
+    ca = ca or load_settings().certs_dir / "backend" / "ca.crt"
+    try:
+        context = tls_context(ca)
+    except (OSError, ssl.SSLError) as e:
+        raise Refused(f"cannot read the authority's certificate {ca} ({type(e).__name__})") from None
+    return Target(f"{SCHEME}://{backend_container}:{BACKEND_PORT}", cred, backend_container, network,
+                  pinned_opener(ip, context))
+
+
+def tls_context(ca: Path) -> ssl.SSLContext:
+    """Verified TLS 1.3 against the private authority only: the chain and the host name."""
+    context = ssl.create_default_context(cafile=str(ca))
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    return context
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """An HTTPS connection to a fixed address that verifies the URL's host name (curl --resolve)."""
+
+    def __init__(self, host, *, address: str, context: ssl.SSLContext, **kwargs):
+        kwargs.pop("check_hostname", None)
+        super().__init__(host, context=context, **kwargs)
+        self._address = address
+        self._tls = context
+
+    def connect(self):
+        sock = socket.create_connection((self._address, self.port), self.timeout, self.source_address)
+        try:
+            self.sock = self._tls.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, address: str, context: ssl.SSLContext):
+        super().__init__(context=context)
+        self._connection = functools.partial(_PinnedHTTPSConnection, address=address, context=context)
+
+    def https_open(self, req):
+        return self.do_open(self._connection, req)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -236,6 +287,15 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def pinned_opener(address: str, context: ssl.SSLContext) -> urllib.request.OpenerDirector:
+    """No redirects, no proxy, HTTPS only: every https URL goes to `address`, verified by `context`."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.UnknownHandler(), urllib.request.HTTPDefaultErrorHandler(),
+                    urllib.request.HTTPErrorProcessor(), _NoRedirect(), _PinnedHTTPSHandler(address, context)):
+        opener.add_handler(handler)
+    return opener
 
 
 @dataclass
@@ -293,7 +353,7 @@ class Api:
     def open(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None,
              timeout: float = 30.0):
         req = urllib.request.Request(self.t.base + path, data=body, method=method, headers=self.headers(headers))
-        return _OPENER.open(req, timeout=timeout)
+        return self.t.open(req, timeout)
 
     def call(self, method: str, path: str, payload: dict | None = None, *, body: bytes | None = None,
              headers: dict | None = None, timeout: float = 30.0) -> Reply:

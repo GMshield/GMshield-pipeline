@@ -123,29 +123,24 @@ class DataCredentialsTest(unittest.TestCase):
         return {name: env_file(self.base / f"gmshield-ci/secrets/{name}.env")["GMSHIELD_BACKEND_URL"]
                 for name in ("frontend", "worker")}
 
-    def serve_https(self, port="8443"):
-        self.deployed.write_text(f"GMSHIELD_PUBLIC_URL=https://app.example\nGMSHIELD_VAULT_MASTER_KEY=deployed-secret\n"
-                                 f"GMSHIELD_HTTPS_PORT={port}\n")
-
-    def test_the_backend_address_is_http_until_the_deployed_backend_serves_https(self):
+    def test_the_backend_address_is_https_only(self):
         res = self.ok()                                                     # no backend container at all
-        self.assertEqual(self.addresses(), {"frontend": HTTP, "worker": HTTP})
-        self.assertIn("GMSHIELD_BACKEND_URL: written (HTTP: the deployed backend does not serve HTTPS yet)", res.stdout)
-        self.deployed.write_text("GMSHIELD_PUBLIC_URL=http://localhost:3000\n")   # a backend without the port
+        self.assertEqual(self.addresses(), {"frontend": HTTPS, "worker": HTTPS})
+        self.assertEqual(res.stdout.count("GMSHIELD_BACKEND_URL: written (HTTPS)"), 2)
+        self.deployed.write_text("GMSHIELD_PUBLIC_URL=http://localhost:3000\n")   # whatever the backend declares
         before = self.digests()
-        self.ok()
+        res = self.ok()
         self.assertEqual({k: v for k, v in self.digests().items() if k != "backend-container.env"},
                          {k: v for k, v in before.items() if k != "backend-container.env"})
-        self.serve_https("8444")                                            # another port is not the address written
-        self.ok()
-        self.assertEqual(self.addresses(), {"frontend": HTTP, "worker": HTTP})
+        self.assertEqual(res.stdout.count("GMSHIELD_BACKEND_URL: already done (HTTPS)"), 2)
+        self.assertNotIn(HTTP, (self.base / FRONTEND).read_text() + (self.base / WORKER).read_text())
 
-    def test_a_rerun_moves_both_addresses_to_https_once_the_deployed_backend_serves_it(self):
+    def test_a_rerun_moves_the_old_http_address_to_https(self):
         self.ok()
-        frontend = self.base / "gmshield-ci/secrets/frontend.env"
-        worker = self.base / "gmshield-ci/secrets/worker.env"
+        frontend, worker = self.base / FRONTEND, self.base / WORKER
+        for f in (frontend, worker):                                        # the address before L9
+            f.write_text(f.read_text().replace(HTTPS, HTTP))
         kept = {f: {k: v for k, v in env_file(f).items() if k != "GMSHIELD_BACKEND_URL"} for f in (frontend, worker)}
-        self.serve_https()
         res = self.ok()
         self.assertEqual(self.addresses(), {"frontend": HTTPS, "worker": HTTPS})
         self.assertEqual(res.stdout.count("GMSHIELD_BACKEND_URL: moved to HTTPS"), 2)
@@ -154,34 +149,25 @@ class DataCredentialsTest(unittest.TestCase):
             self.assertEqual(f.read_text().count("GMSHIELD_BACKEND_URL="), 1)
             self.assertEqual(f.stat().st_mode & 0o777, 0o600)
             self.assertEqual([x.name for x in f.parent.iterdir() if x.name.startswith(f.name + ".")], [])
-        self.assertNotIn("deployed-secret", res.stdout + res.stderr)        # the container's settings are never printed
         before = self.digests()
         res = self.ok()
         self.assertEqual(self.digests(), before)
         self.assertEqual(res.stdout.count("GMSHIELD_BACKEND_URL: already done (HTTPS)"), 2)
 
-    def test_a_new_server_whose_backend_serves_https_writes_https_at_once(self):
-        self.serve_https()
-        self.ok()
-        self.assertEqual(self.addresses(), {"frontend": HTTPS, "worker": HTTPS})
-
     def test_an_address_edited_by_hand_is_kept(self):
         self.ok()
-        worker = self.base / "gmshield-ci/secrets/worker.env"
-        worker.write_text(worker.read_text().replace(HTTP, "http://gm27-backend:8080"))
-        self.serve_https()
-        res = self.ok()
-        self.assertEqual(self.addresses(), {"frontend": HTTPS, "worker": "http://gm27-backend:8080"})
-        self.assertIn("GMSHIELD_BACKEND_URL: kept (edited by hand)", res.stdout)
-
-    def test_an_https_address_is_kept_and_named_when_the_deployed_backend_stopped_serving_it(self):
-        self.serve_https()
-        self.ok()
-        self.deployed.unlink()                                              # the backend rolled back, or is gone
+        worker = self.base / WORKER
+        worker.write_text(worker.read_text().replace(HTTPS, "https://gm27-backend:8443"))
         before = self.digests()
         res = self.ok()
         self.assertEqual(self.digests(), before)
-        self.assertEqual(res.stdout.count("kept (HTTPS), but the deployed backend does not serve HTTPS"), 2)
+        self.assertEqual(self.addresses(), {"frontend": HTTPS, "worker": "https://gm27-backend:8443"})
+        self.assertIn("GMSHIELD_BACKEND_URL: kept (edited by hand)\n", res.stdout)
+        worker.write_text(worker.read_text().replace("https://gm27-backend:8443", "http://gm27-backend:8080"))
+        res = self.ok()
+        self.assertEqual(self.addresses()["worker"], "http://gm27-backend:8080")
+        self.assertIn("GMSHIELD_BACKEND_URL: kept (edited by hand), but it is plain HTTP: the backend serves HTTPS "
+                      "only since L9 part B", res.stdout)
 
     def test_every_secret_is_random_32_bytes_mode_600_and_never_printed(self):
         res = self.ok()
@@ -286,8 +272,7 @@ class DataCredentialsTest(unittest.TestCase):
         self.assertEqual(b["GMSHIELD_DB_USER"], "gmshield_backend")
         self.assertEqual(b["GMSHIELD_REDIS_USERNAME"], "backend")
         self.assertEqual(env_file(self.base / "gmshield-ci/secrets/worker.env")["GMSHIELD_REDIS_USERNAME"], "worker")
-        self.assertEqual(env_file(self.base / "gmshield-ci/secrets/frontend.env")["GMSHIELD_BACKEND_URL"],
-                         "http://gmshield-backend:8080")
+        self.assertEqual(env_file(self.base / "gmshield-ci/secrets/frontend.env")["GMSHIELD_BACKEND_URL"], HTTPS)
 
     def test_redis_accounts_hold_hashes_and_least_privilege(self):
         self.ok()
@@ -959,7 +944,7 @@ class DataCredentialsTest(unittest.TestCase):
 
     def test_finish_with_nothing_to_finish_says_already_done(self):
         self.ok()
-        self.docker_args.unlink(missing_ok=True)                       # the plain run asked whether it serves HTTPS
+        self.docker_args.unlink(missing_ok=True)
         b = self.base / BACKEND
         for text in (b.read_text(), b.read_text() + f"{PREVIOUS}=\n"):
             with self.subTest(text.count(PREVIOUS)):

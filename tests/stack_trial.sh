@@ -5,8 +5,8 @@
 # of infra/compose.yaml (project gmshield-trial, containers trial-*, networks gmtrial-* on 172.29.0.0/16,
 # no external volume, registry on 127.0.0.1:15999) with deploy/stack.sh, runs tests/stack_check.sh
 # against it, and with a backend image also starts that image the way the pipeline deploys it and waits
-# for its health. It then runs tests/qdrant_owner_trial.sh (a volume of its own). Everything it created is
-# removed at the end, including the trial's own volumes.
+# for its health over HTTPS (L9 part B: and nothing on 8080). It then runs tests/qdrant_owner_trial.sh (a
+# volume of its own). Everything it created is removed at the end, including the trial's own volumes.
 # Security report F5: it then replaces every credential of deploy/data-credentials.sh, as the README's "Replacing
 # secrets" does on the server (two alone, each with its own `stack.sh up`, then all of them at once), and shows
 # each old value refused and each new one accepted. Three stand-ins take
@@ -54,24 +54,26 @@ done
 S=$GMSHIELD_HOME/secrets
 ZAP=$(sed -n 's/^zap *= *"\(.*\)".*/\1/p' "$REPO/tools.toml")
 REDIS=$(sed -n 's/^ *image: *\(redis:.*@sha256:[0-9a-f]*\).*/\1/p' "$T/infra/compose.yaml" | head -n 1)
-export STACK_CHECK_BACKEND=http://trial-gmshield-backend:8080
 value() { sed -n "s/^$2=//p" "$1" | tail -n 1; }
 row() { if [ "$1" = 0 ]; then echo "PASS  $2"; else echo "FAIL  $2"; rc=1; fi; }
 # Stand-ins for the three apps (security report F5, below). Created again, each takes its env file as it is now,
 # as an app's container does at a redeploy. The backend's answers for the two service credentials of its own env
-# file (tests/fixtures/stack/credential_stand_in.py); the other two only hold their env file.
+# file (tests/fixtures/stack/credential_stand_in.py); the other two only hold their env file. The backend's stand-in
+# is gmshield-backend on the trial's own networks (an alias: the name its leaf and the env files' address hold) and
+# serves HTTPS only, on 8443, with the trial's leaf, as production's backend does since L9 part B.
 holder() {   # holder <app>: create that app's stand-in again
   local name=trial-gmshield-$1
   docker rm -f "$name" >/dev/null 2>&1 || true
   case $1 in
     backend)
-      docker create --name "$name" --label gmshield.scratch=1 --network gmtrial-app --env-file "$S/backend.env" \
-        --cap-drop ALL --no-healthcheck -v "$HERE/fixtures/stack/credential_stand_in.py:/stand_in.py:ro" \
-        --entrypoint python3 "$ZAP" /stand_in.py >/dev/null
-      docker network connect gmtrial-work "$name"
+      docker create --name "$name" --label gmshield.scratch=1 --network gmtrial-app --network-alias gmshield-backend \
+        --env-file "$S/backend.env" --cap-drop ALL --no-healthcheck \
+        -v "$HERE/fixtures/stack/credential_stand_in.py:/stand_in.py:ro" \
+        -v "$GMSHIELD_HOME/certs/backend:/run/gmshield/certs:ro" --entrypoint python3 "$ZAP" /stand_in.py >/dev/null
+      docker network connect --alias gmshield-backend gmtrial-work "$name"
       docker start "$name" >/dev/null
       for _ in $(seq 1 20); do      # until it listens
-        docker exec "$name" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080' 2>/dev/null && break
+        docker exec "$name" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8443' 2>/dev/null && break
         sleep 0.5
       done
       ;;
@@ -208,18 +210,27 @@ set -e
 
 if [ -n "$BACKEND_IMAGE" ]; then
   echo; echo "== The backend image $BACKEND_IMAGE, deployed as the pipeline does"
-  docker create --name trial-backend --network gmtrial-app --env-file "$GMSHIELD_HOME/secrets/backend.env" \
+  # GMSHIELD_HTTPS_PORT comes from the backend's contract in production; without it the backend refuses to start
+  # (L9 part B). The alias is the name of its leaf, on the trial's network only.
+  docker create --name trial-backend --network gmtrial-app --network-alias gmshield-backend \
+    --env-file "$GMSHIELD_HOME/secrets/backend.env" -e GMSHIELD_HTTPS_PORT=8443 \
     --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp \
     -v "$GMSHIELD_HOME/certs/backend:/run/gmshield/certs:ro" "$BACKEND_IMAGE" >/dev/null
   for n in gmtrial-data gmtrial-work gmtrial-outbound; do docker network connect "$n" trial-backend; done
   docker start trial-backend >/dev/null
   zap=$(sed -n 's/^zap *= *"\(.*\)".*/\1/p' "$REPO/tools.toml")
-  if docker run --rm --network gmtrial-app --entrypoint sh "$zap" -c \
-       'for i in $(seq 1 60); do curl -fsS -m 5 http://trial-backend:8080/actuator/health && exit 0; sleep 3; done; exit 1'; then
+  if [ ! -f "$GMSHIELD_HOME/certs/frontend/ca.crt" ]; then
+    echo "FAIL  the backend's health: $GMSHIELD_HOME/certs/frontend/ca.crt missing"; rc=1
+  elif docker run --rm --network gmtrial-app -v "$GMSHIELD_HOME/certs/frontend/ca.crt:/ca.crt:ro" --entrypoint sh "$zap" -c \
+       'for i in $(seq 1 60); do curl -fsS -m 5 --cacert /ca.crt https://gmshield-backend:8443/actuator/health && exit 0; sleep 3; done; exit 1'; then
     echo; echo "PASS  the backend is healthy: Postgres (verify-full) and Redis (TLS, account backend)"
   else
     echo "FAIL  the backend is not healthy; its log:"; docker logs --tail 40 trial-backend 2>&1; rc=1
   fi
   [ -z "$(docker port trial-backend)" ] && echo "PASS  the backend publishes no host port" || { echo "FAIL  host port"; rc=1; }
+  # L9 part B: outside test mode nothing listens on 8080 (curl exit 7: the connection is refused).
+  r=0; docker run --rm --network gmtrial-app --entrypoint curl "$zap" -sS -o /dev/null -m 8 \
+         http://gmshield-backend:8080/actuator/health >/dev/null 2>&1 || r=$?
+  [ "$r" = 7 ] && echo "PASS  the backend serves nothing on 8080" || { echo "FAIL  8080 (curl exit $r)"; rc=1; }
 fi
 exit "$rc"

@@ -22,11 +22,10 @@
 #                                      /internal/v1 call)
 #   ~/gmshield-ci/secrets/frontend.env the backend's address on gmshield-app, and the same service credential
 #                                      as backend.env (Story 1.10: Authorization: Bearer on every /api/v1 call)
-# The backend's address in worker.env and frontend.env (L9 part A) follows what the deployed backend serves:
-# https://gmshield-backend:8443, verified against the private authority, once the gmshield-backend container
-# declares GMSHIELD_HTTPS_PORT=8443; until then http://gmshield-backend:8080. A rerun after that backend's release
-# moves the old address to HTTPS; the frontend and the worker take it when their container is created again (their
-# next release). An address edited by hand is kept.
+# The backend's address in worker.env and frontend.env is https://gmshield-backend:8443, verified against the private
+# authority (L9 part B: the production backend serves HTTPS only). A rerun moves the old default
+# http://gmshield-backend:8080 to it; the frontend and the worker take it when their container is created again
+# (their next release). An address edited by hand is kept.
 #   ~/stack/redis-users.acl            Redis accounts with SHA-256 hashes of the passwords above
 # Every secret is 32 random bytes (64 hex characters; the two vault keys in Base64, as the backend reads
 # them), written once with mode 600, never printed. A value already present is kept, even if it differs
@@ -84,9 +83,8 @@ SECRETS=$CI_HOME/secrets
 STACK_ENV=$STACK/.env
 ACL=$STACK/redis-users.acl
 CA=/run/gmshield/certs/ca.crt
-BACKEND_HTTP=http://gmshield-backend:8080
-BACKEND_HTTPS_PORT=8443
-BACKEND_HTTPS=https://gmshield-backend:$BACKEND_HTTPS_PORT
+BACKEND_OLD=http://gmshield-backend:8080      # the address before L9: moved, never written
+BACKEND_HTTPS=https://gmshield-backend:8443
 BACKEND_CONTAINER=gmshield-backend
 STREAMS=(gmshield:work:interactive gmshield:work:ingestion)
 RUNNER=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -194,23 +192,16 @@ copied() {   # copied <from file> <from key> <to file> <to key> <its rotation>: 
   elif [ "$dst" = "$src" ]; then echo "    $4: already done"
   else die "$4 in $3 differs from $2 in $1; remove the wrong one and rerun, or, after an interrupted rotation, run it again: bash $0 rotate $5"; fi
 }
-# Whether the deployed backend serves HTTPS: its container was created with the port. The container's settings are
-# only searched, never printed.
-backend_serves_https() {
-  command -v docker >/dev/null || return 1
-  docker inspect "$BACKEND_CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
-    grep -qx "GMSHIELD_HTTPS_PORT=$BACKEND_HTTPS_PORT"
-}
-backend_address() {   # backend_address <file>: GMSHIELD_BACKEND_URL as the deployed backend serves it
+backend_address() {   # backend_address <file>: GMSHIELD_BACKEND_URL, HTTPS only (L9 part B)
   local f=$1 key=GMSHIELD_BACKEND_URL cur tmp; cur=$(value "$1" "$key")
-  if [ -z "$cur" ]; then put "$f" "$key" "$BACKEND_URL"; echo "    $key: written ($BACKEND_SCHEME)"
-  elif [ "$cur" = "$BACKEND_URL" ]; then echo "    $key: already done ($BACKEND_SCHEME)"
-  elif [ "$cur" = "$BACKEND_HTTP" ]; then
+  if [ -z "$cur" ]; then put "$f" "$key" "$BACKEND_HTTPS"; echo "    $key: written (HTTPS)"
+  elif [ "$cur" = "$BACKEND_HTTPS" ]; then echo "    $key: already done (HTTPS)"
+  elif [ "$cur" = "$BACKEND_OLD" ]; then
     tmp=$(mktemp "$f.XXXXXX"); chmod 600 "$tmp"
-    sed "s|^$key=.*|$key=$BACKEND_URL|" "$f" > "$tmp"; mv "$tmp" "$f"
+    sed "s|^$key=.*|$key=$BACKEND_HTTPS|" "$f" > "$tmp"; mv "$tmp" "$f"
     echo "    $key: moved to HTTPS (used when the container is created again, at its next release)"
-  elif [ "$cur" = "$BACKEND_HTTPS" ]; then
-    echo "    $key: kept (HTTPS), but the deployed backend does not serve HTTPS: release a backend with GMSHIELD_HTTPS_PORT=$BACKEND_HTTPS_PORT before this container is created again"
+  elif [ "${cur#http://}" != "$cur" ]; then
+    echo "    $key: kept (edited by hand), but it is plain HTTP: the backend serves HTTPS only since L9 part B"
   else echo "    $key: kept (edited by hand)"; fi
 }
 hash_value() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }   # printf is the shell's own: no command line
@@ -600,8 +591,6 @@ if [ -n "$FINISH" ]; then finish_master; exit 0; fi
 if [ -n "$ROTATE" ]; then rotate "$ROTATE"; exit 0; fi
 if [ -n "$SET" ]; then set_value "$SET"; exit 0; fi
 
-if backend_serves_https; then BACKEND_URL=$BACKEND_HTTPS; BACKEND_SCHEME=HTTPS
-else BACKEND_URL=$BACKEND_HTTP; BACKEND_SCHEME="HTTP: the deployed backend does not serve HTTPS yet"; fi
 leftovers
 
 echo "==> 1/5 The stack's own secrets ($STACK_ENV)"

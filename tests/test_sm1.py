@@ -42,11 +42,27 @@ def settings(test: unittest.TestCase) -> config.Settings:
                            ci_slice="ci.slice", repos=[], images={}, semgrep_rulesets=[], limits={}, gates={})
 
 
+VIA_OPENER = "https://gmshield-backend.invalid:8443"     # resolves nowhere: only RecordingOpener reaches the stub
+
+
+class RecordingOpener:
+    """Stands for sm2.pinned_opener: sends each request for VIA_OPENER to the stub, and counts them."""
+
+    def __init__(self, base: str):
+        self.base, self.urls = base, []
+
+    def open(self, req, timeout=None):
+        self.urls.append(req.full_url)
+        req.full_url = req.full_url.replace(VIA_OPENER, self.base)
+        return runner._OPENER.open(req, timeout=timeout)
+
+
 class Run:
     """One `sm1.run` against the stub; keeps the exit code, stdout, the result, the summary and the stub's state."""
 
     def __init__(self, test: unittest.TestCase, keep: bool = False, session: str | None = GIVEN, lock_held=False,
-                 logs_readable=("backend", "worker"), limits: dict | None = None, truncated=(), **behaviour):
+                 logs_readable=("backend", "worker"), limits: dict | None = None, truncated=(), via_opener=False,
+                 **behaviour):
         self.s = settings(test)
         self.session = self.s.home / "sm1-session"
         if session is not None:
@@ -59,6 +75,10 @@ class Run:
         with stub.Backend(**behaviour) as backend:
             self.backend = backend
             target = sm2.Target(backend.base, stub.FRONTEND, "gmshield-backend", "gmshield-app")
+            if via_opener:
+                # As resolve_target's (L9 part B): the base names a host only the target's opener reaches.
+                self.opener = RecordingOpener(backend.base)
+                target = sm2.Target(VIA_OPENER, stub.FRONTEND, "gmshield-backend", "gmshield-app", self.opener)
 
             def logs(container: str, since: str):
                 test.assertRegex(since, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
@@ -168,6 +188,13 @@ class MatrixTest(unittest.TestCase):
         self.assertIn("Casa house answers citing HA 24/24 (need 20), Livro notes answers citing NB 8/8 (need 6)",
                       r.summary)
         r.assert_no_text(self)
+
+    def test_every_request_goes_through_the_targets_opener(self):
+        """L9 part B: the runner's calls take resolve_target's verified opener, never a plain one."""
+        r = Run(self, via_opener=True)
+        self.assertEqual(r.code, 0, r.stdout)
+        self.assertTrue(r.opener.urls)
+        self.assertTrue(all(u.startswith(VIA_OPENER + "/") for u in r.opener.urls))
 
     def test_names_carry_the_run_suffix_and_scopes_stay_at_their_defaults(self):
         r = Run(self)

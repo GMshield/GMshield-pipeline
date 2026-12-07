@@ -546,7 +546,7 @@ def run(session_file: Path, *, settings: Settings | None = None, target: Target 
             return EXIT_FAIL
         runner = load_runner()
         api = runner.Api(target.base, target.credential, token=session.token, session_file=str(session_file),
-                         session_given=True)
+                         session_given=True, opener=target.opener)
         try:
             api.renew_if_due()                    # renew_at 0: a renewal now, before anything is made
         except runner.Stop as e:

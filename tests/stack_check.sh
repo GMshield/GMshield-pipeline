@@ -6,14 +6,15 @@
 #                                         `stack.sh up` and `redeploy` of a rotation
 #   bash tests/stack_check.sh left        only the rows of secrets left behind (security report F10): the
 #                                         authority's key and old copies of the env files, in a second
+#   bash tests/stack_check.sh https       only the rows of the backend's HTTPS listener (L9), in seconds
 # Each check prints PASS, FAIL or SKIP; the exit status is 1 when any check fails. Nothing secret is
 # printed or put on a command line: passwords reach the check containers through the environment.
 # Side effects: the backend's consumer group `workers` exists on both work streams afterwards (the backend
 # creates it anyway). certs.sh issue reruns only when `certs.sh pending` says it has nothing to create or
 # replace; otherwise the row fails with what is pending and nothing is issued (on 2026-12-05 this check
 # itself issued the backend's leaf, which a merge had added). data-credentials.sh is still rerun for real:
-# it generates a secret a merge added, and by its own design a rerun after a backend release moves the
-# backend's address in frontend.env and worker.env to HTTPS; that section then reports a FAIL, once.
+# it generates a secret a merge added, and by its own design a rerun moves the backend's old address
+# (http://gmshield-backend:8080) in frontend.env and worker.env to HTTPS.
 # The rows of the apps' health run against the production stack only, never against a trial copy.
 # The rows of security report F2 and F8 (what gmshield-outbound and gmshield-tunnel may send, SSH from the
 # LAN only) run once `sudo bash deploy/secure-network.sh apply` has run on this machine; until then: SKIP.
@@ -30,13 +31,14 @@
 # tests/stack_trial.sh runs it against a throwaway copy of the stack with these overrides:
 #   STACK_CHECK_PREFIX  container-name prefix (default none)    STACK_CHECK_NETS  network prefix (default gmshield-)
 #   STACK_CHECK_BACKEND  where the rows of replaced credentials ask the backend (default: GMSHIELD_BACKEND_URL of
-#                        the client's env file); the trial names its stand-in for the backend
+#                        the client's env file), for a backend reached under another address; the trial needs none
+#                        (its stand-in is gmshield-backend on the trial's networks)
 #   GMSHIELD_HOME, GMSHIELD_STACK  as in deploy/*.sh
 set -uo pipefail
 umask 077
 ONLY=${1:-}
-if [ $# -gt 1 ] || { [ -n "$ONLY" ] && [ "$ONLY" != replaced ] && [ "$ONLY" != left ]; }; then
-  echo "Usage: $0 [replaced|left]" >&2; exit 2
+if [ $# -gt 1 ] || { [ -n "$ONLY" ] && [ "$ONLY" != replaced ] && [ "$ONLY" != left ] && [ "$ONLY" != https ]; }; then
+  echo "Usage: $0 [replaced|left|https]" >&2; exit 2
 fi
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -146,7 +148,68 @@ left_behind() {
     else pass "no old copy (*.bak, *.old, *.orig, *.save, *~) in $dir"; fi
   done
 }
+# The backend's HTTPS listener (L9): its rows, at the end of a whole run, or alone (`https`).
+https_rows() {
+  section "The backend serves HTTPS only (L9): verified from its two callers' networks"
+  # Production's backend answers on 8443 only, with the leaf naming gmshield-backend (L9 part B); the frontend and the
+  # worker call it there, verified against the authority's certificate in their own certificates folder.
+  if [ "$(docker inspect -f '{{.State.Running}}' "${PFX}gmshield-backend" 2>/dev/null)" != true ]; then
+    skip "${PFX}gmshield-backend is not running here: the backend's HTTPS rows"
+    return 0
+  fi
+  local HEALTH=https://gmshield-backend:8443/actuator/health pair n client rc url c
+  for pair in "app:frontend" "work:worker"; do
+    n=${pair%%:*}; client=${pair##*:}
+    # A missing file would make docker create a root-owned folder at its path: never mounted then.
+    if [ ! -f "$CERTS/$client/ca.crt" ]; then fail "backend: HTTPS health from $NET$n: $CERTS/$client/ca.crt missing"
+    elif [ "$(curl_on "$n" "$CERTS/$client/ca.crt" "$HEALTH")" = 200 ]; then
+      pass "backend: HTTPS health with the $client's authority file, from $NET$n"
+    else fail "backend: HTTPS health with the $client's authority file, from $NET$n"; fi
+    [ "$(curl_on "$n" "$TMP/other.crt" "$HEALTH")" = 000 ] &&
+      pass "backend: another authority is refused, from $NET$n" ||
+      fail "backend: another authority was not refused, from $NET$n"
+  done
+  # TLS 1.3 only, and every filter: no credential, no /api/v1 or /internal/v1.
+  rc=$(docker run --rm --network "${NET}app" -v "$CA:/ca.crt:ro" --entrypoint curl "$CURL_IMAGE" \
+         -sS -o /dev/null -m 8 --cacert /ca.crt --tls-max 1.2 "$HEALTH" >/dev/null 2>&1; echo $?)
+  case $rc in                           # 35: the handshake failed (curl's SSL connect error)
+    35) pass "backend: TLS 1.2 is refused" ;;
+    0) fail "backend: TLS 1.2 was accepted" ;;
+    *) fail "backend: TLS 1.2 could not be checked (curl exit $rc)" ;;
+  esac
+  [ "$(curl_on app "$CA" https://gmshield-backend:8443/api/v1/version)" = 401 ] &&
+    pass "backend: /api/v1 over HTTPS needs the frontend's credential" ||
+    fail "backend: /api/v1 over HTTPS without a credential was not a 401"
+  [ "$(curl_on work "$CA" https://gmshield-backend:8443/internal/v1/version)" = 401 ] &&
+    pass "backend: /internal/v1 over HTTPS needs the worker's credential" ||
+    fail "backend: /internal/v1 over HTTPS without a credential was not a 401"
+  # Nothing on 8080 (L9 part B): the name resolves, the port refuses the connection (curl exit 7). A backend released
+  # before L9 part B still answers there over plain HTTP.
+  for n in app work; do
+    rc=$(docker run --rm --network "$NET$n" --entrypoint curl "$CURL_IMAGE" \
+           -sS -o /dev/null -m 8 http://gmshield-backend:8080/actuator/health >/dev/null 2>&1; echo $?)
+    case $rc in
+      7) pass "backend: nothing answers on gmshield-backend:8080, from $NET$n" ;;
+      0|22|52|56) fail "backend: gmshield-backend:8080 still answers from $NET$n (expected until the backend release with L9 part B)" ;;
+      *) fail "backend: gmshield-backend:8080 from $NET$n could not be checked (curl exit $rc)" ;;
+    esac
+  done
+  for client in frontend worker; do
+    url=$(value "$CI_HOME/secrets/$client.env" GMSHIELD_BACKEND_URL)
+    [ "$url" = https://gmshield-backend:8443 ] && pass "$client.env: the backend's address is HTTPS" ||
+      fail "$client.env: the backend's address is not HTTPS (rerun deploy/data-credentials.sh)"
+    # What the running container was created with: a container made before the move still calls 8080, which the
+    # backend's part B release closes. The value is only compared, never printed.
+    c=${PFX}gmshield-$client
+    if ! docker inspect "$c" >/dev/null 2>&1; then skip "$c is not deployed here: its backend address"
+    elif [ "$(docker inspect "$c" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
+              sed -n 's/^GMSHIELD_BACKEND_URL=//p' | tail -n 1)" = https://gmshield-backend:8443 ]; then
+      pass "$c calls the backend over HTTPS"
+    else fail "$c does not call https://gmshield-backend:8443: redeploy $client before the backend release"; fi
+  done
+}
 if [ "$ONLY" = left ]; then left_behind; finish; exit $?; fi
+if [ "$ONLY" = https ]; then https_rows; finish; exit $?; fi
 
 section "Replaced credentials (security report F5): what each app's container holds, and what the files hold"
 # A container keeps the env file it was created with. After `deploy/data-credentials.sh rotate <name>` an app's
@@ -550,7 +613,7 @@ else
   expect refused "tunnel: this server's SSH at its LAN address ($lan:22)" tcp "$P_TUN" "$lan" 22
   # Running only: a stopped backend has no address, and a connection to nothing is refused with or without rules.
   if [ "$(docker inspect -f '{{.State.Running}}' gmshield-backend 2>/dev/null)" = true ]; then
-    expect refused "tunnel: the backend by name (it is on neither network)" tcp "$P_TUN" gmshield-backend 8080
+    expect refused "tunnel: the backend by name (it is on neither network)" tcp "$P_TUN" gmshield-backend 8443
     for a in $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}}' gmshield-backend); do
       for port in 8080 8443; do
         expect refused "tunnel: the backend at ${a#*=}:$port (${a%%=*})" tcp "$P_TUN" "${a#*=}" "$port"
@@ -743,47 +806,17 @@ else
 from gmshield_ci.monitor import HEALTH
 for row in HEALTH: print(*row)" 2>/dev/null)
   [ -n "$rows" ] || fail "cannot read the apps' health addresses from gmshield_ci/monitor.py"
-  while read -r name network url; do
+  while read -r name network url ca; do      # ca: the certificates folder whose ca.crt verifies an HTTPS app
     [ -n "$name" ] || continue
+    if [ "$ca" = None ]; then verify=(--entrypoint curl "$CURL_IMAGE")
+    else verify=(-v "$CERTS/$ca/ca.crt:/ca.crt:ro" --entrypoint curl "$CURL_IMAGE" --cacert /ca.crt); fi
     if ! docker inspect "$name" >/dev/null 2>&1; then skip "$name: its health ($name is not deployed here)"
-    elif docker run --rm --network "$network" --entrypoint curl "$CURL_IMAGE" -fsS -m 10 -o /dev/null "$url" >/dev/null 2>&1; then
+    elif [ "$ca" != None ] && [ ! -f "$CERTS/$ca/ca.crt" ]; then fail "$name: its health: $CERTS/$ca/ca.crt missing"
+    elif docker run --rm --network "$network" "${verify[@]}" -fsS -m 10 -o /dev/null "$url" >/dev/null 2>&1; then
       pass "$name answers its health check from $network ($url)"
     else fail "$name does not answer its health check from $network ($url)"; fi
   done <<<"$rows"
 fi
 
-section "The backend's HTTPS listener (L9 part A): verified from its two callers' networks"
-# Only once the deployed backend was created with the port (its release after deploy/certs.sh issued the leaf).
-# The container's settings are searched, never printed.
-if docker inspect gmshield-backend --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null |
-     grep -qx "GMSHIELD_HTTPS_PORT=8443"; then
-  HEALTH=https://gmshield-backend:8443/actuator/health
-  for pair in "app:frontend" "work:worker"; do
-    n=${pair%%:*}; client=${pair##*:}
-    [ "$(curl_on "$n" "$CERTS/$client/ca.crt" "$HEALTH")" = 200 ] &&
-      pass "backend: HTTPS health with the $client's authority file, from gmshield-$n" ||
-      fail "backend: HTTPS health with the $client's authority file, from gmshield-$n"
-    [ "$(curl_on "$n" "$TMP/other.crt" "$HEALTH")" = 000 ] &&
-      pass "backend: another authority is refused, from gmshield-$n" ||
-      fail "backend: another authority was not refused, from gmshield-$n"
-  done
-  # TLS 1.3 only, and the same filters as on 8080: no credential, no /api/v1 or /internal/v1.
-  rc=$(docker run --rm --network "${NET}app" -v "$CA:/ca.crt:ro" --entrypoint curl "$CURL_IMAGE" \
-         -sS -o /dev/null -m 8 --cacert /ca.crt --tls-max 1.2 "$HEALTH" >/dev/null 2>&1; echo $?)
-  [ "$rc" != 0 ] && pass "backend: TLS 1.2 is refused" || fail "backend: TLS 1.2 was accepted"
-  [ "$(curl_on app "$CA" https://gmshield-backend:8443/api/v1/version)" = 401 ] &&
-    pass "backend: /api/v1 over HTTPS needs the frontend's credential" ||
-    fail "backend: /api/v1 over HTTPS without a credential was not a 401"
-  [ "$(curl_on work "$CA" https://gmshield-backend:8443/internal/v1/version)" = 401 ] &&
-    pass "backend: /internal/v1 over HTTPS needs the worker's credential" ||
-    fail "backend: /internal/v1 over HTTPS without a credential was not a 401"
-  for client in frontend worker; do
-    url=$(value "$CI_HOME/secrets/$client.env" GMSHIELD_BACKEND_URL)
-    [ "$url" = https://gmshield-backend:8443 ] && pass "$client.env: the backend's address is HTTPS" ||
-      fail "$client.env: the backend's address is not HTTPS yet (rerun deploy/data-credentials.sh)"
-  done
-else
-  skip "the deployed backend does not serve HTTPS yet (no GMSHIELD_HTTPS_PORT=8443): its HTTPS rows"
-fi
-
+https_rows
 finish

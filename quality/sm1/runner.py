@@ -105,6 +105,7 @@ class Api:
     renewals: int = 0
     session_file: str = ""             # session given: each renewed token is written back here (mode 600)
     session_given: bool = False        # session given: a refusal that the session ended stops the run at once
+    opener: object = field(default=None, repr=False)   # gmshield_ci.sm2's verified HTTPS opener (L9 part B), or None
 
     def headers(self, extra: dict | None = None) -> dict:
         h = {"Authorization": f"Bearer {self.credential}", "Accept": "application/json"}
@@ -115,7 +116,7 @@ class Api:
     def open(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None,
              timeout: float = 30.0):
         req = urllib.request.Request(self.base + path, data=body, method=method, headers=self.headers(headers))
-        return _OPENER.open(req, timeout=timeout)
+        return (self.opener or _OPENER).open(req, timeout=timeout)
 
     def call(self, method: str, path: str, payload: dict | None = None, *, body: bytes | None = None,
              headers: dict | None = None, timeout: float = 30.0) -> Reply:
