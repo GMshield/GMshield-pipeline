@@ -6,7 +6,7 @@ Each question's text names its scenario (SCENARIOS); answer deltas carry ANSWER-
 PASSAGE-SECRET, so a test can prove neither reaches the result or standard output.
 
 Linked under the name `docker`: answers `docker inspect --format <fmt> <container>` from the JSON in
-$SM2_DOCKER_STATE ({container: {networks, env, labels, image}}); an unknown container exits 1.
+$SM2_DOCKER_STATE ({container: {networks, env, mounts, labels, image}}); an unknown container exits 1.
 """
 from __future__ import annotations
 
@@ -337,6 +337,8 @@ def docker_main() -> int:
         print(json.dumps({n: {"IPAddress": ip} for n, ip in c.get("networks", {}).items()}))
     elif fmt == "{{range .Config.Env}}{{println .}}{{end}}":
         print("\n".join(c.get("env", [])))
+    elif fmt == "{{json .Mounts}}":
+        print(json.dumps(c.get("mounts", [])))
     elif fmt == "{{json .Config.Labels}}":
         print(json.dumps(c.get("labels")))
     elif fmt == "{{.Config.Image}}":

@@ -54,6 +54,8 @@ class Settings:
     def secrets_dir(self) -> Path: return self.home / "secrets"
     @property
     def certs_dir(self) -> Path: return self.home / "certs"         # <certs_dir>/<service>/ when certs = true
+    @property
+    def run_secrets_dir(self) -> Path: return self.home / "run-secrets"   # one folder per production container (F17)
 
     @property
     def instance(self) -> str:
@@ -97,6 +99,20 @@ TUNNEL_NETWORK = "gmshield-tunnel"             # cloudflared's alone (security r
 SERVICES = ("postgres", "redis")               # throwaway services for staging and integration tests
 MODE_VAR = "GMSHIELD_MODE"                     # set by the pipeline only (test and staging runs)
 CERTS_TARGET = "/run/gmshield/certs"           # where the certificates folder appears in the app
+SECRETS_TARGET = "/run/gmshield/secrets"       # where a production container's secrets folder appears (F17)
+# Security report F17 part B: the names each app reads from SECRETS_TARGET, by contract [service].name, equal to the
+# app's own list (part A). In production these leave the env file's lines for files of their own; any other line
+# of <home>/secrets/<service>.env stays an environment variable. Keep each equal to its app's list:
+#   backend  StartupSettings.SECRETS        worker  settings.FILE_SECRETS        frontend  settings.ts FILE_SECRETS
+SECRET_FILES: dict[str, tuple[str, ...]] = {
+    "backend": ("GMSHIELD_DB_PASSWORD", "GMSHIELD_REDIS_PASSWORD", "GMSHIELD_VAULT_MASTER_KEY",
+                "GMSHIELD_VAULT_INDEX_KEY", "GMSHIELD_GOOGLE_CLIENT_ID", "GMSHIELD_GOOGLE_CLIENT_SECRET",
+                "GMSHIELD_FRONTEND_CREDENTIAL", "GMSHIELD_WORKER_CREDENTIAL", "GMSHIELD_MAIL_APP_PASSWORD",
+                "GMSHIELD_VAULT_PREVIOUS_MASTER_KEY"),
+    "worker": ("GMSHIELD_WORKER_CREDENTIAL", "GMSHIELD_REDIS_PASSWORD", "GMSHIELD_QDRANT_API_KEY",
+               "GMSHIELD_AZURE_OPENAI_API_KEY", "GMSHIELD_ANTHROPIC_API_KEY", "GMSHIELD_OPENAI_API_KEY"),
+    "frontend": ("GMSHIELD_FRONTEND_CREDENTIAL",),
+}
 RESERVED_ALIASES = ("app", "probe", "zap", *SERVICES)
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")          # mount names, networks, users, stages
@@ -576,8 +592,8 @@ PROD_LOG_OPTS = ("max-size=50m", "max-file=5")
 
 def container_args(c: Contract, s: Settings, role: str, *, name: str, image: str, network: str,
                    labels: Sequence[str] = (), env_file: Path | None = None, run_id: str = "",
-                   certs_dir: Path | None = None, create: bool = False, alias: str | None = "app",
-                   extra_env: dict | None = None) -> list[str]:
+                   certs_dir: Path | None = None, secrets_dir: Path | None = None, create: bool = False,
+                   alias: str | None = "app", extra_env: dict | None = None) -> list[str]:
     """The one place that turns a contract into `docker run` (or `docker create`) arguments. Pure.
 
     role "production": the live container on `network` (the first of its networks); `create` makes it
@@ -588,7 +604,9 @@ def container_args(c: Contract, s: Settings, role: str, *, name: str, image: str
     the contract's variables there (the end-to-end test points a production address at its stand-in).
     Each mount is a Docker named volume (volume_name): `gmshield-<service>-<name>` in production, the
     run's throwaway volume in staging (`run_id`, created beforehand with the run's labels). `certs_dir`
-    (the service's own certificates folder) is mounted read-only at CERTS_TARGET.
+    (the service's own certificates folder) is mounted read-only at CERTS_TARGET. `secrets_dir` (production only:
+    the container's own folder of secret files, security report F17 part B) is mounted read-only at SECRETS_TARGET;
+    staging runs in test mode, which refuses secret files.
     """
     verb = ["docker", "create"] if create else ["docker", "run"]
     detach = [] if create else ["-d"]
@@ -612,6 +630,8 @@ def container_args(c: Contract, s: Settings, role: str, *, name: str, image: str
             cmd += ["--network-alias", alias]
     else:
         raise ValueError(f"unknown role {role!r}")
+    if secrets_dir is not None and role != "production":
+        raise ValueError("a secrets folder is for production containers only (test mode refuses secret files)")
     # Never without one (security report F7): a runaway or hostile process cannot fork until the host has no
     # process left for the other containers.
     cmd += ["--pids-limit", str(c.pids_limit)]
@@ -642,4 +662,6 @@ def container_args(c: Contract, s: Settings, role: str, *, name: str, image: str
                       f"{'ro' if m.read_only else 'rw'}"]
     if certs_dir is not None:
         cmd += ["-v", f"{certs_dir}:{CERTS_TARGET}:ro"]
+    if secrets_dir is not None:
+        cmd += ["-v", f"{secrets_dir}:{SECRETS_TARGET}:ro"]
     return cmd + [image]

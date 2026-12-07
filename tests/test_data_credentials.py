@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from gmshield_ci.config import SECRET_FILES
 from tests import parallel
 
 REPO = Path(__file__).resolve().parent.parent
@@ -74,7 +75,8 @@ class DataCredentialsTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
         # A stand-in for docker: `docker inspect gmshield-backend` prints the settings in backend-container.env (or,
-        # asked for its state, the line in backend-state, "true <STARTED>" by default), `docker logs --since <time>
+        # asked for its state, the line in backend-state, "true <STARTED>" by default; asked for its mounts, the
+        # folder named in backend-mount, its secrets folder of F17 part B, if any), `docker logs --since <time>
         # gmshield-backend` prints backend.log; both fail as for a container that does not exist when there is no
         # backend-container.env. Every call's arguments go to docker.args. The real docker is never asked.
         self.bin = self.base / "bin"
@@ -83,12 +85,14 @@ class DataCredentialsTest(unittest.TestCase):
         self.state = self.base / "backend-state"
         self.backend_log = self.base / "backend.log"
         self.docker_args = self.base / "docker.args"
+        self.mounted = self.base / "backend-mount"
         stub = self.bin / "docker"
         stub.write_text(
             '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$DOCKER_ARGS"\n[ -f "$DEPLOYED" ] || exit 1\n'
             'case "$1" in\n'
             '  inspect) [ "$2" = gmshield-backend ] || exit 1\n'
-            f'    case "$*" in *State.Running*) cat "$STATE" 2>/dev/null || echo "true {STARTED}"; exit 0 ;; esac\n'
+            f'    case "$*" in *State.Running*) cat "$STATE" 2>/dev/null || echo "true {STARTED}"; exit 0 ;;\n'
+            '      *Mounts*) cat "$MOUNTED" 2>/dev/null; exit 0 ;; esac\n'
             '    cat "$DEPLOYED"; exit 0 ;;\n'
             '  logs) [ "$2" = --since ] && [ "$4" = gmshield-backend ] || exit 1\n'
             '    cat "$BACKEND_LOG" 2>/dev/null; echo "docker says: on standard error" >&2; exit 0 ;;\n'
@@ -103,7 +107,7 @@ class DataCredentialsTest(unittest.TestCase):
                "GMSHIELD_STACK": str(self.base / "stack"), "LC_ALL": "C",
                "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "DEPLOYED": str(self.deployed),
                "STATE": str(self.state), "BACKEND_LOG": str(self.backend_log), "DOCKER_ARGS": str(self.docker_args),
-               **extra}
+               "MOUNTED": str(self.mounted), **extra}
         return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=60)
 
     def ok(self):
@@ -695,12 +699,21 @@ class DataCredentialsTest(unittest.TestCase):
     def keys(self) -> dict:
         return {k: v for k, v in env_file(self.base / BACKEND).items() if k in (MASTER, PREVIOUS, INDEX)}
 
-    def deploy(self, master=None, previous=None):
-        """The backend container as a redeploy creates it from backend.env (or with the keys given)."""
+    def deploy(self, master=None, previous=None, as_files=False):
+        """The backend container as a redeploy creates it from backend.env (or with the keys given). `as_files`: as
+        the pipeline creates it since security report F17 part B, its secrets as files in a folder of its own."""
         held = env_file(self.base / BACKEND)
         held[MASTER] = master if master is not None else held[MASTER]
         if previous is not None:
             held[PREVIOUS] = previous
+        self.mounted.unlink(missing_ok=True)
+        if as_files:
+            folder = Path(tempfile.mkdtemp(dir=self.base, prefix="run-secrets-"))
+            for k, v in held.items():
+                if k in SECRET_FILES["backend"] and v:
+                    (folder / k).write_text(v + "\n")
+            held = {k: v for k, v in held.items() if k not in SECRET_FILES["backend"]}
+            self.mounted.write_text(f"{folder}\n")
         self.deployed.write_text("".join(f"{k}={v}\n" for k, v in held.items() if v))
 
     def log_lines(self, *records):
@@ -871,6 +884,28 @@ class DataCredentialsTest(unittest.TestCase):
         self.assertIn("already done", res.stdout)
         self.assertEqual({k: v for k, v in self.digests().items() if k != "argv.log"},
                          {k: v for k, v in before.items() if k != "argv.log"})
+
+    def test_rotate_and_finish_read_the_keys_of_a_backend_holding_them_as_files(self):
+        """Security report F17 part B: the keys are in the container's mounted folder, not in its environment."""
+        self.ok()
+        old = self.keys()[MASTER]
+        self.deploy(as_files=True)
+        self.log_lines(self.rewrapped(previous=False, rewrapped=0))
+        self.assertEqual(self.rotate("vault-master-key").returncode, 0)
+        new = self.keys()[MASTER]
+        self.deploy(master=old, as_files=True)                       # not created again since the rotation
+        self.log_lines(self.rewrapped())
+        res = self.run_script("finish", "vault-master-key")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn(f"does not hold the {MASTER}", res.stderr)
+        self.deploy(as_files=True)
+        log = self.wrap_tools()
+        res = self.run_script("finish", "vault-master-key")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn(PREVIOUS, (self.base / BACKEND).read_text())
+        shown = res.stdout + res.stderr + log.read_text() + self.docker_args.read_text()
+        for secret in (old, new):
+            self.assertNotIn(secret, shown)
 
     def test_finish_vault_master_key_too_early_changes_nothing_and_names_the_condition(self):
         self.ok()

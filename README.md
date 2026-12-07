@@ -111,7 +111,52 @@ Each app repository describes itself in `.gmshield/pipeline.toml` (template:
 | last stage | The production image |
 
 Runtime secrets live only on the server, in `~/gmshield-ci/secrets/<service>.env` (mode 600),
-and are injected at deploy time. Nothing secret goes in git.
+and are injected at deploy time. Nothing secret goes in git. For the backend, the worker and the frontend, the
+secrets of the app's list reach the production container as files, the rest of the file as variables ("Secrets
+as files", below).
+
+**Secrets as files (security report F17 part B).** An environment variable shows in `docker inspect`, sits in
+`/proc/1/environ` and is inherited by every child process. So when the pipeline creates a production container
+(deploy, `redeploy`, and the container a rollback brings back was created the same way), it splits
+`~/gmshield-ci/secrets/<service>.env`, reading it as `docker --env-file` does:
+
+- each name on the service's secret list (`SECRET_FILES` in `gmshield_ci/config.py`, equal to the app's own:
+  the backend's `StartupSettings.SECRETS`, the worker's `FILE_SECRETS`, the frontend's
+  `GMSHIELD_FRONTEND_CREDENTIAL`) becomes a file of that name holding the value and one line feed, in a new
+  folder for that container, `~/gmshield-ci/run-secrets/<service>-<run>-<random>/`, mounted read-only at
+  `/run/gmshield/secrets` (the apps read it since the 2026-12-07 release, part A). An empty value writes no file,
+  which the app reads as unset. The folder is 755 and its files 644, so the app's user 10001 reads them;
+  `run-secrets` itself is 700, so nobody else on the server does;
+- every other line goes in as a variable, through a filtered copy of the file (no listed name in it) that is
+  deleted as soon as the container is created.
+
+The env files stay the one place where secrets are kept and changed: `deploy/data-credentials.sh` (plain,
+`rotate`, `set`, `finish`), the restore test and the alerts work as before, and a changed value still reaches an
+app at its next deploy or `redeploy`. A folder is never reused or renamed: the container kept aside as
+`gmshield-<service>-previous` keeps its own, so a rollback restarts it with the secrets it had. A folder is
+deleted when no container, running or stopped, mounts it any more: when the previous container is discarded,
+after a rollback, at the end of every run and at the start of every poll (crash leftovers); when Docker cannot
+say which folders are mounted, nothing is deleted. Staging, the end-to-end and leak tests and the restore test
+run in test mode, which refuses secret files: they keep passing variables. A service off the lists (none today)
+keeps its whole env file as variables. The checks that read a secret a container holds
+(`tests/stack_check.sh`, `data-credentials.sh rotate|finish vault-master-key`, `sm2` and the sample library) read
+it from the container's mounted file, and from its environment for a name not on the list or a container created
+before.
+
+*Once, after the merge that brings it:* each app takes it at its next deploy or redeploy. Pause CI and create
+the three again, the backend first, then check (all as roberto on roberto-server):
+
+```bash
+touch ~/gmshield-ci/PAUSED      # then wait until `systemctl is-active gmshield-ci` answers inactive
+cd ~/gmshield-ci/runner && git log -1 --oneline   # the runner has updated itself to the merge
+python3 -m gmshield_ci redeploy backend
+python3 -m gmshield_ci redeploy worker
+python3 -m gmshield_ci redeploy frontend
+bash ~/gmshield-ci/runner/tests/stack_check.sh    # every row passes, the "Secrets as files" ones included
+rm ~/gmshield-ci/PAUSED
+```
+
+The site is down while the backend is created again (about a minute), as at any redeploy of it.
 
 Every option is optional, and with every default the containers start exactly as they did before
 these options existed. The template documents each option and its default; in short:
@@ -126,7 +171,7 @@ these options existed. The template documents each option and its default; in sh
 | | `networks` | Production networks: created on the first, `docker network connect` to the rest, then started. Probes and ZAP join the first only. Every network is checked first; a missing one fails the deploy and production is not touched. |
 | | `read_only`, `user`, `cap_drop`, `tmpfs` | Hardening, in production and staging alike; any of the first three adds `--security-opt no-new-privileges` |
 | | `mounts` | `{ name, target, read_only }`: the source is a name, never a host path. Production: the Docker named volume `gmshield-<service>-<name>`; staging: a throwaway volume of the run (`gmshield-ci-<run>-<service>-<name>`, carrying the run's label, removed afterwards and by crash cleanup). Docker fills a new volume from the image's folder at `target`, owner included, so the image should create that folder owned by its user. Two mounts, tmpfs entries or the certificates may not share a target, and no target may be `/`. |
-| | `certs` | Production: the service's own folder `~/gmshield-ci/certs/<service>/` (`tls.crt`, `tls.key`, `ca.crt`; never another service's key or the CA key) read-only at `/run/gmshield/certs`; a missing folder (or, with `"https"`, a missing `ca.crt` in it) fails the deploy before production is touched. Staging: a throwaway CA and leaf (`ca.crt`, `tls.crt`, `tls.key`, for `app` and `<service>`) made with `openssl` for that run; the private authority never enters `ci.slice`. |
+| | `certs` | Production: the service's own folder `~/gmshield-ci/certs/<service>/` (`tls.crt`, `tls.key`, `ca.crt`; never another service's key or the CA key) read-only at `/run/gmshield/certs` (beside it, for a service on the secret lists, its container's own secrets folder at `/run/gmshield/secrets`: "Secrets as files"; the env file's other lines are variables); a missing folder (or, with `"https"`, a missing `ca.crt` in it) fails the deploy before production is touched. Staging: a throwaway CA and leaf (`ca.crt`, `tls.crt`, `tls.key`, for `app` and `<service>`) made with `openssl` for that run; the private authority never enters `ci.slice`. |
 | `[dast]` | `path`, `openapi` | Where ZAP starts crawling; or, with `openapi` (e.g. `/v3/api-docs`), an API scan of that description on develop. |
 | | `auth_header` | One header line `"Name: value"` (an HTTP token as the name, printable ASCII as the value, no line break) that ZAP adds to every scan request, passed to the ZAP container as `ZAP_AUTH_HEADER=<name>` and `ZAP_AUTH_HEADER_VALUE=<value>`. The value goes through the docker CLI's environment and is never printed (not in errors, command lines or the stage summary). Only a public test-mode value belongs here, e.g. the backend's test-mode frontend credential, so that the API scan reaches the controllers instead of meeting 401s. `""` or absent: no header. |
 | `[dast.sign_in]` | `kind`, `header`, `check_path`, `keep_out` | Develop's active staging scan signs in (see "Authenticated scans" below); never production. `kind`: `"google-stand-in"` (a new account through the backend's test-mode Google stand-in; its session goes as `X-Session-Token`) or `"header"` (the fixed line `header`, `"Name: value"` as `auth_header`, e.g. a stand-in's session cookie; required with `"header"`, refused with `"google-stand-in"`, never printed). `check_path` (required): a URL path that answers 200 only when signed in. `keep_out`: URL paths without a query that ZAP requests without the session (sign-out, renewal, account deletion); default `[]`. A `Cookie` header replaces the whole Cookie header, so the app's other cookies are not sent. `keep_out` ignores the HTTP method (a kept-out path is left out for GET as for DELETE), and the kept-out paths are scanned signed out. An unknown key or a wrong value is refused, naming the key, never the value. Absent: the scan runs signed out. |
@@ -1302,14 +1347,20 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
      is a SKIP, and against a trial copy, which has nothing to do with production's apps, the rows are one
      SKIP.
    - *Replaced credentials (security report F5).* For each app, the value its container was created with
-     (`docker inspect`, never printed) against the value in its env file, for the two service credentials and
+     (its file in the container's mounted secrets folder, or `docker inspect` for a name not on the list or a
+     container created before F17 part B; never printed) against the value in its env file, for the two service credentials and
      the Postgres, Redis and Qdrant ones. Equal, the service must accept it. Different, the app still holds a
      replaced value: the service must refuse that one and accept the file's (two PASS rows), and the container
      is a FAIL row with the `redeploy` command. A service that does not answer is a FAIL of its own, never a
      "refused". A NOTE names each line of the env file that the container was not created with (a value
      replaced or added since, the credential just rotated included): what a redeploy would give it besides.
-     Only that is compared: not a key removed from the file, the certificates or the container's options.
-     `bash tests/stack_check.sh replaced` runs these rows alone, in seconds.
+     Only that is compared: not a key removed from the file, the certificates or the container's options (a
+     secret left empty in the file has no file, as the app reads it, and is no change).
+   - *Secrets as files (security report F17 part B).* For each app's production container: no name of its
+     secret list in its environment, and its secrets folder mounted read-only at `/run/gmshield/secrets`. A
+     container created before is two FAIL rows with its `redeploy` command; one not deployed is a SKIP, and
+     against a trial copy the rows are one SKIP. Names only.
+     `bash tests/stack_check.sh replaced` runs these rows and the replaced credentials' alone, in seconds.
    - *Reruns.* The check reruns `certs.sh issue` only when `certs.sh pending` reports nothing. Otherwise the
      row fails, lists what is pending and names the command (`bash deploy/certs.sh issue`), and nothing is
      issued: a check does not change the server. `data-credentials.sh` is still rerun for real: it
@@ -1347,7 +1398,8 @@ is the tunnel token: its file belongs to the `cloudflared` image's user, so its 
   list is already in `~/stack/redis-users.acl`, and Redis loads it whenever it starts. Run the next commands at
   once: a Redis restart in between (a reboot, `ai-healthcheck`) would refuse the app before its redeploy.
 - `python3 -m gmshield_ci redeploy <repo>`, in `~/gmshield-ci/runner`, creates an app's container again
-  from the image it runs, with its env file as it is now ("Deploy and rollback", above).
+  from the image it runs, with its env file as it is now ("Deploy and rollback", above): its secrets in a new
+  folder of files, the rest as variables ("Secrets as files (security report F17 part B)").
 
 **What leaked, what to rotate.** By the file that was exposed:
 

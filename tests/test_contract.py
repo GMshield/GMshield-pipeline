@@ -1169,13 +1169,24 @@ class FakeHost:
                 return 0 if self.healthy else 1
             env_file = cmd[cmd.index("--env-file") + 1] if "--env-file" in cmd else None
             labels = dict(cmd[i + 1].split("=", 1) for i, x in enumerate(cmd) if x == "--label")
+            sources = [cmd[i + 1].split(":")[0] for i, x in enumerate(cmd) if x == "-v"]
             self.containers[cmd[cmd.index("--name") + 1]] = {
                 "image": cmd[-1], "labels": labels, "running": verb == "run", "args": cmd,
-                "env": Path(env_file).read_text() if env_file else ""}
+                "env": Path(env_file).read_text() if env_file else "", "sources": sources}
         return 0
+
+    MOUNTS = "{{range .Mounts}}{{println .Source}}{{end}}"
 
     def capture(self, cmd, timeout=120):
         self.cmds.append(cmd)
+        if any(fails(cmd) for fails in self.failing):
+            return 1, ""
+        if cmd == ["docker", "ps", "-aq", "--no-trunc"]:
+            return 0, "\n".join(self.containers)
+        if cmd[:4] == ["docker", "inspect", "--format", self.MOUNTS]:
+            if any(n not in self.containers for n in cmd[4:]):
+                return 1, ""
+            return 0, "\n".join(s for n in cmd[4:] for s in self.containers[n].get("sources", []))
         if cmd[:3] == ["docker", "inspect", "--format"]:
             c = self.containers.get(cmd[4])
             if c is None:
@@ -1193,10 +1204,8 @@ class FakeHost:
             and "--rm" not in c]                             # but for the health probe
 
 
-class RedeployTest(unittest.TestCase):
-    """`python3 -m gmshield_ci redeploy <repo>` (security report F5) from the command to the record, against a
-    real mirror and a recorded Docker: the same image and release, the env file as it is now, the deploy stage's
-    health check and rollback, and an outcome recorded with the runs of main, marked as a redeploy."""
+class RedeployCase(unittest.TestCase):
+    """A real mirror of GMshield-api, a released container of it and a recorded Docker (FakeHost)."""
     OLD, NEW = "old-" + "1" * 60, "new-" + "2" * 60          # the secret's two values; neither may ever be shown
 
     def setUp(self):
@@ -1247,6 +1256,13 @@ class RedeployTest(unittest.TestCase):
         """Everything a redeploy wrote: its output and every file of its record."""
         files = [f for f in self.s.artifacts.rglob("*") if f.is_file()] if self.s.artifacts.exists() else []
         return out + "".join(f.read_text(errors="replace") for f in files)
+
+
+
+class RedeployTest(RedeployCase):
+    """`python3 -m gmshield_ci redeploy <repo>` (security report F5) from the command to the record, against a
+    real mirror and a recorded Docker: the same image and release, the env file as it is now, the deploy stage's
+    health check and rollback, and an outcome recorded with the runs of main, marked as a redeploy."""
 
     def test_healthy_the_new_container_holds_the_new_value_and_the_release_is_the_same(self):
         rc, out = self.redeploy()
@@ -1515,6 +1531,167 @@ class RedeployTest(unittest.TestCase):
         with mock.patch.object(cli, "load_settings", lambda: self.s), \
                 mock.patch.object(pipeline, "redeploy", lambda s, repo: (s is self.s, repo)) as _:
             self.assertEqual(cli.main(["redeploy", "backend"]), (True, "backend"))
+
+
+class SecretsAsFilesTest(RedeployCase):
+    """Security report F17 part B: a production container of a service on SECRET_FILES gets the listed secrets of
+    its env file as files in a folder of its own, mounted read-only; the other lines stay variables. The folder
+    lives as long as a container mounts it, so a rollback restarts the previous container with its own."""
+    MORE = "more-" + "3" * 60
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(config.SECRET_FILES, {"api": ("GMSHIELD_SECRET", "GMSHIELD_EMPTY", "GMSHIELD_NOT_THERE")})
+        p.start()
+        self.addCleanup(p.stop)
+        self.env_file.write_text(f"# the api's settings\nGMSHIELD_SETTING=plain\nGMSHIELD_EMPTY=\n"
+                                 f"  GMSHIELD_SECRET={self.OLD}\nGMSHIELD_SECRET={self.NEW}\r\n")
+        self.folders = self.s.run_secrets_dir
+
+    def held(self, name="gmshield-api") -> dict:
+        """The files of the secrets folder the container mounts."""
+        c = self.host.containers[name]
+        [folder] = [Path(s) for s in c["sources"] if s.startswith(str(self.folders.resolve()))]
+        return {f.name: f.read_text() for f in folder.iterdir()}
+
+    def test_a_redeploy_from_a_container_created_before_moves_the_secret_into_a_file(self):
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.held(), {"GMSHIELD_SECRET": self.NEW + "\n"})
+        self.assertNotIn("gmshield-api-previous", self.host.containers)
+
+    def test_unhealthy_the_container_created_before_is_back_and_the_failed_one_s_folder_is_gone(self):
+        self.host.healthy = False
+        rc, _ = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.host.containers["gmshield-api"]["env"], f"GMSHIELD_SECRET={self.OLD}\n")
+        self.assertEqual(list(self.folders.iterdir()), [])
+
+    def test_the_env_file_is_split_into_files_and_variables(self):
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 0, out)
+        new = self.host.containers["gmshield-api"]
+        self.assertEqual(new["env"], "GMSHIELD_SETTING=plain\n")          # what docker create read: no listed name
+        [folder] = [Path(s) for s in new["sources"] if s.startswith(str(self.folders.resolve()))]
+        self.assertIn(f"{folder}:/run/gmshield/secrets:ro", new["args"])
+        self.assertEqual(self.held(), {"GMSHIELD_SECRET": self.NEW + "\n"})   # the last line wins; no empty file
+        self.assertEqual(self.folders.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((folder / "GMSHIELD_SECRET").stat().st_mode & 0o777, 0o644)
+        self.assertTrue(folder.name.startswith("api-"))
+        self.assertEqual([f for f in self.folders.iterdir()], [folder])     # the filtered env file is deleted
+        env_file = new["args"][new["args"].index("--env-file") + 1]
+        self.assertFalse(Path(env_file).exists())
+        self.assertNotEqual(Path(env_file), self.env_file)
+        for value in (self.OLD, self.NEW):
+            self.assertNotIn(value, self.shown(out))
+            self.assertNotIn(value, json.dumps(self.host.cmds))            # no command line, no log
+
+    def test_a_redeploy_with_a_new_value_gets_a_new_folder_and_the_old_one_goes_with_its_container(self):
+        self.assertEqual(self.redeploy()[0], 0)
+        first = self.held()
+        self.env_file.write_text(self.env_file.read_text() + f"GMSHIELD_SECRET={self.MORE}\n")
+        self.host.failing.append(lambda c: c == ["docker", "rm", "-f", "gmshield-api-previous"])
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.held(), {"GMSHIELD_SECRET": self.MORE + "\n"})
+        self.assertEqual(self.held("gmshield-api-previous"), first)       # kept while its container is there
+        self.assertEqual(len(list(self.folders.iterdir())), 2)
+        self.host.failing.clear()
+        self.host.containers.pop("gmshield-api-previous")                 # removed by hand, as the note says
+        rc, out = self.redeploy()                                         # the next run deletes its folder
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(list(self.folders.iterdir())), 1)
+        self.assertEqual(self.held(), {"GMSHIELD_SECRET": self.MORE + "\n"})
+        for value in (self.OLD, self.NEW, self.MORE):
+            self.assertNotIn(value, self.shown(out))
+
+    def test_a_rollback_restarts_the_previous_container_with_its_own_folder(self):
+        self.assertEqual(self.redeploy()[0], 0)
+        before = self.host.containers["gmshield-api"]
+        self.env_file.write_text(f"GMSHIELD_SECRET={self.MORE}\n")
+        self.host.healthy = False
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIs(self.host.containers["gmshield-api"], before)       # the same container, the same folder
+        self.assertEqual(self.held(), {"GMSHIELD_SECRET": self.NEW + "\n"})
+        self.assertEqual(len(list(self.folders.iterdir())), 1)            # the failed one's folder is gone
+
+    def test_a_create_that_fails_leaves_neither_its_folder_nor_its_env_file(self):
+        self.host.failing.append(lambda c: c[:2] == ["docker", "run"] and "--rm" not in c)
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertEqual(list(self.folders.iterdir()), [])
+        self.assertIn("rolled back", out)
+
+    def test_a_crash_after_the_folder_is_written_leaves_nothing_behind(self):
+        def crash(*a, **k):
+            raise RuntimeError("boom")
+        with mock.patch.object(stages, "container_args", crash):
+            rc, out = self.redeploy()
+        self.assertEqual(rc, 1)
+        self.assertIn("RuntimeError: boom", out)                         # the stage failed with the folder written
+        self.assertEqual(list(self.folders.iterdir()), [])               # the run's cleanup, as after any crash
+
+    def test_crash_leftovers_go_and_a_mounted_folder_stays(self):
+        self.assertEqual(self.redeploy()[0], 0)
+        [kept] = list(self.folders.iterdir())
+        stray = self.folders / "api-20261201-000000-x-abc"
+        stray.mkdir()
+        (stray / "GMSHIELD_SECRET").write_text("x\n")
+        (self.folders / ".api-left.env").write_text("GMSHIELD_SETTING=plain\n")
+        self.host.failing.append(lambda c: c[:2] == ["docker", "ps"])     # Docker cannot say: nothing is deleted
+        self.assertEqual(stages.prune_secret_folders(self.s), [])
+        self.assertTrue(stray.is_dir())
+        self.host.failing.clear()
+        self.assertEqual(stages.prune_secret_folders(self.s), [".api-left.env", stray.name])
+        self.assertEqual(list(self.folders.iterdir()), [kept])
+        self.host.failing.append(lambda c: c[:2] == ["docker", "inspect"] and c[3] == FakeHost.MOUNTS)
+        self.assertEqual(stages.prune_secret_folders(self.s), [])
+        self.assertEqual(list(self.folders.iterdir()), [kept])
+
+    def test_poll_deletes_crash_leftovers_first(self):
+        stray = self.folders / "api-x"
+        stray.mkdir(parents=True)
+        self.s.repos = []
+        with mock.patch.object(pipeline, "cleanup_label", lambda label: None), \
+                mock.patch.object(pipeline.housekeeping, "maybe_run", lambda s: None):
+            self.assertEqual(pipeline.poll(self.s), 0)
+        self.assertFalse(stray.exists())
+
+    def test_a_service_off_the_lists_keeps_its_env_file_as_it_is(self):
+        config.SECRET_FILES.pop("api")
+        rc, out = self.redeploy()
+        self.assertEqual(rc, 0, out)
+        new = self.host.containers["gmshield-api"]
+        self.assertEqual(new["args"][new["args"].index("--env-file") + 1], str(self.env_file))
+        self.assertNotIn("/run/gmshield/secrets", " ".join(new["args"]))
+        self.assertFalse(self.folders.exists())
+
+
+class SplitEnvFileTest(unittest.TestCase):
+    """Read as `docker --env-file` reads it, so the app sees the values it saw as variables."""
+
+    def test_docker_s_reading(self):
+        text = ("\ufeffGMSHIELD_A=1\n# GMSHIELD_B=comment\n\n   GMSHIELD_B= spaced value \r\nGMSHIELD_C=x=y\n"
+                "GMSHIELD_D\nGMSHIELD_E\nOTHER=keep me\n  OTHER2=indented\nGMSHIELD_A=2")
+        kept, values = stages.split_env_file(text, ("GMSHIELD_A", "GMSHIELD_B", "GMSHIELD_C", "GMSHIELD_D"))
+        self.assertEqual(values, {"GMSHIELD_A": "2", "GMSHIELD_B": " spaced value ", "GMSHIELD_C": "x=y"})
+        self.assertEqual(kept, ["GMSHIELD_E", "OTHER=keep me", "  OTHER2=indented"])   # GMSHIELD_D: listed, dropped
+
+    def test_production_only(self):
+        c = contract_from('[service]\nport = 80\n')
+        self.assertIn("/srv/ci/run-secrets/api-1:/run/gmshield/secrets:ro",
+                      prod_args(c, secrets_dir=Path("/srv/ci/run-secrets/api-1")))
+        self.assertNotIn("/run/gmshield/secrets", " ".join(prod_args(c)))
+        with self.assertRaisesRegex(ValueError, "production containers only"):
+            staging_args(c, secrets_dir=Path("/srv/ci/run-secrets/api-1"))
+
+    def test_the_lists_are_the_apps_own(self):
+        self.assertEqual(set(config.SECRET_FILES), {"backend", "worker", "frontend"})
+        self.assertEqual(config.SECRET_FILES["frontend"], ("GMSHIELD_FRONTEND_CREDENTIAL",))
+        self.assertEqual(len(config.SECRET_FILES["backend"]), 10)
+        self.assertEqual(len(config.SECRET_FILES["worker"]), 6)
 
 
 class ExportTest(unittest.TestCase):

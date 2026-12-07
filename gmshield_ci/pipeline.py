@@ -335,6 +335,7 @@ def execute_run(s: Settings, repo: Repo, branch: str, sha: str, mirror: Path, mo
         except Exception:
             run.log("report failed:\n" + traceback.format_exc())
         run.docker.cleanup()
+        stages.prune_secret_folders(s)        # secrets folders no container mounts (a crash, a failed create)
         shutil.rmtree(run.work, ignore_errors=True)
         if run.contract.service:
             prune_images(f"gmshield-ci/{run.contract.service}", s.limit("keep_images_per_service", 3))
@@ -370,6 +371,7 @@ def poll(s: Settings) -> int:
             log("another pipeline run is in progress; skipping this poll")
             return 0
         cleanup_label(f"gmshield-ci.instance={s.instance}")   # leftovers of this installation's crashed runs
+        stages.prune_secret_folders(s)        # and the secrets folders of production containers no longer there
         state_file = s.state_dir / "state.json"
         state = _read(state_file, {})
         try:

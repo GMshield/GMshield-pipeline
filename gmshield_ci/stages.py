@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tarfile
+import tempfile
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -15,7 +16,7 @@ from secrets import token_hex   # not `import secrets`: secrets() is the Gitleak
 from typing import TYPE_CHECKING
 
 from . import gates
-from .config import NFR1_ID, RUNNER_DIR, container_args, keep_out_regex, volume_name
+from .config import NFR1_ID, RUNNER_DIR, SECRET_FILES, container_args, keep_out_regex, volume_name
 from .dockerops import UID, capture, capture_to, container_healthy, container_logs, inspect, sh
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -973,16 +974,137 @@ def _certs_dir(run: "Run") -> Path | None:
     return run.s.certs_dir / run.contract.service if run.contract.certs else None
 
 
+# ---------------------------------------------------------------- secrets as files (security report F17 part B)
+#
+# <home>/secrets/<service>.env stays the one place where an app's settings and secrets are kept and changed. When a
+# production container of a service on SECRET_FILES is created, the file is split: each listed name with a value
+# becomes a file of its own in a new folder for that container, <home>/run-secrets/<service>-<run>-<random>/ (the
+# folder 755 and its files 644, owned by roberto: the app's user 10001 reads them; the parent is 700, so nobody else
+# on the host does), mounted read-only at SECRETS_TARGET; every other line reaches the container through a filtered
+# env file, deleted as soon as `docker create` has read it. A folder is never reused or renamed: the container kept
+# as gmshield-<service>-previous keeps its own, so a rollback restarts it with the secrets it had. A folder is
+# deleted only when no container, running or stopped, mounts it (prune_secret_folders).
+
+def split_env_file(text: str, names) -> tuple[list[str], dict[str, str]]:
+    """(the lines that stay environment variables, {listed name: value}), read as `docker --env-file` reads them:
+    leading white space dropped, empty lines and `#` lines skipped, the name before the first `=`, the value after
+    it exactly as it is (the last line of a name wins, as in Docker). A listed name without `=` (Docker would copy
+    it from the pipeline's own environment) is dropped. Every other line is kept as it is, so Docker still reports
+    a malformed one."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    kept: list[str] = []
+    values: dict[str, str] = {}
+    for raw in text.split("\n"):
+        raw = raw.removesuffix("\r")                 # Docker reads a CRLF line end as a line end
+        line = raw.lstrip()
+        if not line or line.startswith("#"):
+            continue
+        key, eq, value = line.partition("=")
+        if key in names:
+            if eq:
+                values[key] = value
+            continue
+        kept.append(raw)
+    return kept, values
+
+
+def write_secret_folder(s, service: str, run_id: str, env_file: Path | None, names) -> tuple[Path, Path | None]:
+    """(a new folder holding one file per listed name with a value, the filtered env file or None without an env
+    file). Nothing is printed; the caller deletes the filtered file once the container is created."""
+    parent = s.run_secrets_dir
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent.chmod(0o700)
+    parent = parent.resolve()          # the path Docker reports as the mount's source
+    kept, values = split_env_file(env_file.read_text(encoding="utf-8"), names) if env_file else ([], {})
+    folder = Path(tempfile.mkdtemp(prefix=f"{service}-{run_id}-", dir=parent))      # 700 until it is complete
+    for name, value in values.items():
+        if value == "":
+            continue                   # an empty value is an unset setting: no file (part A reads none as unset)
+        path = folder / name
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write((value + "\n").encode("utf-8"))
+        path.chmod(0o644)              # the app's user 10001 reads it inside the container; the parent keeps others out
+    folder.chmod(0o755)
+    filtered = None
+    if env_file is not None:
+        fd, name = tempfile.mkstemp(prefix=f".{service}-", suffix=".env", dir=parent)   # mode 600
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("".join(line + "\n" for line in kept))
+        filtered = Path(name)
+    return folder, filtered
+
+
+def prune_secret_folders(s, log: Path | None = None) -> list[str]:
+    """Delete every folder of <home>/run-secrets that no container, running or stopped, mounts, and any filtered env
+    file a crash left there. Docker is asked first; when it cannot say which folders are mounted, nothing is
+    deleted. Returns the names deleted. Never raises: a rollback or a cleanup goes on whatever happens here."""
+    try:
+        return _prune_secret_folders(s, log)
+    except OSError:
+        return []
+
+
+def _prune_secret_folders(s, log: Path | None) -> list[str]:
+    parent = s.run_secrets_dir
+    if not parent.is_dir():
+        return []
+    rc, ids = capture(["docker", "ps", "-aq", "--no-trunc"])
+    if rc != 0:
+        return []
+    used: set[str] = set()
+    if ids.split():
+        rc, out = capture(["docker", "inspect", "--format", "{{range .Mounts}}{{println .Source}}{{end}}",
+                           *ids.split()])
+        if rc != 0:
+            return []
+        used = {line.strip() for line in out.splitlines() if line.strip()}
+        used |= {os.path.realpath(u) for u in used}
+    removed = []
+    for entry in sorted(parent.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            if str(entry) in used or os.path.realpath(entry) in used:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                continue
+        removed.append(entry.name)
+    if removed and log is not None:
+        with open(log, "a") as fh:
+            fh.write(f"\nsecrets folders no container mounts, deleted: {' '.join(removed)}\n")
+    return removed
+
+
 def _start_prod(run: "Run", log: Path) -> tuple[int, str]:
     """Create and start the new production container. Returns (exit code, reason on failure)."""
     c = run.contract
     nets = c.prod_networks(run.s)
     sh(["docker", "rm", "-f", run.prod_name], log, 120)
-    env_file = run.s.secrets_dir / f"{c.service}.env"   # server-only secrets, never in git
-    argv = container_args(c, run.s, "production", name=run.prod_name, image=run.prod_image, network=nets[0],
-                          env_file=env_file if env_file.is_file() else None, certs_dir=_certs_dir(run),
-                          create=len(nets) > 1)
-    rc = sh(argv, log, 300)
+    env_file: Path | None = run.s.secrets_dir / f"{c.service}.env"   # server-only secrets, never in git
+    if not env_file.is_file():
+        env_file = None
+    names = SECRET_FILES.get(c.service)
+    folder = filtered = None
+    if names is not None:
+        try:
+            folder, filtered = write_secret_folder(run.s, c.service, run.id, env_file, names)
+        except UnicodeDecodeError:
+            return 1, f"{env_file} is not UTF-8"
+        except OSError as e:                                     # a path and a reason, never a value
+            return 1, f"cannot write the secrets folder ({e.strerror or type(e).__name__})"
+        env_file = filtered
+    try:
+        argv = container_args(c, run.s, "production", name=run.prod_name, image=run.prod_image, network=nets[0],
+                              env_file=env_file, certs_dir=_certs_dir(run), secrets_dir=folder,
+                              create=len(nets) > 1)
+        rc = sh(argv, log, 300)
+    finally:
+        if filtered is not None:
+            filtered.unlink(missing_ok=True)                     # Docker has read it, or will never need it
     if rc != 0 or len(nets) == 1:
         return rc, "" if rc == 0 else f"docker exit {rc}"
     for n in nets[1:]:
@@ -1138,12 +1260,14 @@ def rollback(run: "Run", log: Path) -> str:
     sh(["docker", "rm", "-f", run.prod_name], log, 120)
     if not run.previous_kept:
         run.rolled_back = True
+        prune_secret_folders(run.s, log)             # the removed container's folder; the kept one keeps its own
         return "no previous version; container removed"
     ok = sh(["docker", "rename", _previous_name(run), run.prod_name], log, 60) == 0
     if ok and run.previous_running:
         ok = sh(["docker", "start", run.prod_name], log, 120) == 0
     run.rolled_back = ok
     run.previous_kept = not ok
+    prune_secret_folders(run.s, log)
     return f"rolled back to {run.previous_image}" if ok else "ROLLBACK FAILED"
 
 
@@ -1152,6 +1276,7 @@ def discard_previous(run: "Run") -> None:
     if run.previous_kept:
         sh(["docker", "rm", "-f", _previous_name(run)], run.dir / "deploy.log", 120)
         run.previous_kept = False
+        prune_secret_folders(run.s, run.dir / "deploy.log")    # its folder, with the secrets it was created with
 
 
 def mark_prod(run: "Run"):

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Story 1.6: every row of the I/O matrix against the live data stack on roberto-server. Run as roberto:
 #   bash tests/stack_check.sh             every row
-#   bash tests/stack_check.sh replaced    only the rows of replaced credentials (security report F5), in seconds:
-#                                         the step between `stack.sh up` and `redeploy` of a rotation
+#   bash tests/stack_check.sh replaced    only the rows of replaced credentials (security report F5) and of the
+#                                         apps' secrets folders (F17 part B), in seconds: the step between
+#                                         `stack.sh up` and `redeploy` of a rotation
 #   bash tests/stack_check.sh left        only the rows of secrets left behind (security report F10): the
 #                                         authority's key and old copies of the env files, in a second
 # Each check prints PASS, FAIL or SKIP; the exit status is 1 when any check fails. Nothing secret is
@@ -153,10 +154,37 @@ section "Replaced credentials (security report F5): what each app's container ho
 # refuse that old value and accept the file's new one (two PASS rows), and the container is reported as still
 # to be redeployed (a FAIL row, with the command). Values are read from `docker inspect` and from the files
 # into this shell, and reach the probe containers through the environment: never printed, never a command line.
+# Security report F17 part B: a container the pipeline created since then holds the secrets of its service's list
+# as files, in its own folder mounted at /run/gmshield/secrets; a key with a file there is read from it (the shell's
+# own read, one trailing line end removed as the apps do), any other from the container's environment.
 FRONTEND_ENV=$CI_HOME/secrets/frontend.env
+SECRETS_AT=/run/gmshield/secrets
+secrets_folder() {   # secrets_folder <container>: the host folder mounted at $SECRETS_AT, or nothing
+  docker inspect "$1" --format "{{range .Mounts}}{{if eq .Destination \"$SECRETS_AT\"}}{{.Source}}{{end}}{{end}}" 2>/dev/null
+}
+from_file() {   # from_file <file>: its value (never printed by this shell but into a pipe or a variable)
+  local v; v=$(< "$1"); printf '%s\n' "${v%$'\r'}"
+}
 held() {   # held <container> <key>: the value the container was created with (searched, never printed)
+  local folder; folder=$(secrets_folder "$1")
+  if [ -n "$folder" ] && [ -f "$folder/$2" ]; then from_file "$folder/$2"; return; fi
   docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n "s/^$2=//p" | tail -n 1
 }
+container_lines() {   # container_lines <container>: its environment's lines, and one NAME=value line per secret file
+  local folder f
+  docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null
+  folder=$(secrets_folder "$1")
+  [ -n "$folder" ] && [ -d "$folder" ] || return 0
+  for f in "$folder"/*; do
+    [ -f "$f" ] || continue
+    printf '%s=%s\n' "${f##*/}" "$(from_file "$f")"
+  done
+}
+# The secret lists of the three apps, one line each ("<app> NAME NAME..."), from gmshield_ci/config.py.
+SECRET_LISTS=$(cd "$REPO" && python3 -c "
+from gmshield_ci.config import SECRET_FILES
+for app, names in SECRET_FILES.items(): print(app, *names)" 2>/dev/null)
+listed() { sed -n "s/^$1 //p" <<<"$SECRET_LISTS" | tr ' ' '\n'; }
 ask_backend() {   # ask_backend <network> <client's env file> <path>, with $QAPI: 0 accepted, 1 refused, 2 no answer
   local url=${STACK_CHECK_BACKEND:-$(value "$2" GMSHIELD_BACKEND_URL)} code
   code=$(curl_on "$1" "$CA" "$url$3" with-bearer)
@@ -248,14 +276,42 @@ replaced_row worker GMSHIELD_WORKER_CREDENTIAL "$WORKER_ENV" worker "the backend
 # the file that the container was not created with (a value replaced or added since: the credential just rotated,
 # an address waiting for a release, a hand edit), so that nothing rides along unnoticed. Only that is compared:
 # not a key removed from the file, the certificates or the container's options. Names only; the lines are
-# compared in pipes, sorted and compared in one locale.
+# compared in pipes, sorted and compared in one locale. A container with a secrets folder (F17 part B) is compared
+# with its files too; a secret of its list left empty in the file has no file, as the app reads it: not a change.
 for app in backend worker frontend; do
   c=${PFX}gmshield-$app; f=$CI_HOME/secrets/$app.env
   docker inspect "$c" >/dev/null 2>&1 && [ -f "$f" ] || continue
-  differ=$(LC_ALL=C comm -13 <(docker inspect "$c" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | LC_ALL=C sort) \
-                    <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$f" | LC_ALL=C sort) | sed 's/=.*//' | xargs)
+  empties=""; [ -n "$(secrets_folder "$c")" ] && empties=$(listed "$app" | sed 's/$/=/')
+  differ=$(LC_ALL=C comm -13 <(container_lines "$c" | LC_ALL=C sort) \
+                    <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$f" | grep -vxF -f <(printf '%s' "$empties") | LC_ALL=C sort) |
+             sed 's/=.*//' | xargs)
   if [ -n "$differ" ]; then note "creating $c again (a redeploy or a release) gives it, from $app.env, a value it was not created with: $differ"; fi
 done
+
+section "Secrets as files (security report F17 part B): each app's secrets in its own read-only folder, none in its environment"
+# The pipeline gives every production container of an app a folder of its own at /run/gmshield/secrets, and keeps
+# the secrets of the app's list out of its environment. A container created before (or a hand-made one) is named,
+# with the redeploy that creates it again. Names only. Production's apps are no business of a trial copy.
+if [ -n "$PFX" ] || [ "$NET" != gmshield- ]; then
+  skip "the apps' secrets folders: this run checks a copy of the stack (containers '$PFX*', networks '$NET*'), not production"
+elif [ -z "$SECRET_LISTS" ]; then
+  fail "cannot read the apps' secret lists from gmshield_ci/config.py"
+else
+  for app in backend worker frontend; do
+    c=gmshield-$app; redeploy="(cd $REPO && python3 -m gmshield_ci redeploy $app)"
+    if ! docker inspect "$c" >/dev/null 2>&1; then skip "$c is not deployed here: its secrets folder"; continue; fi
+    inenv=$(docker inspect "$c" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed 's/=.*//' |
+              grep -xF -f <(listed "$app") | LC_ALL=C sort -u | xargs)
+    if [ -z "$inenv" ]; then pass "$c holds no secret of its list in its environment"
+    else fail "$c holds secrets in its environment ($inenv): $redeploy"; fi
+    rw=$(docker inspect "$c" --format "{{range .Mounts}}{{if eq .Destination \"$SECRETS_AT\"}}{{.RW}}{{end}}{{end}}" 2>/dev/null)
+    case $rw in
+      false) pass "$c mounts its secrets folder read-only at $SECRETS_AT" ;;
+      true) fail "$c mounts its secrets folder writable at $SECRETS_AT: $redeploy" ;;
+      *) fail "$c has no secrets folder at $SECRETS_AT: $redeploy" ;;
+    esac
+  done
+fi
 if [ "$ONLY" = replaced ]; then finish; exit $?; fi
 
 section "Right client: its own credential over verified TLS"
