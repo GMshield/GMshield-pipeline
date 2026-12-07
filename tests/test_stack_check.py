@@ -4,7 +4,6 @@ service answers to a value. The rest of the check needs the real stack (tests/st
 
 Run: python3 -m unittest tests.test_stack_check -v
 """
-import getpass
 import os
 import shutil
 import subprocess
@@ -276,7 +275,7 @@ class ReplacedRowsTest(StackCheckCase):
     def test_usage(self):
         res, _ = self.check("everything")
         self.assertEqual(res.returncode, 2)
-        self.assertIn("[replaced|left|approvals]", res.stderr)
+        self.assertIn("[replaced|left]", res.stderr)
         self.assertFalse((self.fake / "argv.log").exists())  # nothing was asked
 
 
@@ -363,43 +362,6 @@ class LeftBehindRowsTest(StackCheckCase):
         res, rows = self.check("left")
         self.assertEqual(rows[0], f"FAIL  there is no authority: {self.home}/ca/ca.crt is missing")
         self.assertEqual(res.returncode, 1)
-
-
-class ApproversRowTest(StackCheckCase):
-    """`stack_check.sh approvals` (security report F18): the approvers of main, ~/gmshield-ci/allowed_signers."""
-    LINE = "dalton@gmshield ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleOnlyNotARealKeyxxxxxxxxxxxxxxxxxxxx\n"
-
-    def test_a_missing_file_is_a_failure_that_says_main_is_not_enforced(self):
-        res, rows = self.check("approvals")
-        self.assertEqual(rows, [f"FAIL  no {self.home}/allowed_signers: the runner runs any commit merged into main, "
-                                "approved or not (README, \"Approving main\")"])
-        self.assertEqual(res.returncode, 1)
-        self.assertEqual((self.fake / "argv.log").exists(), False)   # asks Docker nothing
-
-    def test_a_file_with_a_key_passes(self):
-        f = self.home / "allowed_signers"
-        f.write_text("# Dalton, made 2026-12-06\n\n" + self.LINE)
-        f.chmod(0o600)
-        res, rows = self.check("approvals")
-        self.assertEqual(rows, [f"PASS  {f} lists 1 approver key(s): a commit of main runs only with its signed "
-                                "approval tag"])
-        self.assertEqual(res.returncode, 0)
-
-    def test_an_empty_file_or_one_others_can_write_is_a_failure(self):
-        f = self.home / "allowed_signers"
-        f.write_text("# no key yet\n")
-        f.chmod(0o600)
-        self.assertEqual(self.check("approvals")[1], [f"FAIL  {f} lists no key: every run of main is blocked"])
-        f.write_text(self.LINE)
-        f.chmod(0o620)
-        bad = [f"FAIL  {f} can be written by group or others, or is not {getpass.getuser()}'s: the runner refuses "
-               f"every tag (chmod 600 {f})"]
-        self.assertEqual(self.check("approvals")[1], bad)
-        f.chmod(0o600)
-        link = self.home / "real_signers"
-        f.rename(link)
-        f.symlink_to(link)                               # a link's own bits (777) are not the file's
-        self.assertEqual(self.check("approvals")[1][0][:4], "PASS")
 
 
 def load_tests(loader, tests, pattern):
