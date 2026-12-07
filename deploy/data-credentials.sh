@@ -464,13 +464,24 @@ backend_started() {   # sets STARTED (the container's start time) or dies: the b
   [ "$running" = true ] && [ -n "$STARTED" ] ||
     die "$BACKEND_CONTAINER is not running: $REDEPLOY_BACKEND first; nothing was changed"
 }
+# Security report F17 part B: a backend the pipeline created since then holds its secrets as files, in its own folder
+# mounted at /run/gmshield/secrets; a key with a file there is read from it (one trailing line end removed, as the
+# backend reads it), any other from the container's environment, as before.
 backend_holds() {   # backend_holds <key>...: 0 when the container was created with the file's value of each key
-  local held k
+  local held k folder v
   held=$(docker inspect "$BACKEND_CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null) ||
     die "cannot read the settings of $BACKEND_CONTAINER; nothing was changed"
+  folder=$(docker inspect "$BACKEND_CONTAINER" --format \
+    '{{range .Mounts}}{{if eq .Destination "/run/gmshield/secrets"}}{{.Source}}{{end}}{{end}}' 2>/dev/null) ||
+    die "cannot read the mounts of $BACKEND_CONTAINER; nothing was changed"
   for k in "$@"; do
-    [ "$(hash_value "$(printf '%s\n' "$held" | sed -n "s/^$k=//p" | tail -n 1)")" = "$(hash_of "$B" "$k")" ] ||
-      { HELD_MISSING=$k; return 1; }
+    if [ -n "$folder" ] && [ -f "$folder/$k" ]; then
+      [ -r "$folder/$k" ] || die "cannot read $folder/$k; nothing was changed"
+      v=$(< "$folder/$k"); v=${v%$'\r'}      # the shell's own read: the value is on no command line
+    else
+      v=$(printf '%s\n' "$held" | sed -n "s/^$k=//p" | tail -n 1)
+    fi
+    [ "$(hash_value "$v")" = "$(hash_of "$B" "$k")" ] || { HELD_MISSING=$k; return 1; }
   done
 }
 start_line() {   # sets KIND (line|none) LEFT UNREADABLE PREV MISMATCH FAILED from the log since $STARTED

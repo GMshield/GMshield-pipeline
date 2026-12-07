@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from gmshield_ci.config import SECRET_FILES
 from tests import parallel
 
 REPO = Path(__file__).resolve().parent.parent
@@ -20,6 +21,8 @@ REDEPLOY = f"(cd {REPO} && python3 -m gmshield_ci redeploy %s)"
 UP = f"bash {REPO}/deploy/stack.sh up"
 # A stand-in for docker, as `stack_check.sh replaced` meets it:
 #   $FAKE/containers/<name>  the env lines the container was created with (absent: no such container)
+#   $FAKE/mounts/<name>      its secrets folder (F17 part B): the host folder, then "false" (read-only) or "true"
+#                            (absent: none mounted)
 #   $FAKE/accepts/<kind>     the one value that service takes now (postgres, redis-backend, redis-worker, qdrant;
 #                            frontend and worker: the backend's check of that service credential)
 #   $FAKE/down/<kind>        present: that service gives no answer
@@ -30,7 +33,11 @@ printf '%s\n' "$*" >> "$FAKE/argv.log"
 case $1 in
   inspect)
     [ -f "$FAKE/containers/$2" ] || exit 1
-    case " $* " in *" --format "*) cat "$FAKE/containers/$2" ;; esac
+    case " $* " in
+      *.Mounts*.Source*) sed -n 1p "$FAKE/mounts/$2" 2>/dev/null ;;
+      *.Mounts*.RW*) sed -n 2p "$FAKE/mounts/$2" 2>/dev/null ;;
+      *" --format "*) cat "$FAKE/containers/$2" ;;
+    esac
     exit 0 ;;
   run) ;;
   *) exit 0 ;;
@@ -88,6 +95,10 @@ ACCEPTS = {"postgres": NOW["db"], "redis-backend": NOW["redis-backend"], "redis-
            "qdrant": NOW["qdrant"], "frontend": NOW["frontend"], "worker": NOW["worker"]}
 # A container holds more than its env file: what its image and the pipeline gave it.
 IMAGE_ENV = "PATH=/usr/local/bin:/usr/bin\nJAVA_HOME=/opt/java\n"
+# The rows of security report F17 part B when every app's container holds its secrets as files.
+FILE_ROWS = [row for app in ("backend", "worker", "frontend") for row in (
+    f"PASS  gmshield-{app} holds no secret of its list in its environment",
+    f"PASS  gmshield-{app} mounts its secrets folder read-only at /run/gmshield/secrets")]
 
 
 class StackCheckCase(unittest.TestCase):
@@ -107,23 +118,49 @@ class StackCheckCase(unittest.TestCase):
             "services:\n  postgres:\n    image: postgres:18@sha256:" + "a" * 64 + "\n"
             "  redis:\n    image: redis:8@sha256:" + "b" * 64 + "\n")
         (self.stack / ".env").write_text(f"POSTGRES_PASSWORD=super\nQDRANT_API_KEY={NOW['qdrant']}\n")
-        for app, text in FILES.items():                      # each container as created from today's file
-            (self.home / "secrets" / f"{app}.env").write_text(text)
-            (self.fake / "containers" / f"gmshield-{app}").write_text(IMAGE_ENV + text)
+        (self.fake / "mounts").mkdir()
+        for app, text in FILES.items():                      # each container as the pipeline creates it from today's
+            (self.home / "secrets" / f"{app}.env").write_text(text)           # file: its secrets as files (F17)
+            self.create(app)
         for kind, value in ACCEPTS.items():
             (self.fake / "accepts" / kind).write_text(value + "\n")
 
+    def create(self, app, as_files=True, writable=False):
+        """The container of `app` as created from its env file now: as the pipeline does since security report F17
+        part B (the secrets of the app's list as files in a folder of its own), or before it (all of it in the
+        environment)."""
+        name = f"gmshield-{app}"
+        lines = (self.home / "secrets" / f"{app}.env").read_text().splitlines()
+        mount = self.fake / "mounts" / name
+        mount.unlink(missing_ok=True)
+        if as_files:
+            folder = self.home / "run-secrets" / f"{app}-1"
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir(parents=True)
+            for line in lines:
+                key, value = line.split("=", 1)
+                if key in SECRET_FILES[app] and value:
+                    (folder / key).write_text(value + "\n")
+            lines = [l for l in lines if l.split("=", 1)[0] not in SECRET_FILES[app]]
+            mount.write_text(f"{folder}\n{'true' if writable else 'false'}\n")
+        (self.fake / "containers" / name).write_text(IMAGE_ENV + "".join(l + "\n" for l in lines))
+
     def holds(self, app, key, value):
         """The container of `app` was created with another value of `key` (its env file was changed since)."""
+        mount = self.fake / "mounts" / f"gmshield-{app}"
+        if mount.exists() and key in SECRET_FILES[app]:
+            (Path(mount.read_text().splitlines()[0]) / key).write_text(value + "\n")
+            return
         f = self.fake / "containers" / f"gmshield-{app}"
         lines = [f"{key}={value}" if l.startswith(f"{key}=") else l for l in f.read_text().splitlines()]
         f.write_text("\n".join(lines) + "\n")
 
     def check(self, *args, **extra):
         env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "GMSHIELD_HOME": str(self.home),
-               "GMSHIELD_STACK": str(self.stack), "FAKE": str(self.fake), "LC_ALL": "C", **extra}
+               "GMSHIELD_STACK": str(self.stack), "FAKE": str(self.fake), "LC_ALL": "C"}
         for name in ("STACK_CHECK_PREFIX", "STACK_CHECK_NETS", "STACK_CHECK_BACKEND"):
             env.pop(name, None)
+        env.update(extra)
         res = subprocess.run(["bash", str(SCRIPT), *(args or ["replaced"])], capture_output=True, text=True, env=env,
                              timeout=120)
         argv = (self.fake / "argv.log").read_text() if (self.fake / "argv.log").exists() else ""
@@ -143,9 +180,10 @@ class ReplacedRowsTest(StackCheckCase):
             "PASS  gmshield-backend holds the GMSHIELD_FRONTEND_CREDENTIAL of backend.env",
             "PASS  the backend accepts the GMSHIELD_FRONTEND_CREDENTIAL that gmshield-frontend and frontend.env hold",
             "PASS  gmshield-backend holds the GMSHIELD_WORKER_CREDENTIAL of backend.env",
-            "PASS  the backend accepts the GMSHIELD_WORKER_CREDENTIAL that gmshield-worker and worker.env hold"])
+            "PASS  the backend accepts the GMSHIELD_WORKER_CREDENTIAL that gmshield-worker and worker.env hold",
+            *FILE_ROWS])
         self.assertEqual(res.returncode, 0, res.stdout)
-        self.assertIn("8 passed, 0 failed, 0 skipped", res.stdout)
+        self.assertIn("14 passed, 0 failed, 0 skipped", res.stdout)
         self.assertNotIn("== Right client", res.stdout)      # `replaced` runs these rows alone
 
     def test_a_replaced_value_refused_and_the_new_one_accepted_and_the_container_to_redeploy(self):
@@ -156,11 +194,11 @@ class ReplacedRowsTest(StackCheckCase):
             "PASS  redis refuses the replaced GMSHIELD_REDIS_PASSWORD that gmshield-worker still holds",
             "PASS  redis accepts the new GMSHIELD_REDIS_PASSWORD of worker.env",
             "FAIL  gmshield-worker still holds a replaced GMSHIELD_REDIS_PASSWORD: " + REDEPLOY % "worker"])
-        self.assertEqual(rows[-1], "NOTE  creating gmshield-worker again (a redeploy or a release) gives it, from "
-                                   "worker.env, a value it was not created with: GMSHIELD_REDIS_PASSWORD")
+        self.assertEqual(rows[-1 - len(FILE_ROWS)], "NOTE  creating gmshield-worker again (a redeploy or a release) "
+                         "gives it, from worker.env, a value it was not created with: GMSHIELD_REDIS_PASSWORD")
         self.assertEqual([r for r in rows if r.startswith("FAIL")], [rows[4]])     # the only failure
         self.assertEqual(res.returncode, 1)
-        self.assertIn("9 passed, 1 failed, 0 skipped", res.stdout)
+        self.assertIn("15 passed, 1 failed, 0 skipped", res.stdout)
 
     def test_every_kind_of_credential_has_the_three_rows(self):
         cases = [("backend", "GMSHIELD_DB_PASSWORD", "postgres", "backend.env", "backend"),
@@ -232,7 +270,8 @@ class ReplacedRowsTest(StackCheckCase):
         res, rows = self.check()
         self.assertIn("SKIP  gmshield-frontend is not deployed here: its GMSHIELD_FRONTEND_CREDENTIAL", rows)
         self.assertEqual(res.returncode, 0)                  # a skip is no failure
-        self.assertIn("7 passed, 0 failed, 1 skipped", res.stdout)
+        self.assertIn("SKIP  gmshield-frontend is not deployed here: its secrets folder", rows)
+        self.assertIn("11 passed, 0 failed, 2 skipped", res.stdout)
         worker = self.home / "secrets" / "worker.env"
         worker.write_text(worker.read_text().replace(f"GMSHIELD_QDRANT_API_KEY={NOW['qdrant']}\n", ""))
         res, rows = self.check()
@@ -260,6 +299,72 @@ class ReplacedRowsTest(StackCheckCase):
                     "value it was not created with: GMSHIELD_ADDED GMSHIELD_BACKEND_URL gmshield_lower"])
                 self.assertEqual(res.returncode, 0)          # a note is judged by no row
         self.assertEqual(set(seen.read_text().split()), {"C"})
+
+    def test_a_container_created_before_secrets_as_files_is_read_from_its_environment_and_named(self):
+        """Security report F17 part B, before the one-time redeploys: the same rows of replaced credentials, read from
+        the environment; the two rows of each app fail and name its redeploy."""
+        for app in FILES:
+            self.create(app, as_files=False)
+        self.holds("worker", "GMSHIELD_REDIS_PASSWORD", OLD)
+        res, rows = self.check()
+        self.assertEqual(rows[2:5], [
+            "PASS  redis refuses the replaced GMSHIELD_REDIS_PASSWORD that gmshield-worker still holds",
+            "PASS  redis accepts the new GMSHIELD_REDIS_PASSWORD of worker.env",
+            "FAIL  gmshield-worker still holds a replaced GMSHIELD_REDIS_PASSWORD: " + REDEPLOY % "worker"])
+        self.assertEqual(rows[-6:], [
+            "FAIL  gmshield-backend holds secrets in its environment (GMSHIELD_DB_PASSWORD GMSHIELD_FRONTEND_CREDENTIAL "
+            "GMSHIELD_REDIS_PASSWORD GMSHIELD_WORKER_CREDENTIAL): " + REDEPLOY % "backend",
+            "FAIL  gmshield-backend has no secrets folder at /run/gmshield/secrets: " + REDEPLOY % "backend",
+            "FAIL  gmshield-worker holds secrets in its environment (GMSHIELD_QDRANT_API_KEY GMSHIELD_REDIS_PASSWORD "
+            "GMSHIELD_WORKER_CREDENTIAL): " + REDEPLOY % "worker",
+            "FAIL  gmshield-worker has no secrets folder at /run/gmshield/secrets: " + REDEPLOY % "worker",
+            "FAIL  gmshield-frontend holds secrets in its environment (GMSHIELD_FRONTEND_CREDENTIAL): "
+            + REDEPLOY % "frontend",
+            "FAIL  gmshield-frontend has no secrets folder at /run/gmshield/secrets: " + REDEPLOY % "frontend"])
+        self.assertEqual(res.returncode, 1)
+
+    def test_a_writable_secrets_folder_is_a_failure(self):
+        self.create("frontend", writable=True)
+        res, rows = self.check()
+        self.assertIn("FAIL  gmshield-frontend mounts its secrets folder writable at /run/gmshield/secrets: "
+                      + REDEPLOY % "frontend", rows)
+        self.assertEqual(res.returncode, 1)
+
+    def test_files_and_settings_compared_with_the_env_file_name_only_what_changed(self):
+        """An empty secret has no file, as the app reads it; a secret changed in the file since is named, from its
+        file in the container's folder; the file's values are never printed."""
+        backend = self.home / "secrets" / "backend.env"
+        backend.write_text(backend.read_text() + "GMSHIELD_MAIL_APP_PASSWORD=\nGMSHIELD_PUBLIC_URL=https://x\n")
+        self.create("backend")
+        self.assertFalse((self.home / "run-secrets" / "backend-1" / "GMSHIELD_MAIL_APP_PASSWORD").exists())
+        res, rows = self.check()
+        self.assertEqual([r for r in rows if r.startswith(("NOTE", "FAIL"))], [])
+        self.assertEqual(res.returncode, 0, res.stdout)
+        backend.write_text(backend.read_text().replace("GMSHIELD_MAIL_APP_PASSWORD=\n",
+                                                       "GMSHIELD_MAIL_APP_PASSWORD=" + "7" * 16 + "\n"))
+        res, rows = self.check()
+        self.assertEqual([r for r in rows if r.startswith("NOTE")], [
+            "NOTE  creating gmshield-backend again (a redeploy or a release) gives it, from backend.env, a value it was "
+            "not created with: GMSHIELD_MAIL_APP_PASSWORD"])
+        self.assertNotIn("7" * 16, res.stdout + res.stderr)
+
+    def test_lists_that_cannot_be_read_are_one_failure_before_both_uses(self):
+        (self.bin / "python3").write_text("#!/bin/sh\necho 'ModuleNotFoundError' >&2\nexit 1\n")
+        (self.bin / "python3").chmod(0o755)
+        res, rows = self.check()
+        failures = [r for r in rows if r.startswith("FAIL")]
+        self.assertEqual(len(failures), 1, rows)
+        self.assertTrue(failures[0].startswith("FAIL  cannot read the apps' secret lists from "))
+        self.assertEqual(rows[0], failures[0])                      # before the comparison and the F17 rows
+        self.assertFalse([r for r in rows if "secrets folder" in r])
+        self.assertNotIn("ModuleNotFoundError", res.stdout)
+        self.assertEqual(res.returncode, 1)
+
+    def test_a_trial_copy_skips_the_secrets_folder_rows(self):
+        res, rows = self.check(STACK_CHECK_PREFIX="trial-")
+        self.assertIn("SKIP  the apps' secrets folders: this run checks a copy of the stack (containers 'trial-*', "
+                      "networks 'gmshield-*'), not production", rows)
+        self.assertFalse([r for r in rows if "secrets folder read-only" in r])
 
     def test_the_credential_goes_to_curl_on_its_standard_input(self):
         """Not into curl's arguments, which the host's process list shows while the probe runs."""

@@ -358,6 +358,25 @@ class TargetTest(unittest.TestCase):
         self.assertEqual(t.credential, "fake=fake")
         self.assertNotIn("fake", repr(t))
 
+    def test_the_credential_from_the_mounted_secrets_folder(self):
+        """Security report F17 part B: the file of the container's own folder, never its environment's leftover."""
+        folder = self.state.parent / "run-secrets" / "backend-1"
+        folder.mkdir(parents=True)
+        (folder / "GMSHIELD_FRONTEND_CREDENTIAL").write_text("from-file=fake\n")
+        mounts = [{"Destination": "/run/gmshield/certs", "Source": "/x/certs", "RW": False},
+                  {"Destination": "/run/gmshield/secrets", "Source": str(folder), "RW": False}]
+        self.docker(**{"gmshield-backend": {"networks": {"gmshield-app": "10.0.0.2"}, "mounts": mounts,
+                                            "env": ["GMSHIELD_FRONTEND_CREDENTIAL=from-env"]}})
+        self.assertEqual(sm2.resolve_target("gmshield-backend", "gmshield-app").credential, "from-file=fake")
+        (folder / "GMSHIELD_FRONTEND_CREDENTIAL").write_bytes(b"crlf=fake\r\n")
+        self.assertEqual(sm2.held_secret("gmshield-backend", "GMSHIELD_FRONTEND_CREDENTIAL"), "crlf=fake")
+        # No file of that name in the folder: the environment (a name not on the service's list)
+        (folder / "GMSHIELD_FRONTEND_CREDENTIAL").unlink()
+        self.assertEqual(sm2.held_secret("gmshield-backend", "GMSHIELD_FRONTEND_CREDENTIAL"), "from-env")
+        self.docker(**{"gmshield-backend": {"networks": {"gmshield-app": "10.0.0.2"}, "mounts": mounts, "env": []}})
+        with self.assertRaisesRegex(sm2.Refused, "GMSHIELD_FRONTEND_CREDENTIAL"):
+            sm2.resolve_target("gmshield-backend", "gmshield-app")
+
     def test_refusals_name_what_is_missing(self):
         self.docker(**{"gmshield-backend": {"networks": {"other": "10.0.0.2"}, "env": []}})
         with self.assertRaisesRegex(sm2.Refused, "no address on network gmshield-app"):
