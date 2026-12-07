@@ -8,8 +8,9 @@ Run as roberto in ~/gmshield-ci/runner by the unit gmshield-monitor (deploy/inst
 
 **Checks** (each failing part is one problem, `<code>:<part>`; ids and counts only):
 - `app.down`: an expected container is missing, stopped, restarting or Docker-unhealthy, or the backend's or the
-  frontend's HTTP health fails, probed once from inside its network (curl -m 10 in the ZAP image, as the deploy
-  probes it, with no health check of its own and no wait loop);
+  frontend's health fails, probed once from inside its network (curl -m 10 in the ZAP image, as the deploy
+  probes it, with no health check of its own and no wait loop; the backend's over HTTPS on 8443, verified against
+  certs/backend/ca.crt, `ca_missing` when that file is not there);
 - `unit.down`: an expected systemd unit is not active (the backup timer and gmshield-egress.service, which loads the
   outbound filter before Docker, count once their unit file is installed), or /srv/gmshield is not mounted;
 - `disk.full`: the root volume or /srv/gmshield above 85% used;
@@ -112,9 +113,12 @@ from .backups import POSTGRES, Result, Shell, file_lock
 from .config import Settings
 
 CONTAINERS = ("postgres", "redis", "qdrant", "registry", "gmshield-backend", "gmshield-frontend", "gmshield-worker")
-# From each app's .gmshield/pipeline.toml: its first production network, its port and health_path.
-HEALTH = (("gmshield-backend", "gmshield-app", "http://gmshield-backend:8080/actuator/health"),
-          ("gmshield-frontend", "gmshield-edge", "http://gmshield-frontend:3000/api/health"))
+# From each app's .gmshield/pipeline.toml: its first production network, its health_scheme, port and health_path,
+# and for HTTPS the certificates folder whose ca.crt the probe verifies the app against (L9 part B: the backend
+# serves HTTPS only, its leaf names gmshield-backend).
+HEALTH = (("gmshield-backend", "gmshield-app", "https://gmshield-backend:8443/actuator/health", "backend"),
+          ("gmshield-frontend", "gmshield-edge", "http://gmshield-frontend:3000/api/health", None))
+PROBE_CA = "/certs/ca.crt"                 # where the probe sees the authority's certificate
 UNITS = ("ollama", "gmshield-ci.timer", "gmshield-dashboard", "ai-healthcheck.timer")
 BACKUP_TIMER = "gmshield-backup.timer"
 # deploy/secure-network.sh: it loads the outbound filter before Docker. Failed, Docker still starts, unfiltered.
@@ -402,10 +406,14 @@ def check_containers(ctx: Context, survey: Survey) -> None:
             up.add(name)
             continue
         survey.findings.append(Finding("app.down", name, {"reason": reason}))
-    for name, network, url in HEALTH:
+    for name, network, url, ca_folder in HEALTH:
         if name not in up:
             continue                                     # already down: its probe would say nothing more
-        rc = probe(ctx, name, network, url)
+        ca = ctx.s.certs_dir / ca_folder / "ca.crt" if ca_folder else None
+        if ca is not None and not ca.is_file():          # the next deploy's probe would fail the same way
+            survey.findings.append(Finding("app.down", name, {"reason": "ca_missing"}))
+            continue
+        rc = probe(ctx, name, network, url, ca)
         if rc in DOCKER_ERRORS:                           # the probe did not start (image or network gone)
             survey.unknown.add("app.down")
             survey.unjudged_parts.add(name)
@@ -414,13 +422,18 @@ def check_containers(ctx: Context, survey: Survey) -> None:
             survey.findings.append(Finding("app.down", name, {"reason": "health_failed", "probeExit": rc}))
 
 
-def probe(ctx: Context, name: str, network: str, url: str) -> int:
-    """The app's health URL, once, from inside its network (the deploy's probe: the ZAP image's curl)."""
+def probe(ctx: Context, name: str, network: str, url: str, ca: Path | None = None) -> int:
+    """The app's health URL, once, from inside its network (the deploy's probe: the ZAP image's curl).
+
+    With `ca` (HTTPS), only that certificate is mounted and curl verifies the chain and the host name against it.
+    """
     probe_name = f"gmshield-monitor-probe-{name}-{os.getpid()}"
+    mount = ["--mount", f"type=bind,src={ca},dst={PROBE_CA},readonly"] if ca is not None else []
+    verify = ["--cacert", PROBE_CA] if ca is not None else []
     r = ctx.run(["docker", "run", "--rm", "--name", probe_name, "--label", "gmshield.monitor=1",
                  "--cgroup-parent", ctx.s.ci_slice, "--network", network, "--no-healthcheck", "--pull", "never",
-                 "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--memory", "128m",
-                 "--entrypoint", "curl", ctx.s.images["zap"], "-fsS", "-m", "10", "-o", "/dev/null", url],
+                 "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--memory", "128m", *mount,
+                 "--entrypoint", "curl", ctx.s.images["zap"], "-fsS", "-m", "10", *verify, "-o", "/dev/null", url],
                 PROBE_TIMEOUT)
     if r.rc == 124:                                       # the client was killed: the container may still run
         ctx.run(["docker", "rm", "-f", probe_name], PROBE_RM_TIMEOUT)

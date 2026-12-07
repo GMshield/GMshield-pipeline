@@ -383,7 +383,10 @@ Options: `--backend-container` and `--network` (defaults `gmshield-backend`, `gm
 `gm27-backend` and `gm27-app` for a temporary develop stack), `--questions` (another set, for a
 trial), `--skip-burst` (no burst; the burst gate is then not met). The backend's address and the
 frontend's service credential are read from the container (`docker inspect`) at run time; the
-credential is never printed or written.
+credential is never printed or written. The backend is called over HTTPS only (L9 part B):
+`https://<backend container>:8443` sent to the container's address on the network, the leaf verified (chain and
+the container's name, TLS 1.3) against `~/gmshield-ci/certs/backend/ca.crt`; without that file the run does not
+start. SM-1 and the sample library call it the same way.
 
 The result goes to `~/gmshield-ci/artifacts/quality/sm2/<UTC yyyy-mm-dd-HHMMSS>-<backend release>/`:
 `result.json` (per question: turn id, verdict and reason, timings, cited references with their pages,
@@ -514,7 +517,7 @@ per run. The seventh check, `security.events`, is security report F12's (below t
 
 | Code | Fails when | Part |
 |---|---|---|
-| `app.down` | `postgres`, `redis`, `qdrant`, `registry`, `gmshield-backend`, `gmshield-frontend` or `gmshield-worker` is missing, stopped, restarting or Docker-unhealthy; or the health URL of the backend (`/actuator/health` on `gmshield-app`) or the frontend (`/api/health` on `gmshield-edge`) fails, probed once with `curl -m 10` from the ZAP image inside the app's network, as the deploy probes it (a probe Docker cannot start, exit 125 to 127, is the line `app.unknown`: not judged); a Docker that gives no container state at all is one problem | the container, or `docker` (`reason: docker_unanswered`) |
+| `app.down` | `postgres`, `redis`, `qdrant`, `registry`, `gmshield-backend`, `gmshield-frontend` or `gmshield-worker` is missing, stopped, restarting or Docker-unhealthy; or the health URL of the backend (`https://gmshield-backend:8443/actuator/health` on `gmshield-app`, verified against `~/gmshield-ci/certs/backend/ca.crt`, L9 part B; `reason: ca_missing` without that file) or the frontend (`/api/health` on `gmshield-edge`) fails, probed once with `curl -m 10` from the ZAP image inside the app's network, as the deploy probes it (a probe Docker cannot start, exit 125 to 127, is the line `app.unknown`: not judged); a Docker that gives no container state at all is one problem | the container, or `docker` (`reason: docker_unanswered`) |
 | `unit.down` | `ollama`, `gmshield-ci.timer`, `gmshield-dashboard`, `ai-healthcheck.timer` (and, once each is installed, `gmshield-backup.timer` and `gmshield-egress.service`, which loads the outbound filter before Docker) is not active, or `/srv/gmshield` is not mounted | the unit, or `/srv/gmshield` |
 | `disk.full` | `/` or `/srv/gmshield` above 85% used (`/srv/gmshield` not mounted: not judged) | the mount, with `usedPercent` |
 | `cert.expiring` | the authority or a leaf under `~/gmshield-ci/{ca,certs}` expires within 30 days, or cannot be read (`reason: unreadable`) | `authority` or the service, with `daysLeft` |
@@ -1241,25 +1244,37 @@ folder's `ca.crt`) and exits 1, or says that nothing is pending and exits 0. It 
 asks, so it shows what a merge added (a new leaf, a new client folder) before anything is written; the
 modes `issue` also sets are not looked at.
 
-**The backend's HTTPS listener (L9 part A).** `certs.sh issue` also puts a 365-day leaf named
+**The backend serves HTTPS only (L9).** `certs.sh issue` also puts a 365-day leaf named
 `gmshield-backend` in `~/gmshield-ci/certs/backend/`. Its key is mode 644: the backend runs as uid 10001
 with no capability and reads the file as mounted, and on the host the folder `certs/` is mode 700, so only
-roberto and root reach it. A backend whose contract sets `GMSHIELD_HTTPS_PORT=8443` serves HTTPS (TLS 1.3)
-on that port beside HTTP on 8080, and refuses to start without the leaf. The frontend and the worker call
-`https://gmshield-backend:8443` and verify it against their `ca.crt`. In order:
+roberto and root reach it. The backend's contract sets `GMSHIELD_HTTPS_PORT=8443`, and the backend refuses
+to start without the leaf. Part A (released 2026-12-07) served HTTPS on 8443 beside HTTP on 8080; part B
+serves HTTPS only outside test mode (TLS 1.3, nothing on 8080), and its contract has `port = 8443` and
+`health_scheme = "https"`. The frontend and the worker call `https://gmshield-backend:8443` and verify it
+against their `ca.crt`; so does every probe of the pipeline: the deploy's health check (`ca.crt` of the
+backend's folder), the monitor's `app.down`, `stack_check.sh`, SM-2, SM-1 and the sample library. ZAP scans
+`https://gmshield-backend:8443` after a deploy; it does not verify the target's leaf, so it needs no `ca.crt`
+(the health probe before it does). Test mode keeps HTTP 8080 beside 8443 for its fixed stand-in addresses
+(`http://stand-in-backend:8080`): staging, the end-to-end test, the leak test and SM-1 part A are unchanged.
+In order:
 
 1. `bash deploy/certs.sh issue`, before the release of the first backend that sets the port (without the
-   leaf that deploy fails and rolls back).
-2. After that backend's release: `bash deploy/data-credentials.sh`. It moves `GMSHIELD_BACKEND_URL` in
-   `frontend.env` and `worker.env` to HTTPS only when the `gmshield-backend` container declares the port;
-   before that it changes nothing. An address edited by hand is kept.
+   leaf that deploy fails and rolls back). Done for part A.
+2. `bash deploy/data-credentials.sh`. It writes only `https://gmshield-backend:8443` as `GMSHIELD_BACKEND_URL`
+   in `frontend.env` and `worker.env`, and moves the old default `http://gmshield-backend:8080` to it. An
+   address edited by hand is kept.
 3. The frontend and the worker take the new address when their container is created again, at their next
    release (a container keeps the settings it was created with). A rollback restores the previous
    container with the address it had.
-4. `bash tests/stack_check.sh` then checks the listener from `gmshield-app` and `gmshield-work`.
+4. Part B is two pull requests, in this order: this pipeline first (its probes use HTTPS, which the part A
+   backend already serves), then the backend's release with part B. Between the two, `bash tests/stack_check.sh`
+   passes every row but the 8080 row ("gmshield-backend:8080 still answers ... (expected until the backend
+   release with L9 part B)"); after the backend's release every row passes. `bash tests/stack_check.sh https`
+   runs the backend's HTTPS rows alone, in seconds. A rollback of the part B backend restores the previous
+   container, which serves both ports, so every probe still passes.
 
 Renewing the backend's leaf (`issue --renew`) takes effect at the backend's next start:
-`docker restart gmshield-backend`. HTTP on 8080 stays until part B removes it.
+`docker restart gmshield-backend`.
 
 **The authority's key off the server (security report F10).** `~/gmshield-ci/ca/ca.key` signs every leaf and is
 valid until 2036, but it is needed only to sign: once a year for the renewal, or for a leaf a merge adds. Between
@@ -1348,8 +1363,8 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
    then `tests/qdrant_owner_trial.sh`: Qdrant on a volume the previous setup wrote, and back). Four kinds of
    row keep the check honest about the server:
    - *The apps' health.* The backend's and the frontend's health addresses must answer from inside their
-     networks (`gmshield-app`, `gmshield-edge`; the names and addresses are the monitor's, `HEALTH` in
-     `gmshield_ci/monitor.py`): every other row can pass while an app is down. An app that is not deployed
+     networks (`gmshield-app`, `gmshield-edge`; the names, addresses and the backend's `ca.crt` are the
+     monitor's, `HEALTH` in `gmshield_ci/monitor.py`): every other row can pass while an app is down. An app that is not deployed
      is a SKIP, and against a trial copy, which has nothing to do with production's apps, the rows are one
      SKIP.
    - *Replaced credentials (security report F5).* For each app, the value its container was created with
@@ -1379,10 +1394,11 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
      `tests/stack_trial.sh` takes its throwaway authority's key off (`certs.sh authority-off`, pasting the key
      file) before its first check, so the trial proves it.
 
-The apps publish no host port. To reach one by hand, use its address on `gmshield-app` from the server
-(`curl http://$(docker inspect -f '{{(index .NetworkSettings.Networks "gmshield-app").IPAddress}}'
-gmshield-backend):8080/actuator/health`), or from the workstation forward to that address
-(`ssh -N -L 8080:<that address>:8080 roberto-server`; the frontend likewise on port 3000).
+The apps publish no host port. To reach one by hand, use its address on `gmshield-app` from the server,
+verified by name (`curl --cacert ~/gmshield-ci/certs/backend/ca.crt --resolve gmshield-backend:8443:$(docker
+inspect -f '{{(index .NetworkSettings.Networks "gmshield-app").IPAddress}}' gmshield-backend)
+https://gmshield-backend:8443/actuator/health`), or from the workstation forward to that address
+(`ssh -N -L 8443:<that address>:8443 roberto-server`; the frontend likewise on port 3000, over HTTP).
 
 ## Replacing secrets (security report F5)
 

@@ -409,6 +409,9 @@ def signed_out_check(run: "Run", net: str, base: str, ca: Path | None, log: Path
 
 
 def _zap(run: "Run", network: str, base: str, outdir: Path, active: bool, session: ScanSession | None = None):
+    # An https base (health_scheme = "https", the backend since L9 part B) needs no certificate here: ZAP does not
+    # verify the target's leaf (checked on 2026-12-07 with ZAP 2.17.0: a TLS 1.3 leaf of a private authority scanned
+    # without its ca.crt). The health probe before the scan is what verifies the leaf against the authority.
     c, lim = run.contract, run.s.limits
     session = session if active else None      # never a signed-in production scan
     outdir.mkdir(parents=True, exist_ok=True)
