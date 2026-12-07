@@ -560,6 +560,29 @@ class BackupsTest(unittest.TestCase):
         self.assertIn("ON_ERROR_STOP=1", psql)
         self.assert_no_secret_anywhere()
 
+    def test_the_previous_master_key_reaches_the_restore_test_only_while_a_rotation_holds_one(self):
+        """F6 part B: while backend.env holds GMSHIELD_VAULT_PREVIOUS_MASTER_KEY, older data keys open under it."""
+        backend_env = self.home / "secrets" / "backend.env"
+        key = "GMSHIELD_VAULT_PREVIOUS_MASTER_KEY"
+        for previous, passed in ((None, False), ("", False), ("previous-SECRET", True)):
+            with self.subTest(previous=previous):
+                text = "".join(f"{k}={v}\n" for k, v in BACKEND_SECRETS.items())
+                if previous is not None:
+                    text += f"{key}={previous}\n"
+                backend_env.write_text(text)
+                self.backed_up()
+                calls_before = len(self.shell.calls)
+                self.assertEqual(backups.restore_test(self.ctx, poll_lock_wait=0), backups.EXIT_OK)
+                backend, env = next((cmd, env) for cmd, env in self.shell.calls[calls_before:]
+                                    if cmd[:2] == ["docker", "run"] and cmd[-1] == BACKEND_IMAGE_ID)
+                self.assertEqual(env["GMSHIELD_VAULT_MASTER_KEY"], "master-SECRET")
+                self.assertEqual(env.get(key), previous if passed else None)
+                self.assertEqual(key in option(backend, "-e"), passed)      # its name only, never its value
+                for cmd, _ in self.shell.calls:
+                    self.assertNotIn("previous-SECRET", " ".join(cmd))
+                self.assertNotIn("previous-SECRET", self.out.getvalue())
+                self.assert_no_secret_anywhere()
+
     def test_a_failed_check_alerts_with_its_code_and_still_removes_everything(self):
         self.backed_up()
         cases = {74: ({"event": "restore_check.failed", "code": "count_mismatch", "codes": "count_mismatch",
