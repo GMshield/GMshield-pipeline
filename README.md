@@ -1237,8 +1237,9 @@ must sign (`--renew`, a missing or foreign leaf, a new service) stops before wri
 - *What the check shows:* the full `tests/stack_check.sh` has the key row as FAIL until `authority-off` has run,
   and again during each renewal, between `authority-on` and `authority-off`.
 - *A lost copy:* without the password-manager entry no leaf can be signed again: no renewal, no new service. The
-  way out is a new authority and new leaves for every service and client (replacing the private authority,
-  security report F5 part C). The backups (the database and the files volume) never include `~/gmshield-ci/ca`, so
+  way out is a new authority and new leaves for every service and client: `certs.sh authority-new` ("Replacing
+  secrets", "The private authority (part C)"), which never needs the old key. The backups (the database and
+  the files volume) never include `~/gmshield-ci/ca`, so
   they hold no copy either: keep the entry with the vault keys' copy.
 
 **Ollama (AD-29).** `sudo bash deploy/secure-ollama.sh plan|apply|status` (after `stack.sh up`, since
@@ -1324,7 +1325,8 @@ gmshield-backend):8080/actuator/health`), or from the workstation forward to tha
 
 Part A: the credentials `deploy/data-credentials.sh` writes. Two commands replace one, with no hand edit and
 no release. Part B, after them: the secrets a provider issues ("A provider's secret"), the backup password
-("The backup password") and the tunnel token (`docs/LAUNCH-READINESS.md`, "Tunnel token"). On roberto-server
+("The backup password") and the tunnel token (`docs/LAUNCH-READINESS.md`, "Tunnel token"). Part C: the
+private authority and every leaf ("The private authority (part C)"). On roberto-server
 they are all for Dalton to run (an AI session never rotates or redeploys there), as roberto (never with sudo:
 the commands refuse root, whose files would be closed to roberto), with the full paths below. The one exception
 is the tunnel token: its file belongs to the `cloudflared` image's user, so its rotation writes it with `sudo tee`.
@@ -1352,7 +1354,7 @@ is the tunnel token: its file belongs to the `cloudflared` image's user, so its 
 | `~/stack/redis-users.acl` | `redis-backend`, `redis-worker`, `redis-probe` | The file holds SHA-256 hashes of 32 random bytes, not the passwords; rotate when the folder was exposed, not for the hashes alone |
 | `~/gmshield-ci/secrets/backup.env` | | `backup-password begin`, then `finish` ("The backup password"); the R2 token, when the off-site copy is set: a new token in Cloudflare, `bash ~/gmshield-ci/runner/deploy/backup-secrets.sh --offsite`, then the old token deleted |
 | `~/stack/cloudflared.token` | | Cloudflare's "Rotate token" (`docs/LAUNCH-READINESS.md`, "Tunnel token") |
-| `~/gmshield-ci/ca/ca.key` | | Not yet: replacing the private authority has a spec of its own. Between renewals the key is not on the server ("The authority's key off the server", above) |
+| `~/gmshield-ci/ca/ca.key` | | The whole authority and every leaf: `certs.sh authority-new` ("The private authority (part C)", below). Between renewals the key is not on the server ("The authority's key off the server", above) |
 
 **Pause CI first.** `redeploy` takes the pipeline's lock without waiting, and the poller takes it every minute:
 a run of `develop` that starts between two steps makes the next redeploy answer "try again" while the app is
@@ -1559,8 +1561,65 @@ launch plan (`docs/LAUNCH-READINESS.md`, "Tunnel token"): Cloudflare's "Rotate t
 existing replicas", the new token into the file, `cloudflared` restarted, and exactly one connector checked.
 
 **Not here.** The vault's master and index keys cannot be replaced yet (security report F6). The Postgres
-superuser's password is never replaced: it has no network login. Replacing the private authority
-(`~/gmshield-ci/ca/ca.key`) has a spec of its own.
+superuser's password is never replaced: it has no network login. The private authority
+(`~/gmshield-ci/ca/ca.key`) is replaced whole, with every leaf ("The private authority (part C)", next).
+
+### The private authority (part C)
+
+`~/gmshield-ci/ca/ca.key` signs every leaf (Postgres, Redis, Qdrant, the backend) and its `ca.crt` is trusted by
+every app. Replace it when its key has leaked or may have (a copy of `~/gmshield-ci/ca`, of the password-manager
+entry, or of a terminal that showed it), when the password-manager copy is lost (no renewal is possible without
+it), or when the authority nears its expiry (2036): the monitor's `cert.expiring` mails it 30 days ahead, and
+`certs.sh check` and the deploy's warnings say "a new authority is needed" and name `authority-new`. `bash ~/gmshield-ci/runner/deploy/certs.sh authority-new` builds a new
+authority and a new leaf for every service in `~/gmshield-ci/.authority-new`, with the names, lifetimes, modes and
+curve of `issue`, checks that each leaf chains to the new authority, and only then swaps them in at once: every
+`certs/<service>/` leaf and `ca.crt` first, `ca/` last. There is no period where both authorities are trusted
+(the usual reason is a leaked key), and the old key and leaves are removed from their folders (unlinked, not
+shredded: the old key counts as exposed anyway, which is why it is replaced). The old key is never needed: it
+may be off the server. It restarts nothing.
+
+For Dalton, on roberto-server, as roberto, one command after the other. Start when no ingestion or other worker
+job is running (the worker is refused from step 3 until its redeploy), and look for failed jobs afterwards:
+
+1. `touch ~/gmshield-ci/PAUSED`, and wait until `systemctl is-active gmshield-ci` answers `inactive` (as in
+   "Pause CI first", above: a run in the middle makes a redeploy answer "try again").
+2. `bash ~/gmshield-ci/runner/deploy/certs.sh authority-new`, and type `replace` when it asks (anything else
+   changes nothing; without a terminal it needs `--yes`). Nothing is down yet: the running services and apps keep
+   what they loaded. It prints the next steps.
+3. `bash ~/gmshield-ci/runner/deploy/stack.sh up`. Postgres, Redis and Qdrant are created again with the new
+   leaves (their stamp covers `tls.crt`, `tls.key` and `ca.crt`), and the backend is restarted. The outage starts
+   here.
+4. In `~/gmshield-ci/runner`: `python3 -m gmshield_ci redeploy backend`, then `python3 -m gmshield_ci redeploy
+   worker`, then `python3 -m gmshield_ci redeploy frontend`. Each app reads its leaf and `ca.crt` at start; until
+   its redeploy, an app that still trusts the old authority is refused by the services that present the new
+   leaves. Expect a minute or two of errors between step 3 and the last redeploy. Run the redeploys right
+   after `stack.sh up`: the running apps trust the old authority until they are redeployed.
+5. `bash ~/gmshield-ci/runner/tests/stack_check.sh`: no FAIL but the key row (the new `ca.key` is on the server
+   until step 6), and `bash ~/gmshield-ci/runner/deploy/certs.sh check`: "ok", every leaf and copy from the new
+   `ca.crt`, no WARNING.
+6. Store the new key: open `~/gmshield-ci/ca/ca.key` (`cat`, in a session nobody records) and copy the whole file
+   into a **new** password-manager entry ("GMshield private authority key", with the date); clear the scrollback
+   and the clipboard as in "The authority's key off the server". Then
+   `bash ~/gmshield-ci/runner/deploy/certs.sh authority-off` and paste that new entry back. Then
+   `bash ~/gmshield-ci/runner/tests/stack_check.sh left`: every row PASS.
+7. Delete the old authority's entry from the password manager, last: until step 6 has passed it is the only
+   stored copy of any authority.
+8. `rm ~/gmshield-ci/PAUSED`.
+
+*When it stops.* Before the swap (a failed `openssl`, Ctrl-C), `ca/` and `certs/` are as they were and the staging
+folder is removed: run it again. Once the swap has started it ignores Ctrl-C and hang-ups; if it is killed anyway
+(a power cut), leaves from two authorities may be in place: `certs.sh pending` names each leaf that does not chain
+and says the replacement is unfinished, `certs.sh issue` refuses, and `certs.sh check` warns about each leaf or
+`ca.crt` copy that is not from `ca/ca.crt`. Run `authority-new` again: it asks for `replace` again and finishes
+the swap with the set it staged, not a new one. A `stack.sh up` or redeploy that fails is run again once its
+cause is fixed, as in "When a step fails or stops"; a rollback brings back a container that trusts nothing it can
+reach, so the way out is forward.
+
+*What was tested.* `tests/test_certs.py`, with the real openssl in a throwaway home: the key on the server and off
+it, a refused confirmation (no terminal without `--yes`, a word other than `replace` from a terminal), no
+authority yet, an `openssl` that fails while staging, a swap killed half-way and finished by a rerun, the modes
+afterwards, no file holding the old key, and `authority-off` and `authority-on` with the new key. Not run against
+the live stack: `tests/stack_trial.sh` does not replace its authority.
 
 ### Secrets left behind (security report F10)
 

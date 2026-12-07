@@ -16,6 +16,16 @@
 #                                         the tests and tests/stack_trial.sh feed it standard input)
 #   bash deploy/certs.sh authority-on     puts the key back from a paste (without echo) for a renewal or a new
 #                                         leaf, only when its public key is ca.crt's; written mode 600
+#   bash deploy/certs.sh authority-new [--yes]
+#                                         replaces the authority (security report F5 part C: a leaked key, or the
+#                                         authority close to expiry): a new authority and a new leaf for every
+#                                         service, built and verified in a staging folder, then swapped in at once
+#                                         (every leaf and ca.crt copy first, ca/ last). No period where both are
+#                                         trusted, no copy of the old key kept; the old key is never needed (it may
+#                                         be off the server). Asks for the word `replace` from a terminal; without
+#                                         one it needs --yes. A swap that was interrupted is finished by running it
+#                                         again (`issue` refuses and `pending` says so meanwhile). Restarts nothing:
+#                                         it prints the commands that load the new set
 #
 # The key away: ca.crt is there and ca.key is not. `check`, `pending` and an `issue` with nothing to sign work as
 # before; an `issue` that must sign (`--renew`, a missing or foreign leaf) stops before writing anything and names
@@ -46,11 +56,14 @@ WARN_DAYS=30
 SERVERS=(postgres redis qdrant)      # a leaf each; host names: the service, localhost, 127.0.0.1
 APPS=(backend)                       # a leaf each, named gmshield-<app> (the container), key readable by its user
 CLIENTS=(worker frontend)            # the authority's certificate only
+STAGE=$CI_HOME/.authority-new        # authority-new builds the new set here (same filesystem: the swap is renames)
+RUNNER=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
-usage() { echo "Usage: $0 {issue [--renew]|check|pending|authority-off|authority-on}" >&2; exit 2; }
-CMD=${1:-}; RENEW=0
+usage() { echo "Usage: $0 {issue [--renew]|check|pending|authority-off|authority-on|authority-new [--yes]}" >&2; exit 2; }
+CMD=${1:-}; RENEW=0; YES=0
 case $CMD in
   issue) [ $# -le 2 ] || usage; [ "${2:-}" = "" ] || [ "${2:-}" = --renew ] || usage; [ "${2:-}" = --renew ] && RENEW=1 ;;
+  authority-new) [ $# -le 2 ] || usage; [ "${2:-}" = "" ] || [ "${2:-}" = --yes ] || usage; [ "${2:-}" = --yes ] && YES=1 ;;
   check|pending|authority-off|authority-on) [ $# -eq 1 ] || usage ;;
   *) usage ;;
 esac
@@ -65,6 +78,9 @@ ca_ok() { [ -s "$CA_DIR/ca.key" ] && [ -s "$CA_DIR/ca.crt" ]; }
 ca_away() { [ ! -e "$CA_DIR/ca.key" ] && [ -s "$CA_DIR/ca.crt" ] && openssl x509 -in "$CA_DIR/ca.crt" -noout 2>/dev/null; }
 ca_half() { [ -e "$CA_DIR/ca.key" ] || [ -e "$CA_DIR/ca.crt" ]; }
 ON="bash $0 authority-on"
+NEW="bash $0 authority-new"
+# A replacement staged in full (authority-new) and not yet swapped in completely.
+staged() { [ -f "$STAGE/ready" ]; }
 make_ca() {
   install -d -m 700 "$CA_DIR"
   openssl req -x509 "${EC[@]}" -keyout "$CA_DIR/ca.key.tmp" -out "$CA_DIR/ca.crt.tmp" -days "$CA_DAYS" \
@@ -118,6 +134,7 @@ to_sign() {
 cmd_issue() {
   local svc n=0 total=$((1 + ${#SERVERS[@]} + ${#APPS[@]} + ${#CLIENTS[@]})) sign
   command -v openssl >/dev/null || die "openssl is missing"
+  staged && die "a replacement of the authority is unfinished (leaves from two authorities may be in place): finish it with $NEW"
   if ca_away; then              # before anything is written: never half a renewal, never a new authority
     sign=$(to_sign | xargs)
     [ -z "$sign" ] || die "the authority's key is off the server, and these leaves need it: $sign. Put it back first: $ON (then issue again, then authority-off)"
@@ -159,6 +176,7 @@ cmd_pending() {
   local svc
   PENDING=0
   command -v openssl >/dev/null || die "openssl is missing"
+  if staged; then would "finish the replacement of the authority staged in $STAGE: $NEW (issue refuses until then)"; fi
   if ca_ok || ca_away; then :
   elif ca_half; then die "$CA_DIR holds half an authority: issue would stop there; move it aside"
   else would "create the authority: $CA_DIR/ca.key and ca.crt"; fi
@@ -274,16 +292,123 @@ cmd_check() {
     if [ -z "$end" ]; then echo "WARNING: $f is not a readable certificate"; warned=1; continue; fi
     if ! openssl x509 -in "$f" -noout -checkend $((WARN_DAYS * 86400)) >/dev/null 2>&1; then
       if [ "$f" = "$CA_DIR/ca.crt" ]; then
-        echo "WARNING: the authority $f expires on $end (within $WARN_DAYS days): a new authority is needed"
+        echo "WARNING: the authority $f expires on $end (within $WARN_DAYS days): a new authority is needed: bash ~/gmshield-ci/runner/deploy/certs.sh authority-new (README, \"The private authority (part C)\")"
       else
         echo "WARNING: $f expires on $end (within $WARN_DAYS days): run deploy/certs.sh issue --renew, then deploy/stack.sh up"
       fi
       warned=1
     fi
+    # A leaf of another authority (an old one after authority-new, a swap that was interrupted) is no valid leaf.
+    if [ "$f" != "$CA_DIR/ca.crt" ] && [ -s "$CA_DIR/ca.crt" ] &&
+       ! openssl verify -no_check_time -CAfile "$CA_DIR/ca.crt" "$f" >/dev/null 2>&1; then
+      echo "WARNING: $f is not signed by the authority $CA_DIR/ca.crt: run deploy/certs.sh pending"; warned=1
+    fi
+  done
+  for f in "$CERTS"/*/ca.crt; do
+    [ -f "$f" ] && [ -s "$CA_DIR/ca.crt" ] || continue
+    if ! cmp -s "$CA_DIR/ca.crt" "$f"; then
+      echo "WARNING: $f is not the authority's certificate $CA_DIR/ca.crt: run deploy/certs.sh pending"; warned=1
+    fi
   done
   if [ "$count" = 0 ]; then echo "WARNING: no certificates under $CI_HOME (run deploy/certs.sh issue)"; return 0; fi
-  [ "$warned" = 1 ] || echo "ok: $count certificates valid for more than $WARN_DAYS days"
+  [ "$warned" = 1 ] || echo "ok: $count certificates valid for more than $WARN_DAYS days, every leaf and copy from $CA_DIR/ca.crt"
   return 0
+}
+
+# ---- a new authority (security report F5 part C)
+# confirm <what>: the word `replace` from a terminal, or --yes. Anything else: exit 1, nothing changed.
+confirm() {
+  local word=""
+  [ "$YES" = 1 ] && return 0
+  [ -t 0 ] || die "authority-new asks for confirmation from a terminal; without one, run it with --yes. Nothing was changed"
+  echo "$1" >&2
+  echo "Every app is refused by the data services and by the backend until each has loaded the new set (the commands follow)." >&2
+  printf 'Type replace to go on: ' >&2
+  IFS= read -r word || true
+  [ "$word" = replace ] || die "not confirmed: nothing was changed"
+}
+
+# stage_all: the new authority and every leaf and ca.crt copy in $STAGE, each verified, then the marker `ready`.
+# It reuses the functions of `issue` by pointing CA_DIR and CERTS at the staging folder.
+stage_all() {
+  local svc old_ca=$CA_DIR old_certs=$CERTS old_pub new_pub
+  rm -rf "$STAGE"
+  install -d -m 700 "$STAGE"
+  trap 'rm -rf "$STAGE"' EXIT     # a failure or an interrupt before `ready` leaves no staging folder
+  CA_DIR=$STAGE/ca; CERTS=$STAGE/certs
+  make_ca
+  for svc in "${SERVERS[@]}"; do
+    service_dir "$svc"; make_leaf "$svc" "DNS:$svc,DNS:localhost,IP:127.0.0.1" "$svc" 600; copy_ca "$svc" || true
+    leaf_ok "$svc" || die "the new $svc certificate does not verify against the new authority"
+  done
+  for svc in "${APPS[@]}"; do
+    service_dir "$svc"; make_leaf "$svc" "DNS:gmshield-$svc" "gmshield-$svc" 644; copy_ca "$svc" || true
+    app_leaf_ok "$svc" || die "the new $svc certificate does not verify against the new authority"
+  done
+  for svc in "${CLIENTS[@]}"; do service_dir "$svc"; copy_ca "$svc" || true; done
+  for svc in "${SERVERS[@]}" "${APPS[@]}" "${CLIENTS[@]}"; do
+    ca_copied "$svc" || die "the new ca.crt of $svc is not the new authority's"
+  done
+  old_pub=$(openssl x509 -in "$old_ca/ca.crt" -noout -pubkey 2>/dev/null) || old_pub=""
+  new_pub=$(openssl x509 -in "$CA_DIR/ca.crt" -noout -pubkey 2>/dev/null) || new_pub=""
+  [ -n "$new_pub" ] && [ "$new_pub" != "$old_pub" ] || die "the new authority's public key could not be read or is the old one"
+  CA_DIR=$old_ca; CERTS=$old_certs
+  sync                            # the staged files are on the disk before `ready` says they are complete
+  : > "$STAGE/ready"
+  trap - EXIT
+}
+
+# swap_in: every staged leaf and ca.crt copy into its folder, then ca/ last. Renames only; whatever is still in
+# $STAGE is what is left to move, so a rerun after an interruption goes on from there.
+swap_in() {
+  local svc f
+  trap '' INT HUP TERM            # once started, the swap runs to its end
+  for svc in "${SERVERS[@]}" "${APPS[@]}" "${CLIENTS[@]}"; do
+    service_dir "$svc"
+    for f in tls.key tls.crt ca.crt; do
+      if [ -e "$STAGE/certs/$svc/$f" ]; then mv -f "$STAGE/certs/$svc/$f" "$CERTS/$svc/$f"; fi
+    done
+  done
+  install -d -m 700 "$CA_DIR"; chmod 700 "$CA_DIR"
+  rm -f "$CA_DIR"/.ca.key.*        # a copy of the old key that authority-on may have left
+  for f in ca.key ca.crt; do
+    if [ -e "$STAGE/ca/$f" ]; then mv -f "$STAGE/ca/$f" "$CA_DIR/$f"; fi
+  done
+  sync                            # the renames are on the disk before the staging folder goes
+  rm -rf "$STAGE"
+  trap - INT HUP TERM
+}
+
+cmd_authority_new() {
+  local svc
+  command -v openssl >/dev/null || die "openssl is missing"
+  if staged; then
+    confirm "An interrupted replacement of the authority is staged in $STAGE: this finishes it with that set."
+  else
+    if ca_ok || ca_away; then :
+    elif ca_half; then die "$CA_DIR holds half an authority; move it aside first. Nothing was changed"
+    else die "there is no authority to replace under $CI_HOME: create one with bash $0 issue"; fi
+    confirm "This replaces the private authority ($CA_DIR) and every leaf under $CERTS at once; the old key and leaves are deleted."
+    echo "==> 1/3 A new authority and every leaf, in $STAGE"
+    stage_all
+    echo "    built and verified: the authority, ${#SERVERS[@]} service leaves, ${#APPS[@]} app leaf, $(( ${#SERVERS[@]} + ${#APPS[@]} + ${#CLIENTS[@]} )) ca.crt copies"
+  fi
+  echo "==> 2/3 The swap: every leaf and ca.crt copy, then $CA_DIR"
+  swap_in
+  echo "    done; the old authority's key and leaves are gone"
+  echo "==> 3/3 The check"
+  for svc in "${SERVERS[@]}"; do leaf_ok "$svc" && ca_copied "$svc" || die "$CERTS/$svc does not chain to the new authority: run $NEW again"; done
+  for svc in "${APPS[@]}"; do app_leaf_ok "$svc" && ca_copied "$svc" || die "$CERTS/$svc does not chain to the new authority: run $NEW again"; done
+  for svc in "${CLIENTS[@]}"; do ca_copied "$svc" || die "$CERTS/$svc/ca.crt is not the new authority's: run $NEW again"; done
+  echo "    every leaf and ca.crt copy is from the new authority, valid until $(openssl x509 -in "$CA_DIR/ca.crt" -noout -enddate | cut -d= -f2)"
+  echo "NEXT, steps 3 to 8 of README.md, \"The private authority (part C)\", one after another, at once. From step 3 until"
+  echo "each app's redeploy, that app is refused (the data services and the backend present the new leaves):"
+  echo "    3. bash $RUNNER/deploy/stack.sh up"
+  echo "    4. (cd $RUNNER && python3 -m gmshield_ci redeploy backend), then redeploy worker, then redeploy frontend"
+  echo "    5. bash $RUNNER/tests/stack_check.sh and bash $RUNNER/deploy/certs.sh check"
+  echo "    6. Store the new $CA_DIR/ca.key in the password manager as a new entry, then: bash $RUNNER/deploy/certs.sh authority-off"
+  echo "    7. Delete the old authority's entry from the password manager"
+  echo "    8. rm $CI_HOME/PAUSED (if you paused CI at step 1)"
 }
 
 case $CMD in
@@ -292,4 +417,5 @@ case $CMD in
   pending) cmd_pending ;;
   authority-off) cmd_authority_off ;;
   authority-on) cmd_authority_on ;;
+  authority-new) cmd_authority_new ;;
 esac
