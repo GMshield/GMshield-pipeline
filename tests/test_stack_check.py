@@ -5,6 +5,7 @@ service answers to a value. The rest of the check needs the real stack (tests/st
 Run: python3 -m unittest tests.test_stack_check -v
 """
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -29,6 +30,9 @@ UP = f"bash {REPO}/deploy/stack.sh up"
 #   $FAKE/stopped            present: `docker inspect -f {{.State.Running}}` says no container runs
 #   $FAKE/http8080, tls12    present: the backend still answers plain HTTP on 8080, or accepts TLS 1.2
 #   $FAKE/tls12-unchecked    present: the TLS 1.2 probe never reaches a handshake (curl exit 6)
+#   $FAKE/environ/<name>     the environment of a data container's server process, NAME=value lines (F17 part C);
+#                            absent: no such process runs; holding the one line UNREADABLE: it cannot be read
+#                            (`docker exec ... sh -c` prints its names, as the script run in the container does)
 # Every command line it is given goes to $FAKE/argv.log. The values reach it as they reach the real probes:
 # through the environment.
 DOCKER = r'''#!/bin/sh
@@ -41,6 +45,16 @@ case $1 in
       *.Mounts*.Source*) sed -n 1p "$FAKE/mounts/$2" 2>/dev/null ;;
       *.Mounts*.RW*) sed -n 2p "$FAKE/mounts/$2" 2>/dev/null ;;
       *" --format "*) cat "$FAKE/containers/$2" ;;
+    esac
+    exit 0 ;;
+  exec)                     # exec -u <user> <container> <command...>
+    [ -f "$FAKE/containers/$4" ] || exit 1
+    case " $* " in
+      *" /proc/1/status "*) printf 'Name:\tserver\nUid:\t70\t70\t70\t70\nGid:\t71\t71\t71\t71\n' ;;
+      *" sh -c "*)
+        [ -f "$FAKE/environ/$4" ] || exit 3
+        [ "$(cat "$FAKE/environ/$4")" = UNREADABLE ] && exit 4
+        sed 's/=.*//' "$FAKE/environ/$4" ;;
     esac
     exit 0 ;;
   run) ;;
@@ -91,6 +105,8 @@ esac
 NOW = {"db": "db-now-" + "1" * 24, "redis-backend": "rb-now-" + "2" * 24, "redis-worker": "rw-now-" + "3" * 24,
        "qdrant": "q-now-" + "4" * 24, "frontend": "fc-now-" + "5" * 24, "worker": "wc-now-" + "6" * 24}
 OLD = "replaced-" + "9" * 24            # what a container still holds after a rotation
+PROBE = "probe-now-" + "8" * 24          # Redis's health check account, in ~/stack/.env
+SUPER = "super-now-" + "7" * 24          # Postgres's superuser, in ~/stack/.env
 BACKEND_URL = "GMSHIELD_BACKEND_URL=https://gmshield-backend:8443"
 FILES = {
     "backend": f"GMSHIELD_DB_USER=gmshield_backend\nGMSHIELD_DB_PASSWORD={NOW['db']}\n"
@@ -108,6 +124,15 @@ IMAGE_ENV = "PATH=/usr/local/bin:/usr/bin\nJAVA_HOME=/opt/java\n"
 FILE_ROWS = [row for app in ("backend", "worker", "frontend") for row in (
     f"PASS  gmshield-{app} holds no secret of its list in its environment",
     f"PASS  gmshield-{app} mounts its secrets folder read-only at /run/gmshield/secrets")]
+# The rows of security report F17 part C when no data service holds a secret of the stack in its environment.
+SERVERS = {"postgres": "postgres", "redis": "redis-server", "qdrant": "qdrant"}
+DATA_ROWS = [row for svc, server in SERVERS.items() for row in (
+    f"PASS  {svc} holds none of the data stack's secrets in its environment",
+    f"PASS  {svc}: its server process ({server}) holds none of the three names in its environment")]
+# What a data container holds besides (its image's and compose.yaml's own variables): no secret.
+DATA_ENV = {"postgres": "POSTGRES_USER=rpg\nPOSTGRES_DB=rpg\nPGDATA=/var/lib/postgresql/18/docker\n",
+            "redis": "REDIS_VERSION=8.10.4\n",
+            "qdrant": "QDRANT__SERVICE__ENABLE_TLS=true\nQDRANT__TLS__CERT=/certs/tls.crt\n"}
 
 
 class StackCheckCase(unittest.TestCase):
@@ -126,7 +151,12 @@ class StackCheckCase(unittest.TestCase):
         (self.stack / "compose.yaml").write_text(
             "services:\n  postgres:\n    image: postgres:18@sha256:" + "a" * 64 + "\n"
             "  redis:\n    image: redis:8@sha256:" + "b" * 64 + "\n")
-        (self.stack / ".env").write_text(f"POSTGRES_PASSWORD=super\nQDRANT_API_KEY={NOW['qdrant']}\n")
+        (self.stack / ".env").write_text(f"POSTGRES_PASSWORD={SUPER}\nREDIS_PROBE_PASSWORD={PROBE}\n"
+                                         f"QDRANT_API_KEY={NOW['qdrant']}\n")
+        (self.fake / "environ").mkdir()
+        for svc, text in DATA_ENV.items():                   # each data container as compose.yaml creates it now
+            (self.fake / "containers" / svc).write_text("PATH=/usr/bin\n" + text)
+            (self.fake / "environ" / svc).write_text("PATH=/usr/bin\n" + text)
         (self.fake / "mounts").mkdir()
         for app, text in FILES.items():                      # each container as the pipeline creates it from today's
             (self.home / "secrets" / f"{app}.env").write_text(text)           # file: its secrets as files (F17)
@@ -173,7 +203,7 @@ class StackCheckCase(unittest.TestCase):
         res = subprocess.run(["bash", str(SCRIPT), *(args or ["replaced"])], capture_output=True, text=True, env=env,
                              timeout=120)
         argv = (self.fake / "argv.log").read_text() if (self.fake / "argv.log").exists() else ""
-        for value in (*NOW.values(), OLD, "super"):          # never printed, never on a command line
+        for value in (*NOW.values(), OLD, SUPER, PROBE):   # never printed, never on a command line
             self.assertNotIn(value, res.stdout + res.stderr + argv)
         return res, [l for l in res.stdout.splitlines() if l[:4] in ("PASS", "FAIL", "SKIP", "NOTE")]
 
@@ -190,9 +220,9 @@ class ReplacedRowsTest(StackCheckCase):
             "PASS  the backend accepts the GMSHIELD_FRONTEND_CREDENTIAL that gmshield-frontend and frontend.env hold",
             "PASS  gmshield-backend holds the GMSHIELD_WORKER_CREDENTIAL of backend.env",
             "PASS  the backend accepts the GMSHIELD_WORKER_CREDENTIAL that gmshield-worker and worker.env hold",
-            *FILE_ROWS])
+            *FILE_ROWS, *DATA_ROWS])
         self.assertEqual(res.returncode, 0, res.stdout)
-        self.assertIn("14 passed, 0 failed, 0 skipped", res.stdout)
+        self.assertIn("20 passed, 0 failed, 0 skipped", res.stdout)
         self.assertNotIn("== Right client", res.stdout)      # `replaced` runs these rows alone
 
     def test_a_replaced_value_refused_and_the_new_one_accepted_and_the_container_to_redeploy(self):
@@ -203,11 +233,11 @@ class ReplacedRowsTest(StackCheckCase):
             "PASS  redis refuses the replaced GMSHIELD_REDIS_PASSWORD that gmshield-worker still holds",
             "PASS  redis accepts the new GMSHIELD_REDIS_PASSWORD of worker.env",
             "FAIL  gmshield-worker still holds a replaced GMSHIELD_REDIS_PASSWORD: " + REDEPLOY % "worker"])
-        self.assertEqual(rows[-1 - len(FILE_ROWS)], "NOTE  creating gmshield-worker again (a redeploy or a release) "
+        self.assertEqual(rows[-1 - len(FILE_ROWS) - len(DATA_ROWS)], "NOTE  creating gmshield-worker again (a redeploy or a release) "
                          "gives it, from worker.env, a value it was not created with: GMSHIELD_REDIS_PASSWORD")
         self.assertEqual([r for r in rows if r.startswith("FAIL")], [rows[4]])     # the only failure
         self.assertEqual(res.returncode, 1)
-        self.assertIn("15 passed, 1 failed, 0 skipped", res.stdout)
+        self.assertIn("21 passed, 1 failed, 0 skipped", res.stdout)
 
     def test_every_kind_of_credential_has_the_three_rows(self):
         cases = [("backend", "GMSHIELD_DB_PASSWORD", "postgres", "backend.env", "backend"),
@@ -280,7 +310,7 @@ class ReplacedRowsTest(StackCheckCase):
         self.assertIn("SKIP  gmshield-frontend is not deployed here: its GMSHIELD_FRONTEND_CREDENTIAL", rows)
         self.assertEqual(res.returncode, 0)                  # a skip is no failure
         self.assertIn("SKIP  gmshield-frontend is not deployed here: its secrets folder", rows)
-        self.assertIn("11 passed, 0 failed, 2 skipped", res.stdout)
+        self.assertIn("17 passed, 0 failed, 2 skipped", res.stdout)
         worker = self.home / "secrets" / "worker.env"
         worker.write_text(worker.read_text().replace(f"GMSHIELD_QDRANT_API_KEY={NOW['qdrant']}\n", ""))
         res, rows = self.check()
@@ -320,7 +350,7 @@ class ReplacedRowsTest(StackCheckCase):
             "PASS  redis refuses the replaced GMSHIELD_REDIS_PASSWORD that gmshield-worker still holds",
             "PASS  redis accepts the new GMSHIELD_REDIS_PASSWORD of worker.env",
             "FAIL  gmshield-worker still holds a replaced GMSHIELD_REDIS_PASSWORD: " + REDEPLOY % "worker"])
-        self.assertEqual(rows[-6:], [
+        self.assertEqual(rows[-6 - len(DATA_ROWS):-len(DATA_ROWS)], [
             "FAIL  gmshield-backend holds secrets in its environment (GMSHIELD_DB_PASSWORD GMSHIELD_FRONTEND_CREDENTIAL "
             "GMSHIELD_REDIS_PASSWORD GMSHIELD_WORKER_CREDENTIAL): " + REDEPLOY % "backend",
             "FAIL  gmshield-backend has no secrets folder at /run/gmshield/secrets: " + REDEPLOY % "backend",
@@ -385,6 +415,70 @@ class ReplacedRowsTest(StackCheckCase):
             self.assertIn(" -H @- ", line)
             self.assertNotRegex(line, r"-H [\"']")           # no header among the arguments
             self.assertEqual(line.count("QAPI"), 2)          # `-e QAPI` and the printf: the name, never the value
+
+    # ---------- the data stack's secrets (security report F17 part C) ----------
+    def test_containers_created_before_part_c_fail_with_the_names_and_the_command(self):
+        """The compose.yaml before F17 part C passed the three as variables: until `stack.sh up` creates the three
+        again, each fails and names its variable (never its value) and the command."""
+        before = {"postgres": f"POSTGRES_PASSWORD={SUPER}\n", "redis": f"REDISCLI_AUTH={PROBE}\n",
+                  "qdrant": f"QDRANT__SERVICE__API_KEY={NOW['qdrant']}\n"}
+        for svc, line in before.items():
+            # Postgres's server never holds it: the image's entrypoint unsets every POSTGRES_ variable first.
+            for folder in ("containers",) if svc == "postgres" else ("containers", "environ"):
+                with (self.fake / folder / svc).open("a") as f:
+                    f.write(line)
+        res, rows = self.check()
+        self.assertEqual(rows[-len(DATA_ROWS):], [
+            f"FAIL  postgres holds the data stack's secrets in its environment (POSTGRES_PASSWORD): {UP}",
+            "PASS  postgres: its server process (postgres) holds none of the three names in its environment",
+            f"FAIL  redis holds the data stack's secrets in its environment (REDISCLI_AUTH): {UP}",
+            f"FAIL  redis: its server process (redis-server) holds REDISCLI_AUTH in its environment: {UP}",
+            f"FAIL  qdrant holds the data stack's secrets in its environment (QDRANT__SERVICE__API_KEY): {UP}",
+            f"FAIL  qdrant: its server process (qdrant) holds QDRANT__SERVICE__API_KEY in its environment: {UP}"])
+        self.assertEqual(res.returncode, 1)
+
+    def test_a_value_of_the_stack_under_another_name_is_named(self):
+        """Compared by value too: a value that holds a secret, under any other name, is found; only its name is printed."""
+        with (self.fake / "containers" / "qdrant").open("a") as f:
+            f.write(f"SOME_KEY={NOW['qdrant']}\nOTHER=prefix-{PROBE}-suffix\n")
+        with (self.fake / "containers" / "redis").open("a") as f:
+            f.write("UNRELATED=super-now\n")                   # a part of a value, not the value
+        res, rows = self.check()
+        self.assertIn(f"FAIL  qdrant holds the data stack's secrets in its environment (OTHER SOME_KEY): {UP}", rows)
+        self.assertIn("PASS  redis holds none of the data stack's secrets in its environment", rows)
+        self.assertEqual(res.returncode, 1)
+
+    def test_a_server_that_does_not_run_or_cannot_be_read_and_a_missing_container(self):
+        (self.fake / "environ" / "qdrant").unlink()
+        (self.fake / "environ" / "redis").write_text("UNREADABLE\n")
+        (self.fake / "containers" / "postgres").unlink()
+        res, rows = self.check()
+        self.assertEqual(rows[-len(DATA_ROWS) + 1:], [
+            f"FAIL  postgres does not exist: {UP}",
+            "PASS  redis holds none of the data stack's secrets in its environment",
+            "FAIL  redis: cannot read the environment of its server process (redis-server)",
+            "PASS  qdrant holds none of the data stack's secrets in its environment",
+            "FAIL  qdrant: no process named qdrant runs in it (is it running?)"])
+        self.assertEqual(res.returncode, 1)
+
+    def test_the_server_s_environment_is_read_as_the_server_s_user_and_only_names_leave_the_container(self):
+        self.check()
+        log = (self.fake / "argv.log").read_text()
+        self.assertEqual(re.findall(r"(?m)^exec -u (\S+) (\S+) cat /proc/1/status$", log),
+                         [("0", svc) for svc in SERVERS])
+        scripts = re.findall(r"(?ms)^exec -u (\S+) (\S+) sh -c (.*?)\bexit 3 (\S+)$", log)   # the script spans lines
+        self.assertEqual([(user, c, server) for user, c, _, server in scripts],
+                         [("70:71", svc, server) for svc, server in SERVERS.items()])
+        for *_, script, _ in scripts:
+            self.assertIn('sed "s/=.*//"', script)           # inside the container: names only come out
+
+    def test_a_trial_copy_checks_its_own_data_containers(self):
+        for svc in SERVERS:
+            for folder in ("containers", "environ"):
+                (self.fake / folder / svc).rename(self.fake / folder / f"trial-{svc}")
+        res, rows = self.check(STACK_CHECK_PREFIX="trial-", STACK_CHECK_NETS="gmtrial-")
+        self.assertEqual(rows[-len(DATA_ROWS):], [r.replace(f"  {svc}", f"  trial-{svc}", 1)
+                                                  for svc in SERVERS for r in DATA_ROWS if f"  {svc}" in r])
 
     def test_usage(self):
         res, _ = self.check("everything")

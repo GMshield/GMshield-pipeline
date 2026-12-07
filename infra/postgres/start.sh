@@ -4,6 +4,10 @@
 # folder belongs to roberto on the host, so its key is copied into a tmpfs, owned by postgres, 600.
 # Root here holds four capabilities only (compose.yaml, security report F7): read the key, hand files over,
 # change user. Mode first, owner last: once a file is someone else's, root may no longer change its mode.
+# The superuser's password (security report F17 part C) is a Compose secret, /run/secrets/postgres_password (roberto's,
+# mode 600): its copy goes to the image's entrypoint as POSTGRES_PASSWORD_FILE, never as a variable of this
+# container. The entrypoint reads it only to initialise an empty volume, and takes every POSTGRES_ variable out of
+# the server's environment before it starts the server.
 set -eu
 dir=/run/gmshield-postgres
 put() {   # put <mode> <source> <name>: a copy in the tmpfs, owned by postgres
@@ -17,7 +21,9 @@ put 644 /certs/tls.crt tls.crt
 put 644 /certs/ca.crt ca.crt
 put 600 /gmshield/pg_hba.conf pg_hba.conf
 put 600 /gmshield/pg_ident.conf pg_ident.conf
+put 600 /run/secrets/postgres_password postgres_password
 chown postgres:postgres "$dir"
+export POSTGRES_PASSWORD_FILE="$dir/postgres_password"
 exec docker-entrypoint.sh postgres \
   -c listen_addresses='*' \
   -c ssl=on \

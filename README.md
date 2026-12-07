@@ -923,7 +923,7 @@ nothing else changes (not Docker, not Compose, not the pipeline's `install_id`):
 | `/var/lib/docker` (named volumes: Postgres, Redis, Qdrant, registry, SonarQube) | `docker` |
 | `/var/lib/containerd` (image layers) | `containerd` |
 | `~/gmshield-ci` (secrets, certificates, state, work, artifacts, cache, mirrors, runner) | `gmshield-ci` |
-| `~/stack` (data stack: a copy of `infra/`, `.env`, `redis-users.acl`) | `stack` |
+| `~/stack` (data stack: a copy of `infra/`, `.env`, `redis-users.acl`, `secrets/`) | `stack` |
 | `~/.config/gmshield` (GitHub token) | `config-gmshield` |
 
 Swap is a 4 GiB logical volume (`ubuntu-vg/gmshield_swap`) encrypted with a new random key at each
@@ -988,8 +988,36 @@ sudo resize2fs /dev/mapper/gmshield
 
 The data stack (Postgres, Redis, Qdrant, the registry) is versioned here, in
 [`infra/compose.yaml`](infra/compose.yaml), and deployed by hand: `bash deploy/stack.sh up` copies
-`infra/` to `~/stack` (keeping `.env` and `redis-users.acl`), starts or updates it, waits until it is
+`infra/` to `~/stack` (keeping `.env`, `redis-users.acl` and `secrets/`, which it writes from `.env` and never
+deletes), starts or updates it, waits until it is
 healthy and creates the backend's role and database when absent. Never edit `~/stack` by hand.
+
+**The data stack's secrets as files (security report F17 part C).** No `environment:` of `compose.yaml` holds a
+secret, so none shows in `docker inspect` or in a process's `/proc/<pid>/environ`. Each `up` writes the three
+values of `~/stack/.env` into `~/stack/secrets/` (the folder 700, each file 600, roberto's; a file is replaced only
+when its value changed), and Compose mounts each one read-only at `/run/secrets/<name>` in its own service
+(`secrets:`; outside Swarm a bind mount that keeps the file's owner and mode, read by the start script or the
+health check as root through `DAC_READ_SEARCH`, which every data service already had):
+
+| File | From `.env` | Read by |
+|---|---|---|
+| `postgres_password` | `POSTGRES_PASSWORD` | `infra/postgres/start.sh`: a copy in its tmpfs, owned by postgres, mode 600, handed to the image's entrypoint as `POSTGRES_PASSWORD_FILE`; the entrypoint uses it only to initialise an empty volume and starts the server without any `POSTGRES_` variable |
+| `redis_probe_password` | `REDIS_PROBE_PASSWORD` | the health check: `sh -c 'exec redis-cli ... --askpass ping < /run/secrets/redis_probe_password'`, one process (the shell replaces itself), the password on its standard input |
+| `qdrant_api_key` | `QDRANT_API_KEY` | `infra/qdrant/start.sh`: written single-quoted into a configuration file in its tmpfs (`service.api_key`, owned by 10002, mode 600) that the server reads with `--config-path`; a key that is not one line of letters, digits, `-` and `_` is refused, and so is the start when the server's user cannot read that file (Qdrant would skip it and run without a key) |
+
+`.env` stays the one place where they are kept and changed: `data-credentials.sh` writes and rotates it,
+`stack_check.sh` compares with it and `backup-secrets.sh` backs it up; the files are derived from it at each `up`.
+Compose no longer sees a value of `.env` change, so `up` stamps each service's secret file with its certificates,
+account list and start script: `data-credentials.sh rotate qdrant-key` (or `redis-probe`) followed by `up`
+creates that service again, and no other. Postgres's file is not stamped: its password is used only to initialise
+an empty volume, so a new value changes nothing in a running database. The previous `compose.yaml` still works (a rollback): it reads the same
+values from `.env`.
+
+*Once, after the merge that brings it:* `bash ~/gmshield-ci/runner/deploy/stack.sh up` (check first that the
+runner has updated itself to the merge), then `bash ~/gmshield-ci/runner/tests/stack_check.sh`. Postgres, Redis
+and Qdrant are created again (Compose sees their new definition, and `up` again for the new stamps), the backend is
+restarted, and the site is down for that minute. Until then the running containers keep their variables and work
+as before; the rows of F17 part C fail and name that command.
 
 Its last step looks after the apps. A container that is replaced may come back at another address, and an
 app that holds connections to the old one is slow to find the new one (on 2026-12-05 Redis came back at
@@ -1381,6 +1409,13 @@ First deploy, in order (on roberto-server, as roberto, unless it says otherwise)
      secret list in its environment, and its secrets folder mounted read-only at `/run/gmshield/secrets`. A
      container created before is two FAIL rows with its `redeploy` command; one not deployed is a SKIP, and
      against a trial copy the rows are one SKIP. Names only.
+   - *The data stack's secrets as files (security report F17 part C).* For `postgres`, `redis` and `qdrant` (a
+     trial's own too): the container's environment holds none of `POSTGRES_PASSWORD`, `REDISCLI_AUTH`,
+     `QDRANT__SERVICE__API_KEY`, and no value of it holds one of `~/stack/.env`'s three (compared in the shell);
+     and its server process (`postgres`, `redis-server`, `qdrant`) holds none of the three names in its
+     `/proc/<pid>/environ`, read inside the container as the server's user and group, names only. A container
+     created before is a FAIL with `stack.sh up`. For Postgres only the first row can catch one: the image's
+     entrypoint takes every `POSTGRES_` variable out before it starts the server.
      `bash tests/stack_check.sh replaced` runs these rows and the replaced credentials' alone, in seconds.
    - *Reruns.* The check reruns `certs.sh issue` only when `certs.sh pending` reports nothing. Otherwise the
      row fails, lists what is pending and names the command (`bash deploy/certs.sh issue`), and nothing is
@@ -1498,8 +1533,8 @@ and then restarts the backend: on the workstation's trial (2026-12-05), with Red
 again, an empty Qdrant and no backend to restart, it took 8 s (7 s after `redis-worker` alone, Redis created
 again once; 2 s after `db-password` alone, no container replaced); a Qdrant with a real collection takes longer
 to load, and the backend's restart comes on top. With `redis-probe` among the rotations, `up` creates Redis
-again twice, one right after the other: Compose does for the changed `~/stack/.env`, then `up` itself for the
-changed account list (seen in the trial; a few seconds more, nothing to do about it by hand). So, as an
+again once: since security report F17 part C Compose reads nothing of `~/stack/.env` for it, and `up`'s stamp
+covers both the account list and the secret file (until part C, Compose created it a second time). So, as an
 estimate: half a minute to a minute for a service credential and one to two minutes for a data credential,
 plus the time between the commands. The optional check in the middle took 5 to 7 s on the workstation.
 
