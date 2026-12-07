@@ -41,22 +41,26 @@ Run as roberto in ~/gmshield-ci/runner by the unit gmshield-monitor (deploy/inst
   for a reboot). The part is `server`; `packages` names those of `reboot-required.pkgs` (names only, at most
   `REBOOT_PKGS_SHOWN`), or `unknown` when that file cannot be read. The monitor never reboots: the reboot is Dalton's;
 - `images.vulnerable` (security report F11): a weekly Trivy rescan of the images the apps' production containers and
-  the data services run (`RESCAN`: not the registry nor any CI tool image). A pass starts at most once in
-  `RESCAN_DAYS` days and queues every existing container of `RESCAN`; each run scans the first image of the queue
+  the data services run (`RESCAN`: not the registry nor any CI tool image). A pass starts on the first run at or after
+  Monday `RESCAN_HOUR`:00 UTC (a later run when the server was off then) and queues every existing container of
+  `RESCAN`; each run scans the first image of the queue
   (`docker save` into state/monitor/rescan, then the pinned Trivy image of tools.toml with the pipeline's cache,
   `--severity HIGH,CRITICAL --ignore-unfixed`), only when the run is no more than `RESCAN_START_BY` seconds old (a
   later run is the line `images.scan_late` and is not judged) and not while `disk.full` is found in the same run (the
   line `images.scan_deferred`). A container that runs another image than the one scanned goes to the front of the
   queue, also between passes. The pass ends when its queue is empty; a container that did not exist during the pass
-  loses its result. One problem per container whose last scan had a fixable critical or high finding: `image`,
-  `count` and `findings` (CVE id, package, installed and fixed versions, severity; at most `RESCAN_SHOWN`). No daily
-  reminder: a later scan mails again only the findings that are new to the problem (`note: new since the last
-  mail`); the problem clears (`.cleared`) when a scan of that container finds none. A save or a scan that fails or
-  runs out of time is the line `images.unknown`: the check is not judged that run (no mail about findings) and the
-  image goes to the end of the queue. Without a Trivy pin the check is skipped, or not judged once results exist. A
+  loses its result. Findings are not problems: the end of a pass owes one weekly mail, `images.report` (part: the
+  pass's day), every image of the pass in it: its reference, its count of fixable critical and high findings, how many
+  are new since the last report, and those findings (CVE id, package, installed and fixed versions, severity; at most
+  `RESCAN_SHOWN` an image), with `fixed`, the findings of the last report no longer found. It is sent also when
+  nothing is found, is tried again on the next run until it goes, and waits while the boot report waits. A scan
+  between passes (a container's new image) updates the results without a mail. A save or a scan that fails or runs
+  out of time is the line `images.unknown`: the check is not judged that run and the image goes to the end of the
+  queue. Without a Trivy pin the check is skipped, or not judged once results exist. A
   dry run never scans; it judges from the last results, and says `skipped` before the first.
 
-**Alerts.** A problem opens on its second failing run in a row (a single miss is a line only; the `SECURITY_AT_ONCE`
+**Alerts.** (`images.vulnerable` mails its weekly report instead, above; only `images.vulnerable:unjudged` is a
+problem.) A problem opens on its second failing run in a row (a single miss is a line only; the `SECURITY_AT_ONCE`
 events open on the first, also while the boot report waits), and is mailed then,
 again every 24 h while its finding is current, and once when it clears (`<code>.cleared`): on the first run without
 its finding, but a held security event 24 hours after it was last seen. A security event's opening mail that could not
@@ -160,11 +164,13 @@ _PKG = re.compile(r"[a-z0-9][a-z0-9.+-]{0,127}")
 
 # images.vulnerable (security report F11): what the weekly rescan looks at, and its time limits.
 RESCAN = ("gmshield-backend", "gmshield-frontend", "gmshield-worker", "postgres", "redis", "qdrant")
-RESCAN_DAYS = 7
+RESCAN_WEEKDAY = 0                         # Monday: the day a pass starts, and its report's day
+RESCAN_HOUR = 10                           # UTC (07:00 in Brasilia): the report comes about half an hour later
+REPORT = "images.report"
 RESCAN_START_BY = 40                       # no image scan starts later in a run
 SAVE_TIMEOUT = 45                          # docker save of one image
 TRIVY_TIMEOUT = 80                         # the docker run of Trivy (Trivy's own --timeout is 10 s less)
-RESCAN_SHOWN = 10                          # findings named in a line or a mail, per image
+RESCAN_SHOWN = 10                          # findings named in the report, per image
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 _IMAGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}")
 _VULN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
@@ -212,7 +218,6 @@ class Finding:
     part: str
     fields: dict = field(default_factory=dict)
     at_once: bool = False                   # opens on its first run: an event that happened, not a state that may flap
-    items: dict = field(default_factory=dict)   # images.vulnerable: each finding's key -> its text, for "new since"
 
     @property
     def key(self) -> str:
@@ -236,6 +241,7 @@ class Survey:
     skipped: dict[str, str] = field(default_factory=dict)   # code -> why
     parts: int = 0                                       # containers, units and the mount: the boot report's M
     unjudged_parts: set[str] = field(default_factory=set)   # parts whose state this run could not read
+    weekly: list[Finding] = field(default_factory=list)  # images.vulnerable: findings for the weekly report, no problem
 
     @property
     def down(self) -> dict[str, int]:
@@ -654,15 +660,9 @@ def check_images(ctx: Context, survey: Survey, state: dict) -> None:
     for name in RESCAN:
         img = done.get(name) or {}
         found = img.get("findings") or []
-        if not found:
-            continue
-        items = {f"{v['id']}|{v['pkg']}": _vuln_text(v) for v in found}
-        texts = list(items.values())
-        fields = {"image": img.get("image", "unknown"), "count": len(texts),
-                  "findings": "; ".join(texts[:RESCAN_SHOWN]),
-                  **({"more": len(texts) - RESCAN_SHOWN} if len(texts) > RESCAN_SHOWN else {}),
-                  "scanned": _iso(img.get("at", 0))}
-        survey.findings.append(Finding(IMAGES, name, fields, items=items))
+        if found:
+            survey.weekly.append(Finding(IMAGES, name, {"image": img.get("image", "unknown"), "count": len(found),
+                                                        "scanned": _iso(img.get("at", 0))}))
 
 
 _VULN_KEYS = ("id", "pkg", "installed", "fixed", "severity")
@@ -682,7 +682,10 @@ def _rescan_state(ctx: Context, state: dict) -> dict:
           and isinstance(rescan.get("started", 0), (int, float))
           and ("images" not in rescan or results(rescan["images"]))
           and isinstance(rescan.get("queue", []), list) and all(isinstance(n, str) for n in rescan.get("queue", []))
-          and ("pass" not in rescan or (isinstance(rescan["pass"], dict) and results(rescan["pass"].get("images")))))
+          and ("pass" not in rescan or (isinstance(rescan["pass"], dict) and results(rescan["pass"].get("images"))))
+          and ("report" not in rescan or (isinstance(rescan["report"], dict)
+                                          and isinstance(rescan["report"].get("started"), (int, float))))
+          and isinstance(rescan.get("told", []), list) and all(isinstance(k, str) for k in rescan.get("told", [])))
     if not ok:
         ctx.journal.line("images.state_reset", reason="unexpected shape")
         rescan = {}
@@ -698,7 +701,7 @@ def _rescan_step(ctx: Context, survey: Survey, rescan: dict, running: dict, imag
     now = ctx.clock()
     queue: list[str] = rescan.setdefault("queue", [])
     current = rescan.get("pass")
-    if current is None and now - float(rescan.get("started", 0)) >= RESCAN_DAYS * 86400:
+    if current is None and float(rescan.get("started", 0)) < rescan_slot(now):
         current = rescan["pass"] = {"started": now, "images": {}}
         rescan["started"] = now
         queue[:] = [n for n in RESCAN if n in running]
@@ -740,9 +743,18 @@ def _rescan_step(ctx: Context, survey: Survey, rescan: dict, running: dict, imag
     # The pass's results replace the last ones: a container that did not exist during the pass has none.
     rescan["images"] = dict(current["images"])
     del rescan["pass"]
+    rescan["report"] = {"started": current["started"]}   # owed: mailed by this run or a later one
     ctx.journal.line("images.rescanned", images=len(rescan["images"]),
                      findings=sum(len(i.get("findings") or []) for i in rescan["images"].values()))
     return True
+
+
+def rescan_slot(now: float) -> float:
+    """The latest Monday RESCAN_HOUR:00 UTC at or before `now`: a pass started before it is last week's."""
+    t = datetime.fromtimestamp(now, timezone.utc)
+    slot = t.replace(hour=RESCAN_HOUR, minute=0, second=0, microsecond=0).timestamp()
+    slot -= ((t.weekday() - RESCAN_WEEKDAY) % 7) * 86400
+    return slot - 7 * 86400 if slot > now else slot
 
 
 def _scan(ctx: Context, name: str, image_id: str, trivy: str) -> list[dict] | None:
@@ -938,15 +950,21 @@ def _check_once(ctx: Context, state: dict) -> int:
     for f in survey.findings:
         ctx.journal.line(f.code, part=f.part, **f.fields)
     if ctx.dry_run:
-        failing = {f.code for f in survey.findings}
+        for f in survey.weekly:                           # the next report's images, from the last results
+            ctx.journal.line(f.code, part=f.part, **f.fields)
+        failing = {f.code for f in (*survey.findings, *survey.weekly)}
         for code in CODES:
             status = ("failing" if code in failing else "unknown" if code in survey.unknown
                       else "skipped" if code in survey.skipped else "ok")
             ctx.journal.line("check", check=code, status=status,
                              **({"reason": survey.skipped[code]} if code in survey.skipped else {}))
+    if not ctx.dry_run:
+        _weekly_only(ctx, state)
     hold = _boot(ctx, state, survey, now)
     if not ctx.dry_run:                                   # a dry run is the checks only
         _problems(ctx, state, survey, now, hold)
+        if not hold:
+            _weekly_report(ctx, state)
     found = {f.key for f in survey.findings}
     held = sorted(k for k, p in state["problems"].items() if p.get("open") and k not in found)
     extra = {**({"held": held} if held else {}),          # open, and not found by this run: names only
@@ -1016,7 +1034,7 @@ def _boot(ctx: Context, state: dict, survey: Survey, now: float) -> bool:
         for f in survey.findings:                         # the report was their opening mail
             p = state["problems"].setdefault(f.key, {"code": f.code, "part": f.part, "since": now,
                                                      "streak": CONFIRM_RUNS - 1, "opened": now})
-            p["open"], p["mailed"] = True, now          # images.vulnerable: its findings are mailed next run
+            p["open"], p["mailed"] = True, now
             p.pop("cleared", None)                        # back, and named by the report: the problem it was
             if p.get("opened") is None:
                 p["opened"] = now
@@ -1048,10 +1066,6 @@ def _problems(ctx: Context, state: dict, survey: Survey, now: float, hold: bool)
         if p["mailed"] is None:
             if _mail(ctx, state, f.code, f.part, {"since": _iso(p["since"]), **f.fields}):
                 p["mailed"] = now
-                if f.code == IMAGES and f.part != "unjudged":
-                    p["told"] = sorted(f.items)
-        elif f.code == IMAGES and f.part != "unjudged":   # no daily reminder: a finding new to the problem only
-            _new_findings(ctx, state, p, f, now)
         elif now - p["mailed"] >= REMIND_SECONDS:
             reminder = {"since": _iso(p["since"]), "openHours": int((now - p["since"]) // 3600), "note": "still open"}
             if _mail(ctx, state, f.code, f.part, {**reminder, **f.fields}):
@@ -1091,18 +1105,50 @@ def _problems(ctx: Context, state: dict, survey: Survey, now: float, hold: bool)
             del problems[key]
 
 
-def _new_findings(ctx: Context, state: dict, p: dict, f: Finding, now: float) -> None:
-    """An open images.vulnerable problem mails again only for findings it has not told yet: those alone."""
-    told = set(p.get("told") or [])
-    new = [key for key in f.items if key not in told]
-    if not new or p["mailed"] == now:                     # this run's boot report named it: its findings next run
+def _weekly_only(ctx: Context, state: dict) -> None:
+    """An images.vulnerable problem of a container, from before the weekly report, goes without a mail: the report
+    tells its findings. `images.vulnerable:unjudged` stays a problem."""
+    problems = state["problems"]
+    for key in [k for k, p in problems.items() if p.get("code") == IMAGES and p.get("part") != "unjudged"]:
+        del problems[key]
+        ctx.journal.line("images.problem_dropped", part=key.partition(":")[2], reason="weekly report")
+
+
+def _weekly_report(ctx: Context, state: dict) -> None:
+    """The report a finished pass owes: one mail, every image of the pass, tried on each run until it goes."""
+    rescan = state.get("rescan") or {}
+    owed = rescan.get("report")
+    if owed is None:
         return
-    texts = [f.items[key] for key in new]
-    fields = {"since": _iso(p["since"]), "note": "new since the last mail", "image": f.fields.get("image", "unknown"),
-              "count": f.fields.get("count", len(f.items)), "new": len(new),
-              "findings": "; ".join(texts[:RESCAN_SHOWN]), "scanned": f.fields.get("scanned", "unknown")}
-    if _mail(ctx, state, f.code, f.part, fields):
-        p["mailed"], p["told"] = now, sorted(told | set(f.items))
+    done = rescan.get("images") or {}
+    told = set(rescan.get("told") or [])
+    keys: set[str] = set()
+    fields: dict = {"started": _iso(owed["started"]), "images": len(done)}
+    lines: dict = {}
+    with_findings = total = new_total = 0
+    for name in RESCAN:
+        img = done.get(name)
+        if img is None:
+            continue
+        found = img.get("findings") or []
+        mine = {f"{name}|{v['id']}|{v['pkg']}": v for v in found}
+        new = [k for k in mine if k not in told]
+        keys |= set(mine)
+        total, new_total = total + len(found), new_total + len(new)
+        text = f"{img.get('image', 'unknown')}; {len(found)} found"
+        if found:
+            with_findings += 1
+            shown = [_vuln_text(v) + (" new" if k in new else "") for k, v in list(mine.items())[:RESCAN_SHOWN]]
+            text += f", {len(new)} new: " + "; ".join(shown)
+            if len(found) > RESCAN_SHOWN:
+                text += f"; +{len(found) - RESCAN_SHOWN} more"
+        lines[name] = text
+    fields.update({"withFindings": with_findings, "findings": total, "new": new_total,
+                   "fixed": len(told - keys), **lines})
+    if _mail(ctx, state, REPORT, _iso(owed["started"])[:10], fields):
+        rescan["told"] = sorted(keys)
+        del rescan["report"]
+        ctx.journal.line("images.reported", images=len(done), findings=total, new=new_total)
 
 
 def _late_mail(ctx: Context, state: dict, p: dict, now: float, extra: dict) -> None:
