@@ -30,7 +30,7 @@ name: rpg
 
 services:
   postgres:            # the backend's database; role gmshield_backend over hostssl + SCRAM only
-    image: postgres:18.6-alpine@sha256:9ba53c7d41ea093baf5c1ba635ba5434c4f979880527d49bb7d9237d3193085b
+    image: postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
     container_name: postgres
     restart: unless-stopped
     environment:
@@ -61,7 +61,7 @@ services:
       start_interval: 2s
 
   redis:               # jobs and sessions; TLS only, accounts in users.acl (default user off)
-    image: redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    image: redis:8.10.4-alpine@sha256:8685dec4bd1a1a8957f9dd07e9b61221c5b6fcf3d338e734838a71a1e522bb24
     container_name: redis
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/gmshield/start.sh"]
@@ -95,7 +95,9 @@ services:
     # 1.20.0 (AD-10, Story 2.1): sparse vectors with the idf modifier and tenant indexes, as the worker's
     # qdrant-client 1.20.0 expects. Moved from 1.15.4 while the volume held no collection (2026-11-18): Qdrant
     # upgrades stored data one minor version at a time, so a later move with data must step through each one.
-    image: qdrant/qdrant:v1.20.0@sha256:9bfc89f9914fc14876a88c05270685921a55b8877b254a98bcc1cc2f0a424cd2
+    # 1.20.2 (2026-12-07, published 2026-11-16): a patch release, same storage format; for the images.report of
+    # that day (39 fixable HIGH findings to 31, Debian openssl and zlib among them).
+    image: qdrant/qdrant:v1.20.2@sha256:d277592721d2e3b73f9b797b53cf05e6a5bb2134f6d13fdbda4ca51782afbcac
     container_name: qdrant
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/gmshield/start.sh"]
@@ -145,7 +147,7 @@ services:
 
   networks:            # creates the networks no data service joins (Compose creates only the ones in use);
                        # it runs `true` and exits at each `up`, so it holds nothing and reaches nothing
-    image: redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    image: redis:8.10.4-alpine@sha256:8685dec4bd1a1a8957f9dd07e9b61221c5b6fcf3d338e734838a71a1e522bb24
     container_name: gmshield-networks
     restart: "no"
     entrypoint: ["true"]
