@@ -58,6 +58,8 @@ BACKEND_EVENTS = {
     "vault.integrity_failed": ("WARN", "vault.service", {"entity": f"{MARK}-passage", "field": f"{MARK}-text",
                                                          "rowId": ROW, "ownerId": OWNER}),
     "vault.data_key_failed": ("WARN", "vault.service", {"ownerId": OWNER, "keyVersion": 1}),
+    "vault.master_key_mismatch": ("WARN", "vault.service", {"unreadable": 3, "previousKey": False}),
+    "vault.master_rewrap_failed": ("WARN", "vault.service", {"errorType": f"org.springframework.dao.{MARK}Exception"}),
     "session.ended": ("WARN", "accounts.service", {"accountId": OWNER, "sessionId": SESSION,
                                                    "reason": "token_reused"}),
     "audit.append_failed": ("ERROR", "accounts.service", {
@@ -67,8 +69,8 @@ BACKEND_EVENTS = {
     "request.refused": ("INFO", "shared.web", {"reason": "service.unauthenticated"}),
     "guard.refused": ("INFO", "accounts.service", {"kind": f"{MARK}-sign_in", "retryAfterSeconds": 37}),
 }
-AT_ONCE = ("vault.seal_failed", "vault.integrity_failed", "vault.data_key_failed", "session.ended",
-           "audit.append_failed")
+AT_ONCE = ("vault.seal_failed", "vault.integrity_failed", "vault.data_key_failed", "vault.master_key_mismatch",
+           "vault.master_rewrap_failed", "session.ended", "audit.append_failed")
 SECURITY_KEYS = {"time", "event", "part", "count", "windowMinutes", "newest"}
 
 
@@ -922,6 +924,7 @@ class MonitorTest(unittest.TestCase):
     def test_the_watched_events_and_their_thresholds_are_the_ones_of_f12(self):
         self.assertEqual(monitor.SECURITY_AT_ONCE, (
             ("vault.seal_failed", None), ("vault.integrity_failed", None), ("vault.data_key_failed", None),
+            ("vault.master_key_mismatch", None), ("vault.master_rewrap_failed", None),
             ("session.ended", "token_reused"), ("audit.append_failed", None)))
         self.assertEqual(monitor.SECURITY_LIMITS, (("request.refused", "service.unauthenticated", 3),
                                                    ("guard.refused", None, 20)))
@@ -1658,7 +1661,7 @@ class MonitorTest(unittest.TestCase):
             self.assertIn(l["part"], BACKEND_EVENTS)
             self.assertIsInstance(l["count"], int)
             self.assertRegex(l["newest"], r"^2026-12-07T1[12]:[0-9]{2}:[0-9]{2}Z$")
-        self.assertEqual(len(FakeSMTP.sent), 6 + 6)          # five at once, one by threshold; then each cleared
+        self.assertEqual(len(FakeSMTP.sent), 8 + 8)          # seven at once, one by threshold; then each cleared
         allowed = {"part", "since", "count", "windowMinutes", "newest", "cleared"}
         written = self.out.getvalue() + "".join(m["Subject"] + m.get_content() for _, m in FakeSMTP.sent)
         for _, m in FakeSMTP.sent:
