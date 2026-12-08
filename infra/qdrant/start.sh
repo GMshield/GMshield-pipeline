@@ -25,7 +25,7 @@ chmod 700 "$dir"
 cp /certs/tls.key "$dir/tls.key"
 chmod 600 "$dir/tls.key"
 # key-file-begin (tests/test_compose.py runs these lines alone)
-if ! { [ -f "$key" ] && [ "$(wc -l < "$key")" -le 1 ] && grep -qx '[A-Za-z0-9_-]\{1,\}' "$key"; }; then
+if [ ! -f "$key" ] || [ "$(wc -l < "$key")" -gt 1 ] || ! grep -qx '[A-Za-z0-9_-]\{1,\}' "$key"; then
   echo "refused: $key must be one line of letters, digits, - and _" >&2
   exit 1
 fi
