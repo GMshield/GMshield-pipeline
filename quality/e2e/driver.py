@@ -141,7 +141,8 @@ class Driver:
         page.get_by_role("button", name=m("username.submit"), exact=True).click(timeout=self.ms())
         page.wait_for_url(re.compile(r"/questions(?:[?#].*)?$"), timeout=self.ms())
         # From frontend Story 3.10, /questions is the list of Consultas conversations; the composer is on a new
-        # conversation, /questions/new, where the first question makes the conversation.
+        # conversation, /questions/new, where the first question makes the conversation. From the frontend's chat
+        # sidebar (2026-12-10), /questions is a new conversation as well and the list is /questions/history.
         self.go("/questions/new")
         # The backend has just started: its first answers can outlast the frontend's backend timeout, so this first
         # page may render "service unavailable" with no composer. Reload until it appears, as a GM would. From frontend
@@ -219,7 +220,13 @@ class Driver:
     def upload(self) -> None:
         m, page = self.m, self.page
         pdf = Path(self.cfg["pdf"])
-        page.get_by_role("button", name=m("shell.entries.addFile"), exact=True).click(timeout=self.ms())
+        add = page.get_by_role("button", name=m("shell.entries.addFile"), exact=True)
+        if not self.visible(add):
+            # From the frontend's chat sidebar (2026-12-10) the sidebar holds the chats only: "Add File" is a row of
+            # the profile menu, which the account's button opens. Before it, the button was in the sidebar.
+            page.get_by_role("button", name=m("shell.account", username=self.cfg["username"]),
+                             exact=True).click(timeout=self.ms())
+        add.first.click(timeout=self.ms())
         dialog = page.get_by_role("dialog", name=m("upload.dialog.title"), exact=True)
         dialog.wait_for(timeout=self.ms())
         with page.expect_file_chooser(timeout=self.ms()) as chooser:
@@ -240,7 +247,17 @@ class Driver:
             raise StepFailed("the guided upload never reached its Send button")
         page.keyboard.press("Escape")      # "you can close this window: the files keep going"
         link = page.get_by_role("link", name=pdf.name, exact=True)
-        self.until(lambda: self.visible(link), "the upload never became a material (no link in the tray)")
+        # The same frontend shows the files in progress in a panel at the window's bottom right, which can stand
+        # folded to a mark with the count (it opens by itself for an upload of this tab): unfold it when it is.
+        unfold = page.get_by_role("button", name=m("upload.tray.expand"), exact=True)
+
+        def listed():
+            if self.visible(link):
+                return True
+            if self.visible(unfold):
+                unfold.first.click(timeout=self.ms())
+            return self.visible(link)
+        self.until(listed, "the upload never became a material (no link in the tray)")
         link.first.click(timeout=self.ms())
         page.wait_for_url(re.compile(r"/files/[^/?#]+(?:[?#].*)?$"), timeout=self.ms())
         self.material_url = page.url
