@@ -770,6 +770,10 @@ class OutcomeTest(Base):
         names = [c[0] for c in docker.calls]
         self.assertEqual(names, ["e2e-postgres", "e2e-redis", "e2e-stand-in-qdrant", "e2e-stand-in-ollama",
                                  "e2e-probe", "e2e-probe", "probe", "probe", "e2e-driver"])
+        # every attempt of every probe has a time limit: an accepted, never answered request is tried again
+        for name, _, args, _ in docker.calls:
+            if name.endswith("probe"):
+                self.assertIn("do curl -fsS -m 10 ", args[2], name)
         driver = docker.calls[-1]
         self.assertEqual(driver[3]["network"], f"container:gmshield-ci-{RUN_ID}-e2e-frontend")
         self.assertEqual(docker.config["question"], e2e.QUESTION)

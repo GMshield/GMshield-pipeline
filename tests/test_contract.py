@@ -554,6 +554,20 @@ class DastAuthHeaderTest(unittest.TestCase):
         self.assertEqual((name, image), ("probe", "zap@sha256:1"))
         self.assertIn("--no-healthcheck", kw["extra"])
 
+    def test_an_attempt_of_the_probe_ends_after_ten_seconds_answered_or_not(self):
+        # 2026-12-10: the backend accepted the first HTTPS request as its listener opened and never answered it;
+        # curl without a time limit held the whole probe, and the run failed with a backend that had started.
+        with tempfile.TemporaryDirectory() as d:
+            run = types.SimpleNamespace(s=settings(Path(d)), docker=FakeDocker())
+            ca = Path(d) / "ca.crt"
+            stages._probe(run, "net", "http://app:8080/actuator/health", Path(d) / "probe.log")
+            stages._probe(run, "net", "https://app:8443/actuator/health", Path(d) / "probe.log", ca)
+        plain, verified = (args[2] for _, _, args, _ in run.docker.calls)
+        self.assertIn("do curl -fsS -m 10 -o /dev/null 'http://app:8080/actuator/health' && exit 0; sleep 3; done",
+                      plain)
+        self.assertIn("do curl -fsS -m 10 --cacert /certs/ca.crt -o /dev/null 'https://app:8443/actuator/health' "
+                      "&& exit 0; sleep 3; done", verified)
+
     def test_zap_without_the_key_passes_no_header(self):
         with tempfile.TemporaryDirectory() as d:
             _, kw, _ = self.zap_run(self.dast(""), Path(d))
