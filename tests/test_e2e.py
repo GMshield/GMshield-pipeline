@@ -565,6 +565,158 @@ class DriverFirstRunTest(unittest.TestCase):
                 self.assertEqual(page.actions, [])
 
 
+class DriverUploadTest(unittest.TestCase):
+    """The upload step against a stand-in page, for the two places a frontend keeps "Add File": the sidebar (before the
+    frontend's chat sidebar, 2026-12-10) and the profile menu (from it), where the files in progress stand in a panel
+    that can be folded to a mark."""
+    BASE = "http://localhost:3000"
+    EN = {
+        "shell": {"entries": {"addFile": "Add File"}, "account": "Account of {username}"},
+        "upload": {"dialog": {"title": "Add files", "files": {"choose": "Choose files"}, "send": "Send", "next": "Next",
+                              "language": {"en": {"label": "English"}}},
+                   "tray": {"expand": "Show the files in progress"}},
+        "material": {"actions": {"accept": "Accept", "retry": "Try again"}},
+    }
+
+    def page(self, add_file: str, folded: bool = False):
+        base = self.BASE
+
+        class Locator:
+            def __init__(self, page, key):
+                self.page, self.key = page, key
+                self.first = self
+
+            def count(self):
+                return 1 if self.page.shown(self.key) else 0
+
+            def is_visible(self):
+                return self.page.shown(self.key)
+
+            def is_enabled(self):
+                return True
+
+            def wait_for(self, **_):
+                if not self.page.shown(self.key):
+                    raise AssertionError(f"{self.key} never appeared")
+
+            def click(self, **_):
+                if not self.page.shown(self.key):
+                    raise AssertionError(f"{self.key} is not on screen")
+                self.page.click(self.key)
+
+            def inner_text(self, **_):
+                return " Rules of the table "
+
+            def get_by_role(self, role, name=None, **_):
+                return Locator(self.page, ("role", role, name))
+
+        class Chooser:
+            def __init__(self, page):
+                self.page, self.value = page, self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def set_files(self, path):
+                self.page.actions.append(("set_files", path))
+                self.page.chosen = True
+
+        class Keyboard:
+            def __init__(self, page):
+                self.page = page
+
+            def press(self, key):
+                self.page.actions.append(("press", key))
+                self.page.dialog = False
+
+        class Page(Locator):
+            def __init__(self):
+                super().__init__(self, ("page",))
+                self.actions, self.url, self.keyboard = [], base + "/questions", Keyboard(self)
+                self.menu = self.dialog = self.chosen = self.sent = False
+                self.folded = folded
+
+            def expect_file_chooser(self, **_):
+                return Chooser(self)
+
+            def wait_for_url(self, pattern, **_):
+                self.actions.append(("wait_for_url", pattern.pattern))
+
+            def shown(self, key):
+                name = key[-1]
+                if key[1] == "radio":
+                    return False
+                if name == "Add File":
+                    return add_file == "sidebar" or self.menu
+                if name == "Account of e2e_user":
+                    return add_file == "profile"
+                if name in ("Add files", "Choose files"):
+                    return self.dialog
+                if name == "Send":
+                    return self.dialog and self.chosen
+                if name == "Next":
+                    return False
+                if name == "Show the files in progress":
+                    return self.sent and self.folded
+                if name == "rules.pdf":
+                    return self.sent and not self.folded
+                if name == "Try again":
+                    return False
+                return True
+
+            def click(self, key):
+                name = key[-1]
+                self.actions.append(("click", name))
+                if name == "Account of e2e_user":
+                    self.menu = True
+                if name == "Add File":
+                    self.menu, self.dialog = False, True
+                if name == "Send":
+                    self.sent = True
+                if name == "Show the files in progress":
+                    self.folded = False
+                if name == "rules.pdf":
+                    self.url = base + "/files/0195c0de"
+
+        return Page()
+
+    def driver(self, page):
+        mod = load_driver()
+        m = mod.Messages.__new__(mod.Messages)
+        m.data = self.EN
+        d = mod.Driver({"base": self.BASE + "/", "username": "e2e_user", "pdf": "/work/rules.pdf"}, page, m, None)
+        d.deadline = e2e.time.monotonic() + 60
+        return d
+
+    def clicks(self, page):
+        return [a[1] for a in page.actions if a[0] == "click"]
+
+    def test_add_file_in_the_sidebar_is_pressed_there(self):
+        page = self.page(add_file="sidebar")
+        d = self.driver(page)
+        d.upload()
+        self.assertEqual(self.clicks(page), ["Add File", "Choose files", "Send", "rules.pdf"])
+        self.assertIn(("set_files", "/work/rules.pdf"), page.actions)
+        self.assertEqual((d.material_url, d.material_name), (self.BASE + "/files/0195c0de", "Rules of the table"))
+
+    def test_add_file_in_the_profile_menu_is_reached_through_the_account_button(self):
+        page = self.page(add_file="profile")
+        d = self.driver(page)
+        d.upload()
+        self.assertEqual(self.clicks(page), ["Account of e2e_user", "Add File", "Choose files", "Send", "rules.pdf"])
+        self.assertEqual(d.material_url, self.BASE + "/files/0195c0de")
+
+    def test_a_folded_panel_of_files_in_progress_is_unfolded_for_the_material_link(self):
+        page = self.page(add_file="profile", folded=True)
+        d = self.driver(page)
+        d.upload()
+        self.assertEqual(self.clicks(page)[-3:], ["Send", "Show the files in progress", "rules.pdf"])
+        self.assertEqual(d.material_url, self.BASE + "/files/0195c0de")
+
+
 class PdfTest(unittest.TestCase):
     def test_two_pages_holding_the_fact(self):
         pdf = e2e.pdf_bytes()
