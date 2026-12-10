@@ -234,16 +234,24 @@ def _empty_trivy() -> dict:
 ZAP_NO_HEALTHCHECK = ["--no-healthcheck"]
 
 
+# One attempt of a readiness probe may take this long (curl -m), then the next attempt follows. Without it, an
+# attempt the app accepted but never answered held the probe until its container's limit: on 2026-12-10 the
+# backend's first HTTPS request, arriving as its listener opened, lost its thread ("Zip file closed" at start), and
+# two worker runs failed "not healthy within 180s" with a backend that had started. The monitor's probe has the same.
+PROBE_ATTEMPT_SECONDS = 10
+
+
 def _probe(run: "Run", network: str, url: str, log: Path, ca_cert: Path | None = None) -> bool:
     """Wait for the app from inside its Docker network (works for internal networks too).
 
-    With `ca_cert` (HTTPS), only that CA certificate is mounted and curl verifies the app against it.
+    With `ca_cert` (HTTPS), only that CA certificate is mounted and curl verifies the app against it. Each attempt
+    ends after PROBE_ATTEMPT_SECONDS, answered or not.
     """
     tries = max(1, run.s.limit("startup", 180) // 3)
     cacert = "--cacert /certs/ca.crt " if ca_cert else ""
     rc = run.docker.run("probe", run.s.images["zap"],
-                        ["sh", "-c", f"for i in $(seq 1 {tries}); do curl -fsS {cacert}-o /dev/null '{url}' && exit 0; "
-                                     f"sleep 3; done; exit 1"],
+                        ["sh", "-c", f"for i in $(seq 1 {tries}); do curl -fsS -m {PROBE_ATTEMPT_SECONDS} {cacert}"
+                                     f"-o /dev/null '{url}' && exit 0; sleep 3; done; exit 1"],
                         log=log, timeout=run.s.limit("startup", 180) + 60, network=network, user=None,
                         entrypoint="", mounts=[(ca_cert, "/certs/ca.crt", "ro")] if ca_cert else [],
                         extra=ZAP_NO_HEALTHCHECK)

@@ -1284,6 +1284,10 @@ backend's folder), the monitor's `app.down`, `stack_check.sh`, SM-2, SM-1 and th
 `https://gmshield-backend:8443` after a deploy; it does not verify the target's leaf, so it needs no `ca.crt`
 (the health probe before it does). Test mode keeps HTTP 8080 beside 8443 for its fixed stand-in addresses
 (`http://stand-in-backend:8080`): staging, the end-to-end test, the leak test and SM-1 part A are unchanged.
+Each attempt of a readiness probe (staging, the end-to-end test, the deploy's health check) ends after 10
+seconds (`curl -m 10`, `stages.PROBE_ATTEMPT_SECONDS`), as the monitor's does: on 2026-12-10 the backend
+accepted an HTTPS request that arrived as its listener opened and never answered it (`Zip file closed` at
+start), and an attempt without a limit held the probe until the run failed "not healthy within 180s".
 In order:
 
 1. `bash deploy/certs.sh issue`, before the release of the first backend that sets the port (without the

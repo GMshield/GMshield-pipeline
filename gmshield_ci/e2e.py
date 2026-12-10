@@ -268,12 +268,13 @@ def _start(sess: Session, spec: dict, network: str | None, log: Path) -> str:
 
 
 def _reachable(sess: Session, network: str, curl: str, log: Path) -> bool:
-    """Retries one curl (its arguments, without `curl`) from inside the network until it succeeds."""
+    """Retries one curl (its arguments, without `curl`) from inside the network until it succeeds; an attempt
+    ends after stages.PROBE_ATTEMPT_SECONDS, answered or not."""
     limit = min(sess.s.limit("startup", 180), sess.left())
     tries = max(1, limit // 3)
     rc = sess.docker.run(f"{sess.prefix}-probe", sess.s.images["zap"],
-                         ["sh", "-c", f"for i in $(seq 1 {tries}); do curl -fsS -o /dev/null {curl} && exit 0; "
-                                      f"sleep 3; done; exit 1"],
+                         ["sh", "-c", f"for i in $(seq 1 {tries}); do curl -fsS -m {stages.PROBE_ATTEMPT_SECONDS} "
+                                      f"-o /dev/null {curl} && exit 0; sleep 3; done; exit 1"],
                          log=log, timeout=limit + 60, network=network, user=None, entrypoint="",
                          extra=stages.ZAP_NO_HEALTHCHECK)
     return rc == 0
