@@ -399,6 +399,25 @@ class DriverFirstRunTest(unittest.TestCase):
         "finished": {"ask": "Ask the first question"},
     }
 
+    # The frontend's modernization pass (2026-12-10): a step starts an interactive guide and suggests no name.
+    FIRST_RUN_GUIDES = {
+        "title": "Getting started",
+        "steps": "Steps of the getting-started guide",
+        "system": {"show": "Show how to create a system", "done": "System \u00ab{name}\u00bb created."},
+        "campaign": {"show": "Show how to create a campaign", "done": "Campaign \u00ab{name}\u00bb created."},
+        "material": {"show": "Show how to add a material"},
+        "finished": {"ask": "Ask the first question"},
+    }
+    GUIDES = {
+        "guides": {"finish": "Finish", "items": {
+            "system": {"steps": {"open": {"action": "Open Systems"}, "new": {"action": "Open \u201cNew system\u201d"}}},
+            "campaign": {"steps": {"open": {"action": "Open My Tables"},
+                                   "new": {"action": "Open \u201cNew campaign\u201d"}}},
+        }},
+        "systems": {"form": {"name": "Name", "create": "Create system"}},
+        "campaigns": {"form": {"name": "Name", "create": "Create campaign"}},
+    }
+
     def page(self, guidance: bool):
         base = self.BASE
 
@@ -451,9 +470,12 @@ class DriverFirstRunTest(unittest.TestCase):
                     return self.guidance
                 if key == ("label", "Your question"):
                     return not self.guidance
-                if key == ("text", "System \u00abUntitled system\u00bb created."):
+                if key in (("text", "System \u00abUntitled system\u00bb created."),
+                           ("text", "System \u00abE2E system\u00bb created.")):
                     return "system" in self.done
-                if key in (("text", "Campaign \u00abFirst campaign\u00bb created."), ("role", "button", "Add a material")):
+                if key in (("text", "Campaign \u00abFirst campaign\u00bb created."), ("role", "button", "Add a material"),
+                           ("text", "Campaign \u00abE2E campaign\u00bb created."),
+                           ("role", "button", "Show how to add a material")):
                     return "campaign" in self.done
                 if key == ("role", "button", "Ask the first question"):
                     return self.guidance and "material" in self.done
@@ -463,15 +485,21 @@ class DriverFirstRunTest(unittest.TestCase):
                 self.actions.append(("click", key[-1]))
                 if key == ("role", "button", "Create"):
                     self.done.add("campaign" if "system" in self.done else "system")
+                if key == ("role", "button", "Create system"):
+                    self.done.add("system")
+                if key == ("role", "button", "Create campaign"):
+                    self.done.add("campaign")
                 if key == ("role", "button", "Ask the first question"):
                     self.guidance = False
 
         return Page()
 
-    def driver(self, page, first_run: bool):
+    def driver(self, page, first_run: bool, guides: bool = False):
         mod = load_driver()
         m = mod.Messages.__new__(mod.Messages)
         m.data = {**self.EN, **({"firstRun": self.FIRST_RUN} if first_run else {})}
+        if guides:
+            m.data = {**self.EN, **self.GUIDES, "firstRun": self.FIRST_RUN_GUIDES}
         d = mod.Driver({"base": self.BASE + "/", "username": "e2e_user"}, page, m, None)
         d.deadline = e2e.time.monotonic() + 60
         return d
@@ -486,6 +514,30 @@ class DriverFirstRunTest(unittest.TestCase):
         self.assertEqual(page.done, {"system", "campaign"})
         self.assertTrue(d.guided)
         self.assertNotIn(("reload",), page.actions)
+
+    def test_a_frontend_with_interactive_guides_is_walked_through_them(self):
+        page = self.page(guidance=True)
+        d = self.driver(page, first_run=True, guides=True)
+        d.sign_in()
+        fills = [a for a in page.actions if a[0] == "fill"]
+        self.assertEqual(fills, [("fill", "Username", "e2e_user"), ("fill", "Name", "E2E system"),
+                                 ("fill", "Name", "E2E campaign")])
+        clicks = [a[1] for a in page.actions if a[0] == "click"]
+        self.assertEqual(clicks[-10:], [
+            "Show how to create a system", "Open Systems", "Open \u201cNew system\u201d", "Create system", "Finish",
+            "Show how to create a campaign", "Open My Tables", "Open \u201cNew campaign\u201d", "Create campaign",
+            "Finish"])
+        waits = [a[1] for a in page.actions if a[0] == "wait_for_url"]
+        self.assertEqual(waits[-4:], [r"/systems/new(?:[?#].*)?$", r"/questions(?:[?#].*)?$",
+                                      r"/campaigns/new(?:[?#].*)?$", r"/questions(?:[?#].*)?$"])
+        self.assertEqual(page.done, {"system", "campaign"})
+        self.assertTrue(d.guided)
+        # It ends as before, with "Ask the first question".
+        page.done.add("material")
+        page.actions.clear()
+        d.finish_guidance()
+        self.assertEqual(page.actions[1], ("click", "Ask the first question"))
+        self.assertFalse(d.guided)
 
     def test_accept_ends_the_guidance_with_ask_the_first_question(self):
         page = self.page(guidance=True)
