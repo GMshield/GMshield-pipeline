@@ -11,7 +11,8 @@ looks for comes from it, so a reworded label never breaks the test, only a renam
 
 Steps, each with its own time limit (and never past the whole budget), recorded in <out>/result.json as
 {step, status, seconds, error}: sign_in, upload, accept, ask, open_reference. From frontend Story 10.5 a new account
-lands on the first-run guidance: sign_in creates the system and the campaign with its suggested names, and accept ends
+lands on the first-run guidance: sign_in creates the system and the campaign (with its suggested names; from the
+frontend's modernization pass of 2026-12-10, by walking the interactive guide each step starts), and accept ends
 it with "Ask the first question". With a backend older than public contract 1.90.0 (it sends no first-run state and
 still gives a new account its starter system and campaign) no guidance shows, and the steps run as before, whatever the
 frontend; a 1.90.0 backend with a frontend older than the guidance cannot pass, since that frontend cannot create the
@@ -33,6 +34,12 @@ from pathlib import Path
 STEPS = ("sign_in", "upload", "accept", "ask", "open_reference")
 DEFAULT_LIMITS = {"sign_in": 180, "upload": 720, "accept": 600, "ask": 300, "open_reference": 180}
 POLL = 1.0
+
+
+# The first-run guidance from the frontend's modernization pass (2026-12-10) suggests no names: the driver's own, and
+# the area of the app (its path, and its messages) where each kind is created.
+GUIDED_NAMES = {"system": "E2E system", "campaign": "E2E campaign"}
+GUIDED_AREAS = {"system": "systems", "campaign": "campaigns"}
 
 
 class StepFailed(Exception):
@@ -152,21 +159,48 @@ class Driver:
             self.follow_guidance()
 
     def follow_guidance(self) -> None:
-        """Steps 1 and 2 of the first-run guidance (frontend Story 10.5): the system and the campaign, each with the name
-        the guidance suggests; then step 3's "Add a material" shows. The upload step adds the material."""
+        """Steps 1 and 2 of the first-run guidance (frontend Story 10.5): the system and the campaign; then step 3's
+        button shows. The upload step adds the material.
+
+        Until the frontend's modernization pass (2026-12-10) each step held a name form: the driver keeps the name the
+        guidance suggests and presses "Create". From that pass on a step starts an interactive guide instead
+        (`firstRun.<kind>.show`), and the driver walks it as a GM would (`walk_guide`)."""
         m, page = self.m, self.page
         self.guided = True
         steps = page.get_by_role("list", name=m("firstRun.steps"), exact=True)
+        walked = m.has("firstRun.system.show")
         for kind in ("system", "campaign"):
-            name = m(f"firstRun.{kind}.suggested")
+            if walked:
+                name = GUIDED_NAMES[kind]
+                self.walk_guide(kind, steps, name)
+            else:
+                name = m(f"firstRun.{kind}.suggested")
+                steps.get_by_label(m(f"firstRun.{kind}.name"), exact=True).fill(name, timeout=self.ms())
+                steps.get_by_role("button", name=m(f"firstRun.{kind}.submit"), exact=True).click(timeout=self.ms())
             done = steps.get_by_text(m(f"firstRun.{kind}.done", name=name), exact=True)
-            steps.get_by_label(m(f"firstRun.{kind}.name"), exact=True).fill(name, timeout=self.ms())
-            steps.get_by_role("button", name=m(f"firstRun.{kind}.submit"), exact=True).click(timeout=self.ms())
             self.until(lambda: self.visible(done), f"the guidance's {kind} step was not checked off", every=1.0,
                        reload_every=15.0)
-        add = steps.get_by_role("button", name=m("firstRun.material.add"), exact=True)
+        add = steps.get_by_role("button", name=m("firstRun.material.show" if walked else "firstRun.material.add"),
+                                exact=True)
         self.until(lambda: self.visible(add), "the guidance's material step never opened", every=1.0,
                    reload_every=15.0)
+
+    def walk_guide(self, kind: str, steps, name: str) -> None:
+        """One interactive guide of the first-run guidance, from its step's button to the end: the guide's card opens
+        the list ("Open Systems") and then the form ("Open “New system”"), the driver names and creates the
+        item on the real form, and the card's "Finish" sends the browser back to the guidance."""
+        m, page = self.m, self.page
+        area = GUIDED_AREAS[kind]
+        steps.get_by_role("button", name=m(f"firstRun.{kind}.show"), exact=True).click(timeout=self.ms())
+        for step in ("open", "new"):
+            page.get_by_role("button", name=m(f"guides.items.{kind}.steps.{step}.action"),
+                             exact=True).click(timeout=self.ms())
+        page.wait_for_url(re.compile(rf"/{area}/new(?:[?#].*)?$"), timeout=self.ms())
+        page.get_by_label(m(f"{area}.form.name"), exact=True).fill(name, timeout=self.ms())
+        page.get_by_role("button", name=m(f"{area}.form.create"), exact=True).click(timeout=self.ms())
+        # The created item's page ends the guide's own step; its last card is the one with "Finish".
+        page.get_by_role("button", name=m("guides.finish"), exact=True).click(timeout=self.ms())
+        page.wait_for_url(re.compile(r"/questions(?:[?#].*)?$"), timeout=self.ms())
 
     def finish_guidance(self) -> None:
         """Ends the first-run guidance with "Ask the first question" (frontend Story 10.5), which opens a new question;
