@@ -170,7 +170,7 @@ services:
     environment:
       TUNNEL_TOKEN_FILE: /run/secrets/cloudflared_token
     secrets: [cloudflared_token]
-    # The published hostname app.gmshield.app reaches http://gmshield-frontend:3000 here (launch step D4).
+    # The published hostname gmshield.app reaches http://gmshield-frontend:3000 here (launch step D4).
     networks: [edge, tunnel]
     read_only: true
     security_opt: ["no-new-privileges:true"]
