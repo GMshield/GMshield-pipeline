@@ -15,7 +15,7 @@ from pathlib import Path
 from secrets import token_hex   # not `import secrets`: secrets() is the Gitleaks stage below
 from typing import TYPE_CHECKING
 
-from . import gates
+from . import config, gates
 from .config import NFR1_ID, RUNNER_DIR, SECRET_FILES, container_args, keep_out_regex, volume_name
 from .dockerops import UID, capture, capture_to, container_healthy, container_logs, inspect, sh
 
@@ -416,7 +416,8 @@ def signed_out_check(run: "Run", net: str, base: str, ca: Path | None, log: Path
     return status
 
 
-def _zap(run: "Run", network: str, base: str, outdir: Path, active: bool, session: ScanSession | None = None):
+def _zap(run: "Run", network: str, base: str, outdir: Path, active: bool, session: ScanSession | None = None,
+         send_auth: bool = True):
     # An https base (health_scheme = "https", the backend since L9 part B) needs no certificate here: ZAP does not
     # verify the target's leaf (checked on 2026-12-07 with ZAP 2.17.0: a TLS 1.3 leaf of a private authority scanned
     # without its ca.crt). The health probe before the scan is what verifies the leaf against the authority.
@@ -436,7 +437,7 @@ def _zap(run: "Run", network: str, base: str, outdir: Path, active: bool, sessio
     # [dast].auth_header: ZAP adds it to every request; the value reaches the container through the
     # docker CLI's environment, never a command line, a log or the summary.
     auth = {"env": {"ZAP_AUTH_HEADER": c.dast_auth_name},
-            "secret_env": {"ZAP_AUTH_HEADER_VALUE": c.dast_auth_value}} if c.dast_auth_name else {}
+            "secret_env": {"ZAP_AUTH_HEADER_VALUE": c.dast_auth_value}} if c.dast_auth_name and send_auth else {}
     mounts: list = [(outdir, "/zap/wrk", "rw")]
     hook: list[str] = []
     if session is not None:
@@ -949,6 +950,22 @@ def dast_production(run: "Run"):
         return _skip("nothing deployed")
     return _zap(run, c.prod_networks(run.s)[0], f"{c.health_scheme}://{run.prod_name}:{c.port}",
                 run.dir / "dast-post-deploy", active=False)
+
+
+def dast_public(run: "Run"):
+    """main: passive baseline scan of the public address (launch step D8), as a visitor meets it.
+
+    It goes out through the internet and Cloudflare to [dast].public_url, from gmshield-outbound (the network whose
+    egress rules let only public addresses on 443 and 587 out), signed out and without [dast].auth_header: a
+    credential of the server's never leaves it. Only after the production scan of the same run passed.
+    """
+    c = run.contract
+    if not c.dast_public_url:
+        return _skip("no public address ([dast].public_url)")
+    if not run.deployed:
+        return _skip("nothing deployed")
+    return _zap(run, config.OUTBOUND_NETWORK, c.dast_public_url, run.dir / "dast-public", active=False,
+                send_auth=False)
 
 
 # ------------------------------------------------------------------ main-only stages

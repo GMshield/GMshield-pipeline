@@ -196,7 +196,7 @@ def judge(kind: str, outcome: str, metrics: dict, gates: dict) -> tuple[str, str
             reasons.append("no store or log was searched")
         reasons += [f"no trace of the seeded data in {where}" for where in metrics.get("missing_evidence") or []]
         reasons += [f"known text found in {where}" for where in metrics.get("found_in") or []]
-    elif kind in ("dast_develop", "dast_main"):
+    elif kind in ("dast_develop", "dast_main", "dast_public"):
         threshold = f"high <= {g.get('max_high', 0)}, medium <= {g.get('max_medium', 5)}"
         reasons += _over("high alerts", metrics["high"], g.get("max_high", 0))
         reasons += _over("medium alerts", metrics["medium"], g.get("max_medium", 5))

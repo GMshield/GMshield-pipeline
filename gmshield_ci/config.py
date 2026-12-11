@@ -96,6 +96,7 @@ class ContractError(ValueError):
 
 SLICES = ("containers.slice", "ai.slice")      # [deploy].slice; staging always runs in the CI slice
 TUNNEL_NETWORK = "gmshield-tunnel"             # cloudflared's alone (security report F2): refused in [deploy].networks
+OUTBOUND_NETWORK = "gmshield-outbound"         # TCP 443 and 587 and DNS to public addresses: the public scan's route
 SERVICES = ("postgres", "redis")               # throwaway services for staging and integration tests
 MODE_VAR = "GMSHIELD_MODE"                     # set by the pipeline only (test and staging runs)
 CERTS_TARGET = "/run/gmshield/certs"           # where the certificates folder appears in the app
@@ -181,6 +182,7 @@ class Contract:
     dast_auth_name: str = ""      # [dast].auth_header "Name: value": every ZAP request carries it
     dast_auth_value: str = ""     # never printed (ContractError, summary and command lines alike)
     dast_sign_in: SignIn | None = None   # [dast.sign_in]: the active staging scan signs in; None = it does not
+    dast_public_url: str = ""     # [dast].public_url "https://<host>": main also scans it through the internet (D8)
     host_port: int = 0            # 127.0.0.1:<host_port> in production; 0 = not published
     env: dict = field(default_factory=dict)
     self_update: bool = False     # GMshield-pipeline only: deploying = updating the runner itself
@@ -292,6 +294,21 @@ def _url_path(t: dict, sect: str, key: str) -> str:
         raise ContractError(f"[{sect}].{key} = {v!r}: a URL path such as \"/health\" "
                             "(letters, digits and ._~%:@+,;=/- only)")
     return v
+
+
+_PUBLIC_URL = re.compile(r"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)/?")
+
+
+def _public_url(t: dict) -> str:
+    """[dast].public_url (launch step D8): "" when absent, else "https://<host>" without a port or a path."""
+    v = t.get("public_url", "")
+    if v == "":
+        return ""
+    m = _PUBLIC_URL.fullmatch(v) if isinstance(v, str) else None
+    if not m or "." not in m.group(1) or len(m.group(1)) > 253:
+        raise ContractError(f"[dast].public_url = {v!r}: the public address as \"https://<host>\" "
+                            "(a lower-case dotted host name, no port, path or query)")
+    return f"https://{m.group(1)}"
 
 
 def _auth_header(t: dict) -> tuple[str, str]:
@@ -439,6 +456,7 @@ def _parse(c: Contract, data: dict) -> None:
     c.openapi = str(dast.get("openapi", ""))
     c.dast_auth_name, c.dast_auth_value = _auth_header(dast)
     c.dast_sign_in = _sign_in(dast)
+    c.dast_public_url = _public_url(dast)
     c.host_port = _port(deploy, "deploy", "host_port")
     c.env = _env(deploy, "deploy")
     c.self_update = bool(deploy.get("self_update", False))
