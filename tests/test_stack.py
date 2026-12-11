@@ -19,6 +19,7 @@ ENV = f"POSTGRES_PASSWORD={PG}\nREDIS_PROBE_PASSWORD={PROBE}\nQDRANT_API_KEY={QK
 ACL = "user default off\nuser probe on #abc -@all +ping\n"
 SECRETS = {"postgres_password": PG, "redis_probe_password": PROBE, "qdrant_api_key": QKEY}   # their files
 OLD_COMPOSE = "name: rpg\nservices: {}\n"
+TOKEN = "eyJ-stand-in-tunnel-token"
 COPIED = ["compose.yaml", "postgres/start.sh", "postgres/pg_hba.conf", "postgres/pg_ident.conf", "redis/start.sh",
           "qdrant/start.sh"]
 
@@ -41,6 +42,7 @@ class StackTest(unittest.TestCase):
         self.stack.mkdir()
         (self.stack / ".env").write_text(ENV)
         (self.stack / "redis-users.acl").write_text(ACL)
+        (self.stack / "cloudflared.token").write_text(TOKEN)     # launch step D2, Dalton's (mode 400, owner 65532)
         (self.stack / "compose.yaml").write_text(OLD_COMPOSE)
         self.log.touch()
 
@@ -80,6 +82,8 @@ class StackTest(unittest.TestCase):
             "certificate": lambda: (self.home / "certs" / "redis" / "tls.key").unlink(),
             "stack secret": lambda: (self.stack / ".env").write_text("POSTGRES_PASSWORD=p1\nQDRANT_API_KEY=p3\n"),
             "account list": lambda: (self.stack / "redis-users.acl").unlink(),
+            "tunnel token": lambda: (self.stack / "cloudflared.token").unlink(),
+            "empty tunnel token": lambda: (self.stack / "cloudflared.token").write_text(""),
             "backend password": lambda: (self.home / "secrets" / "backend.env").write_text("GMSHIELD_DB_USER=x\n"),
         }
         for name, breaks in cases.items():
@@ -116,10 +120,21 @@ class StackTest(unittest.TestCase):
         self.up()
         self.assertEqual((self.stack / ".env").read_text(), ENV)
         self.assertEqual((self.stack / "redis-users.acl").read_text(), ACL)
+        self.assertEqual((self.stack / "cloudflared.token").read_text(), TOKEN)
         for f in COPIED:
             self.assertEqual((self.stack / f).read_bytes(), (REPO / "infra" / f).read_bytes(), f)
         self.assertEqual((self.stack / "compose.yaml.before-1-6").read_text(), OLD_COMPOSE)
         self.assertTrue([c for c in self.calls() if c.startswith("compose ") and " up -d" in c])
+
+    def test_a_compose_file_without_cloudflared_needs_no_token(self):
+        """The trial's copy has no cloudflared (tests/stack_trial.sh), and so no token."""
+        (self.stack / "cloudflared.token").unlink()
+        infra = Path(self.tmp.name) / "infra"
+        shutil.copytree(REPO / "infra", infra)
+        text = (infra / "compose.yaml").read_text()
+        (infra / "compose.yaml").write_text(text.replace("\n  cloudflared:", "\n  tunnelless:"))
+        self.up(GMSHIELD_INFRA=str(infra))
+        self.assertFalse((self.stack / "cloudflared.token").exists())
 
     def test_the_old_compose_file_is_saved_once(self):
         self.up()
