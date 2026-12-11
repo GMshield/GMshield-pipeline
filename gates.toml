@@ -68,3 +68,10 @@ max_medium = 5
 max_high = 0
 max_medium = 10
 rollback_on_fail = true
+
+[dast_public]           # launch step D8: the same scan of the contract's [dast].public_url, through the internet
+                        # and Cloudflare, after [dast_main] passed. Over the gate: rolled back like [dast_main]; a
+                        # scan that could not run fails the run without a rollback.
+max_high = 0
+max_medium = 10
+rollback_on_fail = true

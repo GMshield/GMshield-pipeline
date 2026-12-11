@@ -38,6 +38,8 @@ push to main ────► Resolve flow              (only via pull request fr
                     ► Deploy (prd)           (health-checked; unhealthy -> the previous container,
                                               kept stopped as gmshield-<service>-previous, is restored)
                     ► DAST post-deploy       (ZAP passive baseline; gate fail -> rollback)
+                    ► DAST public address    ([dast].public_url through the internet and Cloudflare;
+                                              gate fail -> rollback; could not run -> run failed, kept)
                     ► Release                (artifacts/<repo>/releases/<tag>, :prod tag, GitHub release)
 ```
 
@@ -180,6 +182,7 @@ these options existed. The template documents each option and its default; in sh
 | | `certs` | Production: the service's own folder `~/gmshield-ci/certs/<service>/` (`tls.crt`, `tls.key`, `ca.crt`; never another service's key or the CA key) read-only at `/run/gmshield/certs` (beside it, for a service on the secret lists, its container's own secrets folder at `/run/gmshield/secrets`: "Secrets as files"; the env file's other lines are variables); a missing folder (or, with `"https"`, a missing `ca.crt` in it) fails the deploy before production is touched. Staging: a throwaway CA and leaf (`ca.crt`, `tls.crt`, `tls.key`, for `app` and `<service>`) made with `openssl` for that run; the private authority never enters `ci.slice`. |
 | `[dast]` | `path`, `openapi` | Where ZAP starts crawling; or, with `openapi` (e.g. `/v3/api-docs`), an API scan of that description on develop. |
 | | `auth_header` | One header line `"Name: value"` (an HTTP token as the name, printable ASCII as the value, no line break) that ZAP adds to every scan request, passed to the ZAP container as `ZAP_AUTH_HEADER=<name>` and `ZAP_AUTH_HEADER_VALUE=<value>`. The value goes through the docker CLI's environment and is never printed (not in errors, command lines or the stage summary). Only a public test-mode value belongs here, e.g. the backend's test-mode frontend credential, so that the API scan reaches the controllers instead of meeting 401s. `""` or absent: no header. |
+| | `public_url` | The app's public address, `"https://<host>"` (a lower-case dotted host name, no port, path or query; a trailing `/` is dropped), for the main run's scan of it (launch step D8, "The public address" below). Absent: no such scan. |
 | `[dast.sign_in]` | `kind`, `header`, `check_path`, `keep_out` | Develop's active staging scan signs in (see "Authenticated scans" below); never production. `kind`: `"google-stand-in"` (a new account through the backend's test-mode Google stand-in; its session goes as `X-Session-Token`) or `"header"` (the fixed line `header`, `"Name: value"` as `auth_header`, e.g. a stand-in's session cookie; required with `"header"`, refused with `"google-stand-in"`, never printed). `check_path` (required): a URL path that answers 200 only when signed in. `keep_out`: URL paths without a query that ZAP requests without the session (sign-out, renewal, account deletion); default `[]`. A `Cookie` header replaces the whole Cookie header, so the app's other cookies are not sent. `keep_out` ignores the HTTP method (a kept-out path is left out for GET as for DELETE), and the kept-out paths are scanned signed out. An unknown key or a wrong value is refused, naming the key, never the value. Absent: the scan runs signed out. |
 | `[staging]` | `env` | Added over `[deploy].env` in staging only |
 | | `services` | `postgres` and/or `redis`, started on the run's internal network under those names and ready (`pg_isready`, `redis-cli ping`) before the app starts |
@@ -229,6 +232,16 @@ connected or started, is unhealthy, or fails the post-deploy DAST gate, it is re
 container is renamed back and started exactly as it was (its own image, networks, mounts and
 settings, not rebuilt from the new contract). The previous container is removed once the
 post-deploy DAST passes (or fails while `rollback_on_fail` is off). Named volumes are never removed by a deploy.
+
+**The public address (launch step D8).** With `[dast].public_url` in the contract (the frontend's
+`https://gmshield.app`), a main run whose post-deploy scan passed scans that address too: the same passive
+baseline, as a visitor meets it, through the internet, Cloudflare and the tunnel. ZAP runs on
+`gmshield-outbound`, the one network whose egress rules let public addresses on 443 out, signed out and without
+`[dast].auth_header` (a credential of the server's never leaves it). Its gate is `[dast_public]` in `gates.toml`
+(high 0, medium 10). Over the gate, the new version is rolled back like after `[dast_main]`; a scan that could not
+run (no internet, Cloudflare down, the server's address refused) fails the run but keeps the new version, since
+it says nothing about the version: the run is then not a release, and a rerun of main or the next merge scans
+again. Reports are in the run's `dast-public/`.
 
 **Redeploy (security report F5).** A container keeps the settings it was created with, so a changed
 `~/gmshield-ci/secrets/<service>.env` or certificates folder reaches an app only when its container is

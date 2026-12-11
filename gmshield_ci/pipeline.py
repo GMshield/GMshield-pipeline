@@ -210,13 +210,31 @@ def main_flow(run: Run) -> None:
                 msg = stages.rollback(run, run.dir / "deploy.log")
                 run.notes.append(f"Post-deploy DAST failed: {msg}.")
             else:
-                stages.discard_previous(run)    # the new version stands; the kept previous one goes
+                _public_scan(run)
     elif run.contract.self_update and _passed(run):
         stages.execute(run, "deploy", "Deploy (pipeline self-update)", None, _self_update)
     run.result = "passed" if _passed(run) else "failed"
     if run.result == "passed":
         stages.mark_prod(run)
         stages.execute(run, "release", "Release", None, _release)
+
+
+def _public_scan(run: Run) -> None:
+    """Launch step D8: the public address scanned through the internet once production stands. Findings over the
+    [dast_public] gate roll back like [dast_main]'s; a scan that could not run (the internet, Cloudflare) fails the
+    run and keeps the new version, since that says nothing about it."""
+    [pub] = stages.execute(run, "dast_public", "DAST post-deploy (public address, passive)", "dast_public",
+                           stages.dast_public)
+    could_not_run = pub.outcome == "error"
+    if pub.status == "failed" and not could_not_run and \
+            run.s.gates.get("dast_public", {}).get("rollback_on_fail", True):
+        msg = stages.rollback(run, run.dir / "deploy.log")
+        run.notes.append(f"Post-deploy DAST of the public address failed: {msg}.")
+        return
+    if pub.status == "failed" and could_not_run:
+        run.notes.append("The public address could not be scanned: the new version stands, but this run is not a "
+                         "release. Look at dast-public/zap.log, then merge again or rerun main.")
+    stages.discard_previous(run)    # the new version stands; the kept previous one goes
 
 
 def redeploy_flow(run: Run) -> None:
