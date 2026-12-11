@@ -112,7 +112,9 @@ from .alerts import Alerts, Journal
 from .backups import POSTGRES, Result, Shell, file_lock
 from .config import Settings
 
-CONTAINERS = ("postgres", "redis", "qdrant", "registry", "gmshield-backend", "gmshield-frontend", "gmshield-worker")
+# cloudflared: the public site's tunnel (launch step D3); stopped, the site is off the internet (app.down).
+CONTAINERS = ("postgres", "redis", "qdrant", "registry", "gmshield-backend", "gmshield-frontend", "gmshield-worker",
+              "cloudflared")
 # From each app's .gmshield/pipeline.toml: its first production network, its health_scheme, port and health_path,
 # and for HTTPS the certificates folder whose ca.crt the probe verifies the app against (L9 part B: the backend
 # serves HTTPS only, its leaf names gmshield-backend).
@@ -169,7 +171,7 @@ REBOOT_PKGS_SHOWN = 20
 _PKG = re.compile(r"[a-z0-9][a-z0-9.+-]{0,127}")
 
 # images.vulnerable (security report F11): what the weekly rescan looks at, and its time limits.
-RESCAN = ("gmshield-backend", "gmshield-frontend", "gmshield-worker", "postgres", "redis", "qdrant")
+RESCAN = ("gmshield-backend", "gmshield-frontend", "gmshield-worker", "postgres", "redis", "qdrant", "cloudflared")
 RESCAN_WEEKDAY = 0                         # Monday: the day a pass starts, and its report's day
 RESCAN_HOUR = 10                           # UTC (07:00 in Brasilia): the report comes about half an hour later
 REPORT = "images.report"

@@ -9,7 +9,7 @@
 #     frontend  edge, app           backend  app, data, work, outbound
 #     worker    work, model, outbound
 #     postgres  data                redis, qdrant  work
-#     cloudflared (launch step D3, not deployed yet)  edge, tunnel; nothing else ever joins tunnel
+#     cloudflared  edge, tunnel; nothing else ever joins tunnel (launch step D3)
 #   Ollama runs on the host and listens on the gmshield-model gateway (172.30.5.1) only
 #   (deploy/secure-ollama.sh); ufw lets the model subnet alone reach it.
 # - The registry keeps 127.0.0.1:5000 (the pipeline pushes from the host) on a network of its own.
@@ -31,6 +31,8 @@
 #   keeps them there) into ~/stack/secrets/ (folder 700, files 600, roberto's) at each `up`; each service mounts
 #   its own read-only at /run/secrets/<name> (Compose's `secrets:`, a bind mount outside Swarm), and its start
 #   script or health check reads it there, as root, through DAC_READ_SEARCH.
+# - cloudflared's tunnel token (launch step D2) is ~/stack/cloudflared.token, which Dalton writes by hand: owner
+#   65532 (the image's user), mode 400. stack.sh never writes or reads it, and refuses `up` without it.
 name: rpg
 
 services:
@@ -155,13 +157,35 @@ services:
     mem_limit: 256m
     cpus: 0.5
 
+  cloudflared:         # the public site's only way in (launch step D3): an outbound tunnel to Cloudflare
+    # 2026.11.2: the newest release at least two weeks old on 2026-12-11 (released 2026-11-23); TUNNEL_TOKEN_FILE
+    # needs 2025.4.0 or later. Pinned: Cloudflare's examples use :latest. Distroless, as user 65532.
+    image: cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6
+    container_name: cloudflared
+    restart: unless-stopped
+    # --no-autoupdate: its update check uses port 443, which gmshield-tunnel does not let out. The metrics stay on
+    # the container's loopback: the frontend shares gmshield-edge with it. The token is read from the file alone,
+    # never from the command line or an environment value.
+    command: ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:20241", "run"]
+    environment:
+      TUNNEL_TOKEN_FILE: /run/secrets/cloudflared_token
+    secrets: [cloudflared_token]
+    # The published hostname app.gmshield.app reaches http://gmshield-frontend:3000 here (launch step D4).
+    networks: [edge, tunnel]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: 0.5
+
   networks:            # creates the networks no data service joins (Compose creates only the ones in use);
                        # it runs `true` and exits at each `up`, so it holds nothing and reaches nothing
     image: redis:8.10.4-alpine@sha256:8685dec4bd1a1a8957f9dd07e9b61221c5b6fcf3d338e734838a71a1e522bb24
     container_name: gmshield-networks
     restart: "no"
     entrypoint: ["true"]
-    networks: [edge, app, model, outbound, tunnel]
+    networks: [app, model, outbound]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     pids_limit: 16
@@ -169,7 +193,7 @@ services:
     cpus: 0.1
 
 networks:
-  edge:                # frontend; later cloudflared (launch), which reaches the frontend here
+  edge:                # frontend and cloudflared, which reaches the frontend here
     name: gmshield-edge
     internal: true
     driver_opts: {com.docker.network.bridge.name: gmshield-edge}
@@ -221,3 +245,5 @@ secrets:               # written by deploy/stack.sh from ~/stack/.env at each `u
     file: ./secrets/redis_probe_password
   qdrant_api_key:
     file: ./secrets/qdrant_api_key
+  cloudflared_token:   # Dalton's, by hand (launch step D2); not from .env
+    file: ./cloudflared.token

@@ -9,7 +9,8 @@
 #   bash deploy/stack.sh status   the containers, their health and the networks
 #
 # Before the first `up`: bash deploy/certs.sh issue && bash deploy/data-credentials.sh
-# ~/stack keeps .env and redis-users.acl (written by data-credentials.sh) and secrets/ (written by `up` from .env);
+# ~/stack keeps .env and redis-users.acl (written by data-credentials.sh), secrets/ (written by `up` from .env) and
+# cloudflared.token (Dalton's, launch step D2);
 # everything else there is replaced by infra/ on each `up`, so never edit ~/stack by hand. Nothing secret is ever
 # printed.
 # Security report F17 part C: each `up` writes the three values of .env into ~/stack/secrets/ (folder 700, files
@@ -54,6 +55,11 @@ preconditions() {
     [ -n "$(value "$STACK/.env" "$k")" ] || r+=("$k is missing in $STACK/.env (run deploy/data-credentials.sh)")
   done
   [ -s "$STACK/redis-users.acl" ] || r+=("$STACK/redis-users.acl is missing (run deploy/data-credentials.sh)")
+  # cloudflared's token (launch step D2): Dalton's file, owner 65532 and mode 400, so only its size is looked at.
+  # Without it Compose refuses the whole stack. A copy of compose.yaml without cloudflared (the trial) needs none.
+  if grep -q '^  cloudflared:' "$INFRA/compose.yaml" 2>/dev/null && [ ! -s "$STACK/cloudflared.token" ]; then
+    r+=("$STACK/cloudflared.token is missing or empty (launch step D2 in docs/LAUNCH-READINESS.md)")
+  fi
   k=$(value "$CI_HOME/secrets/backend.env" GMSHIELD_DB_PASSWORD)
   if [ -z "$k" ]; then
     r+=("GMSHIELD_DB_PASSWORD is missing in $CI_HOME/secrets/backend.env (run deploy/data-credentials.sh)")

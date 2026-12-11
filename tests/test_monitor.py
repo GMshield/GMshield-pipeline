@@ -294,7 +294,7 @@ class MonitorTest(unittest.TestCase):
         lines = self.once()
 
         self.assertEqual([l["event"] for l in lines], ["monitor.ok"])
-        self.assertEqual(lines[0]["parts"], 12)
+        self.assertEqual(lines[0]["parts"], 13)
         self.assertEqual(FakeSMTP.sent, [])
         history = (self.home / "state" / "monitor" / "history.jsonl").read_text()
         self.assertIn('"monitor.ok"', history)
@@ -649,7 +649,7 @@ class MonitorTest(unittest.TestCase):
 
         self.assertEqual(self.subjects(), ["GMshield server.started: roberto-server"])
         body = FakeSMTP.sent[0][1].get_content()
-        self.assertIn("parts: 12 of 12 parts up", body)
+        self.assertIn("parts: 13 of 13 parts up", body)
         self.assertIn("bootTime: 2026-12-07T11:57:55Z", body)
         self.later(5)
         self.once()
@@ -670,7 +670,7 @@ class MonitorTest(unittest.TestCase):
         self.once()
         self.assertEqual(self.subjects(), ["GMshield server.started_degraded: roberto-server"])
         body = FakeSMTP.sent[0][1].get_content()
-        self.assertIn("parts: 11 of 12 parts up", body)
+        self.assertIn("parts: 12 of 13 parts up", body)
         self.assertIn("codes: app.down:gmshield-frontend", body)
 
         self.later(5)
@@ -778,7 +778,7 @@ class MonitorTest(unittest.TestCase):
         down = [l for l in lines if l["event"] == "app.down"]
         self.assertEqual([(l["part"], l["probeExit"]) for l in down], [("gmshield-backend", 124)])
 
-    def test_a_docker_that_answers_nothing_is_one_problem_not_seven(self):
+    def test_a_docker_that_answers_nothing_is_one_problem_not_one_per_container(self):
         self.settled()
         self.host.containers.clear()
         self.host.calls.clear()
@@ -787,7 +787,7 @@ class MonitorTest(unittest.TestCase):
 
         down = [l for l in lines if l["event"] == "app.down"]
         self.assertEqual(down, [{"time": down[0]["time"], "event": "app.down", "part": "docker",
-                                 "reason": "docker_unanswered", "containers": 7}])
+                                 "reason": "docker_unanswered", "containers": 8}])
         self.assertFalse([c for c in self.host.calls if c[:2] == ["docker", "run"]])
 
     def test_a_docker_that_answers_nothing_never_clears_the_containers_already_down(self):
@@ -828,7 +828,7 @@ class MonitorTest(unittest.TestCase):
         self.once()
 
         body = FakeSMTP.sent[0][1].get_content()
-        self.assertIn("parts: 11 of 12 parts up, 0 not judged", body)
+        self.assertIn("parts: 12 of 13 parts up, 0 not judged", body)
         self.assertIn("codes: unit.down:ollama\n", body)
         self.assertIn("unjudged: jobs.failing\n", body)
 
@@ -841,7 +841,7 @@ class MonitorTest(unittest.TestCase):
         self.once()
 
         body = FakeSMTP.sent[0][1].get_content()
-        self.assertIn("parts: 5 of 12 parts up, 7 not judged", body)
+        self.assertIn("parts: 5 of 13 parts up, 8 not judged", body)
         self.assertIn("unjudged: app.down", body)
 
     def test_a_degraded_boot_report_keeps_a_problem_open_since_before_the_reboot(self):
@@ -1048,7 +1048,7 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual([{k: v for k, v in l.items() if k != "time"} for l in lines], [
             {"event": "security.seen", "part": "request.refused", "count": 2, "windowMinutes": 60,
              "newest": "2026-12-07T11:53:00Z"},
-            {"event": "monitor.ok", "parts": 12, "skipped": {"backup.missing": "timer not installed", **NO_TRIVY}}])
+            {"event": "monitor.ok", "parts": 13, "skipped": {"backup.missing": "timer not installed", **NO_TRIVY}}])
         self.assertEqual(FakeSMTP.sent, [])
         self.assertEqual(self.state()["problems"], {})
 
@@ -1523,7 +1523,7 @@ class MonitorTest(unittest.TestCase):
         self.later(5)
         lines = self.once()
         self.assertEqual({k: v for k, v in lines[-1].items() if k != "time"}, {
-            "event": "monitor.ok", "parts": 12, "held": ["security.events:session.ended"],
+            "event": "monitor.ok", "parts": 13, "held": ["security.events:session.ended"],
             "skipped": {"backup.missing": "timer not installed", **NO_TRIVY}})
         before = self.state()
         self.assertEqual(self.once(dry_run=True)[-1]["held"], ["security.events:session.ended"])
@@ -2125,7 +2125,7 @@ class MonitorTest(unittest.TestCase):
         # Nothing found: the weekly report all the same, one mail, every image in it.
         self.assertEqual(self.subjects(), ["GMshield images.report: 2026-12-07"])
         body = self.reports()[0]
-        for row in ("images: 6", "withFindings: 0", "findings: 0", "new: 0", "fixed: 0",
+        for row in ("images: 7", "withFindings: 0", "findings: 0", "new: 0", "fixed: 0",
                     "gmshield-backend: localhost:5000/gmshield-backend:prod; 0 found"):
             self.assertIn(row + "\n", body)
 
@@ -2295,7 +2295,7 @@ class MonitorTest(unittest.TestCase):
         self.host.save_rc = 0                                # the others first, then the three that failed
         lines = self.until_rescanned()
         self.assertEqual([l["part"] for l in lines if l["event"] == "images.scanned"],
-                         ["postgres", "redis", "qdrant", "gmshield-backend", "gmshield-frontend", "gmshield-worker"])
+                         ["postgres", "redis", "qdrant", "cloudflared", "gmshield-backend", "gmshield-frontend", "gmshield-worker"])
         self.assertEqual(self.subjects()[-1], "GMshield images.report: 2026-12-14")
 
     def test_no_scan_starts_late_in_a_run(self):
@@ -2340,7 +2340,7 @@ class MonitorTest(unittest.TestCase):
         self.assertNotIn("redis", [l["part"] for l in lines if l["event"] == "images.scanned"])
         self.assertEqual([l["images"] for l in lines if l["event"] == "images.rescanned"], [len(monitor.RESCAN) - 1])
         body = self.reports()[-1]
-        self.assertIn("images: 5\n", body)
+        self.assertIn("images: 6\n", body)
         self.assertNotIn("\nredis: ", body)
         state = json.loads((self.home / "state" / "monitor" / "state.json").read_text())
         self.assertNotIn("redis", state["rescan"]["images"])
