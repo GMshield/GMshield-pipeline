@@ -1930,3 +1930,7 @@ roberto-server, as roberto, in this order (each command prints names, never a va
    their tests side by side (`tests/parallel.py`): a new module of that kind opts in the same way.
 
 Pinned tool versions and digests: [`tools.toml`](tools.toml). Watched repositories: [`repos.toml`](repos.toml).
+
+## License
+
+The code is under the MIT License: see [LICENSE](LICENSE). The SRD 5.2.1 excerpts in `quality/sm1/` and `quality/sm2/` stay under CC-BY-4.0: see each folder's `ATTRIBUTION.txt`.
