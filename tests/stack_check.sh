@@ -854,6 +854,18 @@ done
 others=$(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' "${NET}tunnel" 2>/dev/null | tr ' ' '\n' |
          grep -vxE -e "${PFX}cloudflared" -e "stack-check-tunnel-[0-9]+" -e "" | xargs)
 [ -z "$others" ] && pass "${NET}tunnel holds no container but cloudflared" || fail "${NET}tunnel also holds: $others"
+# cloudflared itself (launch step D3): on gmshield-edge and gmshield-tunnel and nothing else (AD-2, F2), as the image's
+# user, read-only, with no capability. A trial copy has no cloudflared (no token).
+if [ -n "$PFX" ] || [ "$NET" != gmshield- ]; then
+  skip "cloudflared: this run checks a copy of the stack, which has no tunnel"
+elif ! docker inspect cloudflared >/dev/null 2>&1; then
+  fail "cloudflared: no such container (launch step D3: bash deploy/stack.sh up)"
+else
+  got=$(docker inspect -f '{{.State.Running}} {{range $n, $_ := .NetworkSettings.Networks}}{{$n}},{{end}} user={{.Config.User}} ro={{.HostConfig.ReadonlyRootfs}} drop={{.HostConfig.CapDrop}} add={{.HostConfig.CapAdd}}' cloudflared)
+  want="true gmshield-edge,gmshield-tunnel, user=65532:65532 ro=true drop=[ALL] add=[]"
+  [ "$got" = "$want" ] && pass "cloudflared runs on gmshield-edge and gmshield-tunnel only, as 65532, read-only, no capability" ||
+    fail "cloudflared: expected '$want', got '$got'"
+fi
 
 section "The apps answer their health check, from inside their networks"
 # Every row above can pass while an app is down: on 2026-12-05 `stack.sh up` replaced Redis's container, the

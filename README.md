@@ -605,9 +605,9 @@ an attack; this check reads those lines and mails their names and counts.
 **Weekly image rescan** (`images.vulnerable`, security report F11). Trivy scans an app's image when the pipeline
 builds it; the rescan looks again at what runs, with the vulnerability database of the day.
 
-- **What:** the images of `gmshield-backend`, `gmshield-frontend`, `gmshield-worker`, `postgres`, `redis` and
-  `qdrant` (`RESCAN`), as each container runs it (its image id). Not the registry and no CI tool image (ZAP,
-  Trivy, Semgrep, SonarQube). `cloudflared` joins the list when it is deployed (launch step D3).
+- **What:** the images of `gmshield-backend`, `gmshield-frontend`, `gmshield-worker`, `postgres`, `redis`,
+  `qdrant` and `cloudflared` (`RESCAN`; `cloudflared` since launch step D3), as each container runs it (its image
+  id). Not the registry and no CI tool image (ZAP, Trivy, Semgrep, SonarQube).
 - **When:** every Monday: a pass starts on the first run at or after 10:00 UTC (07:00 in Brasília; `RESCAN_WEEKDAY`,
   `RESCAN_HOUR`), or, when the server was off then, on the first run after it (`rescan.started` in
   `state/monitor/state.json` is before the latest Monday 10:00). It queues every container of the list that exists;
@@ -1033,13 +1033,13 @@ it healthy.
 
 | Network | Subnet | Internet | Members |
 |---|---|---|---|
-| `gmshield-edge` | 172.30.1.0/24 | no | frontend (later the tunnel) |
+| `gmshield-edge` | 172.30.1.0/24 | no | frontend, `cloudflared` |
 | `gmshield-app` | 172.30.2.0/24 | no | frontend, backend |
 | `gmshield-data` | 172.30.3.0/24 | no | backend, postgres |
 | `gmshield-work` | 172.30.4.0/24 | no | backend, worker, redis, qdrant |
 | `gmshield-model` | 172.30.5.0/24 | no | worker; Ollama on the host at the gateway 172.30.5.1:11434 |
 | `gmshield-outbound` | 172.30.6.0/24 | TCP 443 and 587, DNS | backend, worker |
-| `gmshield-tunnel` | 172.30.8.0/24 | port 7844 (Cloudflare), DNS | `cloudflared` alone (launch step D3; empty until then) |
+| `gmshield-tunnel` | 172.30.8.0/24 | port 7844 (Cloudflare), DNS | `cloudflared` alone (launch step D3) |
 | `gmshield-registry` | 172.30.7.0/24 | yes | registry (127.0.0.1:5000) |
 
 Compose creates every network (a `gmshield-networks` container that only runs `true` holds the ones no
@@ -1048,6 +1048,16 @@ host port. The limits in the "Internet" column of `gmshield-outbound` and `gmshi
 `deploy/secure-network.sh` has run (below); before that both networks send anything. No app joins
 `gmshield-tunnel`: whatever is on it shares `cloudflared`'s route out, so a contract that lists it in
 `[deploy].networks` is refused.
+
+**The tunnel (launch step D3).** `cloudflared` is a service of `infra/compose.yaml`: Cloudflare's image pinned by
+version and digest, `tunnel --no-autoupdate --metrics 127.0.0.1:20241 run`, on `gmshield-edge` and
+`gmshield-tunnel` only, as the image's user 65532, read-only, with no capability. It reads its token from
+`~/stack/cloudflared.token` (Dalton's, launch step D2: owner 65532, mode 400), mounted as the Compose secret
+`cloudflared_token` through `TUNNEL_TOKEN_FILE`; the token is never on a command line or in an environment value.
+`deploy/stack.sh up` refuses to start without that file, and never reads or writes it. The tunnel publishes
+nothing until a public hostname is added in Cloudflare's dashboard (step D4). The monitor watches the container
+(`app.down`) and rescans its image weekly. `tests/stack_check.sh` checks its networks, user and hardening; a trial
+(`tests/stack_trial.sh`) drops it from its copy, having no token.
 
 **Outbound filter and SSH (security report F2, F8).** `sudo bash deploy/secure-network.sh
 plan|apply|status|remove` (after `stack.sh up`, since it needs `gmshield-tunnel`; `plan` works without

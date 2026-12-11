@@ -43,6 +43,14 @@ sed -i -e 's/^name: rpg$/name: gmshield-trial/' \
        -e 's/172\.30\./172.29./g' \
        -e 's/external: true.*/external: false/' \
        -e 's/127\.0\.0\.1:5000:5000/127.0.0.1:15999:5000/' "$T/infra/compose.yaml"
+# No cloudflared in a trial (launch step D3): it has no token, and must not reach Cloudflare. Its service and its
+# secret go; the helper then creates gmtrial-edge and gmtrial-tunnel, which the trial's stack_check.sh probes.
+awk '/^  cloudflared(_token)?:/ {skip=1; next} skip && /^(  )?[a-z]/ {skip=0} !skip' "$T/infra/compose.yaml" > "$T/compose.tmp"
+mv "$T/compose.tmp" "$T/infra/compose.yaml"
+sed -i 's/^    networks: \[app, model, outbound\]$/    networks: [app, model, outbound, edge, tunnel]/' "$T/infra/compose.yaml"
+if grep -qE '^  cloudflared' "$T/infra/compose.yaml" || ! grep -q '^    networks: \[app, model, outbound, edge, tunnel\]$' "$T/infra/compose.yaml"; then
+  echo "the trial copy still has cloudflared, or its helper does not create edge and tunnel; stopping" >&2; exit 1
+fi
 if grep -qE 'external: true|name: gmshield-|172\.30\.|^name: rpg' "$T/infra/compose.yaml"; then
   echo "the trial copy still names a live resource; stopping" >&2; exit 1
 fi

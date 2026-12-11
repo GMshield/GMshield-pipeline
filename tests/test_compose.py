@@ -46,7 +46,7 @@ class ComposeTest(unittest.TestCase):
         cls.services = services(COMPOSE.read_text())
 
     def test_the_reader_sees_every_service(self):
-        self.assertEqual(set(self.services), {"postgres", "redis", "qdrant", "registry", "networks"})
+        self.assertEqual(set(self.services), {"postgres", "redis", "qdrant", "registry", "cloudflared", "networks"})
 
     def test_every_service_drops_all_capabilities_and_cannot_gain_any(self):
         for name, svc in self.services.items():
@@ -107,7 +107,7 @@ class ComposeTest(unittest.TestCase):
         """Security report F17 part C: what `environment:` holds shows in `docker inspect` and /proc/<pid>/environ."""
         text = COMPOSE.read_text()
         for name in ("POSTGRES_PASSWORD", "REDISCLI_AUTH", "QDRANT__SERVICE__API_KEY", "REDIS_PROBE_PASSWORD",
-                     "QDRANT_API_KEY"):
+                     "QDRANT_API_KEY", "TUNNEL_TOKEN"):
             self.assertNotRegex(text, rf"(?m)^\s+{name}:", name)       # no variable of that name
             self.assertNotIn("${" + name, text)                        # no value of ~/stack/.env interpolated
         self.assertNotIn("env_file", text)
@@ -119,10 +119,31 @@ class ComposeTest(unittest.TestCase):
         declared = dict(re.findall(r"(?m)^  ([a-z_]+):\n    file: \./secrets/([a-z_]+)$", text.split("\nsecrets:", 1)[1]))
         self.assertEqual(declared, {name: name for name in SECRETS.values()})
         for name, svc in self.services.items():
-            self.assertEqual(items(svc.get("secrets", "")), [SECRETS[name]] if name in SECRETS else [], name)
+            own = [SECRETS[name]] if name in SECRETS else ["cloudflared_token"] if name == "cloudflared" else []
+            self.assertEqual(items(svc.get("secrets", "")), own, name)
         stack = (REPO / "deploy" / "stack.sh").read_text()             # the files stack.sh writes, from .env
         for name in SECRETS.values():
             self.assertRegex(stack, rf"\b{name}:[A-Z_]+\b")
+
+    def test_cloudflared_reads_its_token_from_dalton_s_file_alone(self):
+        """Launch step D3: the token is ~/stack/cloudflared.token (step D2, by hand), mounted as a Compose secret;
+        it is never on the command line, in an environment value, or written by stack.sh."""
+        text = COMPOSE.read_text()
+        self.assertIn("\n  cloudflared_token:   # Dalton's, by hand (launch step D2); not from .env\n    file: ./cloudflared.token\n",
+                      text.split("\nsecrets:", 1)[1])
+        block = text.split("\n  cloudflared:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("\n      TUNNEL_TOKEN_FILE: /run/secrets/cloudflared_token\n", block)
+        self.assertNotIn("--token", block)
+        self.assertNotIn("cloudflared_token", (REPO / "deploy" / "stack.sh").read_text())
+
+    def test_cloudflared_is_pinned_hardened_and_never_updates_itself(self):
+        svc = self.services["cloudflared"]
+        self.assertRegex(svc["image"], r"^cloudflare/cloudflared:20[0-9]{2}\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$")
+        self.assertEqual((svc["container_name"], svc["restart"], svc["read_only"]), ("cloudflared", "unless-stopped", "true"))
+        self.assertNotIn("user", svc)                                  # the image's own user, 65532
+        self.assertNotIn("cap_add", svc)
+        self.assertNotIn("ports", svc)                                 # the tunnel only goes out
+        self.assertEqual(items(svc["command"]), ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:20241", "run"])
 
     def test_what_the_script_hands_over_is_never_what_a_link_points_to(self):
         self.assertIn(" -exec chown -h ", QDRANT_START.read_text())
@@ -166,8 +187,7 @@ class NetworksTest(unittest.TestCase):
                          ("gmshield-tunnel", "172.30.8.0/24", "gmshield-tunnel"))
         joined = {name: items(svc["networks"]) for name, svc in self.services.items()}
         self.assertEqual(joined, {"postgres": ["data"], "redis": ["work"], "qdrant": ["work"], "registry": ["registry"],
-                                  "networks": ["edge", "app", "model", "outbound", "tunnel"]})
-        self.assertNotIn("cloudflared", self.services)               # launch step D3, not this file yet
+                                  "cloudflared": ["edge", "tunnel"], "networks": ["app", "model", "outbound"]})
 
     def test_the_helper_creates_every_network_no_data_service_joins(self):
         used = {n for name, svc in self.services.items() if name != "networks" for n in items(svc["networks"])}
