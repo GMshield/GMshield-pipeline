@@ -568,6 +568,40 @@ class DastAuthHeaderTest(unittest.TestCase):
         self.assertIn("do curl -fsS -m 10 --cacert /certs/ca.crt -o /dev/null 'https://app:8443/actuator/health' "
                       "&& exit 0; sleep 3; done", verified)
 
+    def test_the_public_address_is_https_and_a_host_alone(self):
+        self.assertEqual(self.dast("").dast_public_url, "")
+        self.assertEqual(self.dast('public_url = ""').dast_public_url, "")
+        for given, kept in (("https://gmshield.app", "https://gmshield.app"),
+                            ("https://gmshield.app/", "https://gmshield.app"),
+                            ("https://app.gmshield.app", "https://app.gmshield.app")):
+            with self.subTest(given=given):
+                self.assertEqual(self.dast(f'public_url = "{given}"').dast_public_url, kept)
+        for bad in ('"http://gmshield.app"', '"https://gmshield.app:8443"', '"https://gmshield.app/sign-in"',
+                    '"https://gmshield.app/?x=1"', '"https://GMshield.app"', '"https://localhost"',
+                    '"gmshield.app"', '"https://-x.app"', "1"):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ContractError, r"\[dast\].public_url"):
+                    self.dast(f"public_url = {bad}")
+
+    def test_a_scan_without_the_server_s_header_sends_none_even_when_the_contract_has_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            report = (FIX / "reports" / "zap.json").read_bytes()
+
+            class ZapDocker(FakeDocker):
+                def run(self, name, image, args, **kw):
+                    (kw["mounts"][0][0] / "zap.json").write_bytes(report)
+                    return super().run(name, image, args, **kw)
+
+            run = types.SimpleNamespace(s=settings(tmp), contract=self.dast(f'auth_header = "Authorization: {self.VALUE}"'),
+                                        docker=ZapDocker(), src=tmp / "src")
+            outcome, _, _, _ = stages._zap(run, "net", "https://gmshield.app", tmp / "dast", False, send_auth=False)
+        self.assertEqual(outcome, "ok")
+        [(_, _, args, kw)] = run.docker.calls
+        self.assertNotIn("env", kw)
+        self.assertNotIn("secret_env", kw)
+        self.assertNotIn(self.VALUE, " ".join(args))
+
     def test_zap_without_the_key_passes_no_header(self):
         with tempfile.TemporaryDirectory() as d:
             _, kw, _ = self.zap_run(self.dast(""), Path(d))
@@ -615,8 +649,9 @@ class RuntimeTest(unittest.TestCase):
             mock.patch.object(stages, "capture", self.fake_capture),
             mock.patch.object(stages, "container_logs", lambda name, dest: Path(dest).write_text("log")),
             mock.patch.object(stages, "inspect", lambda obj, fmt: self.inspected.get((obj, fmt))),
-            mock.patch.object(stages, "_zap", lambda run, net, base, outdir, active, session=None:
-                              ("ok", {"base": base, "net": net}, [], "zap")),
+            mock.patch.object(stages, "_zap", lambda run, net, base, outdir, active, session=None, send_auth=True:
+                              ("ok", {"base": base, "net": net, "active": active, "send_auth": send_auth,
+                                      "outdir": outdir.name}, [], "zap")),
         ]
         for p in self.patches:
             p.start()
@@ -975,6 +1010,22 @@ class RuntimeTest(unittest.TestCase):
         _, m, _, _ = stages.dast_production(run)
         self.assertEqual((m["net"], m["base"]), ("gmshield-app", "http://gmshield-api:80"))
 
+    def test_the_public_scan_goes_out_through_outbound_signed_out_and_without_the_server_s_header(self):
+        run = self.run_for('[service]\nport = 3000\n[dast]\npublic_url = "https://gmshield.app"\n'
+                           '[deploy]\nnetworks = ["gmshield-edge", "gmshield-app"]\n')
+        run.deployed = True
+        outcome, m, _, _ = stages.dast_public(run)
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(m, {"base": "https://gmshield.app", "net": "gmshield-outbound", "active": False,
+                             "send_auth": False, "outdir": "dast-public"})
+
+    def test_no_public_scan_without_an_address_or_a_deploy(self):
+        run = self.run_for('[service]\nport = 3000\n')
+        run.deployed = True
+        self.assertEqual(stages.dast_public(run)[0], "skipped")
+        run = self.run_for('[service]\nport = 3000\n[dast]\npublic_url = "https://gmshield.app"\n')
+        self.assertEqual(stages.dast_public(run)[0], "skipped")
+
     # -- staging
     STAGING = ('[service]\nport = 80\n[staging]\nservices = ["postgres", "redis"]\n'
                '[[staging.companions]]\ntarget = "stand-in-backend"\nalias = "stand-in-backend"\n')
@@ -1116,18 +1167,23 @@ class FlowTest(unittest.TestCase):
 
 class MainFlowTest(unittest.TestCase):
     """The kept previous container: discarded once the release stands, restored after a failed DAST."""
-    def flow(self, dast_status: str, rollback_on_fail: bool = True):
+    def flow(self, dast_status: str, rollback_on_fail: bool = True, public: tuple[str, str] = ("passed", "ok"),
+             public_rollback: bool = True):
         calls = []
         run = types.SimpleNamespace(
             records=[], notes=[], deployed=False, contract=types.SimpleNamespace(has_dockerfile=True, self_update=False),
             repo=types.SimpleNamespace(name="GMshield-x"), dir=Path("/nonexistent"),
             s=types.SimpleNamespace(state_dir=Path("/nonexistent"),
-                                    gates={"dast_main": {"rollback_on_fail": rollback_on_fail}}))
+                                    gates={"dast_main": {"rollback_on_fail": rollback_on_fail},
+                                           "dast_public": {"rollback_on_fail": public_rollback}}))
+        self.run = run
 
         def execute(run, key, title, gate, fn, *a):
             if key == "deploy":
                 run.deployed = True
-            r = stages.Record(key, title, gate, status=dast_status if key == "dast_prod" else "passed")
+            calls.append(key) if key == "dast_public" else None
+            status, outcome = {"dast_prod": (dast_status, "ok"), "dast_public": public}.get(key, ("passed", "ok"))
+            r = stages.Record(key, title, gate, status=status, outcome=outcome)
             run.records.append(r)
             return [r]
         with mock.patch.object(pipeline, "_read", lambda *a: {}), \
@@ -1139,13 +1195,29 @@ class MainFlowTest(unittest.TestCase):
         return calls
 
     def test_passed_dast_discards_the_previous_container(self):
-        self.assertEqual(self.flow("passed"), ["discard"])
+        self.assertEqual(self.flow("passed"), ["dast_public", "discard"])
 
     def test_failed_dast_restores_it(self):
         self.assertEqual(self.flow("failed"), ["rollback"])
 
     def test_failed_dast_without_rollback_discards_it(self):
-        self.assertEqual(self.flow("failed", rollback_on_fail=False), ["discard"])
+        self.assertEqual(self.flow("failed", rollback_on_fail=False), ["dast_public", "discard"])
+
+    def test_a_skipped_public_scan_keeps_the_new_version(self):
+        self.assertEqual(self.flow("passed", public=("skipped", "skipped")), ["dast_public", "discard"])
+
+    def test_findings_on_the_public_address_restore_the_previous_container(self):
+        self.assertEqual(self.flow("passed", public=("failed", "ok")), ["dast_public", "rollback"])
+        self.assertIn("public address failed", " ".join(self.run.notes))
+
+    def test_findings_on_the_public_address_without_rollback_keep_the_new_version(self):
+        self.assertEqual(self.flow("passed", public=("failed", "ok"), public_rollback=False),
+                         ["dast_public", "discard"])
+
+    def test_a_public_scan_that_could_not_run_keeps_the_new_version_and_fails_the_run(self):
+        self.assertEqual(self.flow("passed", public=("failed", "error")), ["dast_public", "discard"])
+        self.assertIn("could not be scanned", " ".join(self.run.notes))
+        self.assertFalse(pipeline._passed(self.run))
 
 
 class FakeHost:
