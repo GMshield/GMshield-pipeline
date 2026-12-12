@@ -19,6 +19,8 @@ from .config import RUNNER_DIR, Contract, ContractError, Repo, Settings, default
 from .dockerops import Docker, capture, cleanup_label, inspect, prune_images, sh
 
 TITLES = {"sca": "SCA & SBOM (Trivy)", "iac": "IaC misconfiguration (Trivy)"}
+HOTFIX = "hotfix"                  # the flow of a hotfix branch, and the name of its artifacts folder
+REQUIRED_CONTEXT = "gmshield-ci/develop"   # the status GitHub requires on a pull request into main
 # The new version's unit tests, before the runner updates itself. On 2026-12-05 the suite passed 300 s on
 # roberto-server (4 CPUs) and the runner kept its old version; the slow modules now run their tests side by
 # side (tests/parallel.py) and take about half of this.
@@ -38,8 +40,9 @@ def log(msg: str) -> None:
 
 class Run:
     def __init__(self, s: Settings, repo: Repo, branch: str, sha: str, mirror: Path, mode: str,
-                 old: str | None = None, push: list[str] | None = None):
+                 old: str | None = None, push: list[str] | None = None, ref: str | None = None):
         self.s, self.repo, self.branch, self.sha, self.mirror = s, repo, branch, sha, mirror
+        self.ref = ref or branch              # the git branch: differs from `branch` in the hotfix flow only
         self.mode, self.old, self.push = mode, old, push or [sha]
         self.short = sha[:8]
         self.started = now()
@@ -83,7 +86,7 @@ class Run:
         return self.repo.url.startswith("https://github.com/")
 
     def log(self, msg: str) -> None:
-        line = f"{now():%H:%M:%S}Z [{self.repo.name}/{self.branch}@{self.short}] {msg}"
+        line = f"{now():%H:%M:%S}Z [{self.repo.name}/{self.ref}@{self.short}] {msg}"
         print(line, flush=True)
         with open(self.dir / "pipeline.log", "a") as fh:
             fh.write(line + "\n")
@@ -186,6 +189,52 @@ def develop_flow(run: Run) -> None:
         run.notes.append("Quality gate passed: this exact code may now be merged to main.")
 
 
+def _cut_from_main(run: Run):
+    main = gitops.head(run.mirror, "main")
+    if main and gitops.is_ancestor(run.mirror, main, run.sha):
+        run.log_opts = f"{main}..{run.sha}"
+        return "ok", {"main": main}, [], f"holds main's head {main[:8]}"
+    why = (f"{run.ref} does not hold main's head{f' {main[:8]}' if main else ''}: cut the hotfix from main, "
+           "or merge main into it, then push again")
+    return "error", {"error": why}, [], why
+
+
+def hotfix_flow(run: Run) -> None:
+    """hotfix/*: an urgent fix cut from main, on its way to main without passing develop. Fewer checks than develop:
+    the branch must hold main's head, then unit tests + secrets + SAST + SCA/IaC. No SonarQube, staging image, active
+    DAST, NFR-1, end-to-end or SM-1: those run on develop when the sync pull request brings the fix there. A pass
+    records the tree as promotable, so the main run that follows the merge deploys it (rebuilt and scanned image,
+    health check, passive DAST and rollback, as for any release)."""
+    [base] = stages.execute(run, "hotfix_base", "Hotfix base (cut from main)", None, _cut_from_main)
+    if base.status == "passed":
+        _source_checks(run, with_tests=True)
+    run.result = "passed" if _passed(run) else "failed"
+    if run.result == "passed":
+        promos = _read(run.s.state_dir / "promotions.json", {})
+        promos.setdefault(run.repo.name, {})[run.tree] = {"sha": run.sha, "run": run.id, "at": now().isoformat(),
+                                                          "hotfix": run.ref}
+        _write(run.s.state_dir / "promotions.json", promos)
+        run.notes.append(f"Hotfix checks passed ({run.ref}): this exact code may now be merged to main. It skipped "
+                         "SonarQube, the active DAST, NFR-1, the end-to-end test and SM-1, which run on develop "
+                         "once the sync pull request is merged there.")
+
+
+def _sync_develop(run: Run) -> None:
+    """After a release: when develop lacks main's head (a merge commit, a hotfix), open the sync pull request."""
+    if not (run.s.sync_after_release and run.on_github):
+        return
+    develop = gitops.head(run.mirror, "develop")
+    if not develop or gitops.is_ancestor(run.mirror, run.sha, develop):
+        return
+    try:
+        opened, what = github.open_sync(run.s.org, run.repo.name, run.sha, run.release_tag or run.short)
+    except Exception as e:                    # never fails a release
+        opened, what = False, f"failed ({type(e).__name__})"
+    run.log(f"sync into develop: {what}")
+    run.notes.append(f"Sync into develop: {what}." + ("" if opened else " develop does not have this release's "
+                                                      "commit yet."))
+
+
 def main_flow(run: Run) -> None:
     """main: promotion check, rebuild + image gate, publish, deploy, passive DAST, rollback or release."""
     run.promotions = _read(run.s.state_dir / "promotions.json", {})
@@ -216,7 +265,9 @@ def main_flow(run: Run) -> None:
     run.result = "passed" if _passed(run) else "failed"
     if run.result == "passed":
         stages.mark_prod(run)
-        stages.execute(run, "release", "Release", None, _release)
+        [rel] = stages.execute(run, "release", "Release", None, _release)
+        if rel.status == "passed":
+            _sync_develop(run)
 
 
 def _public_scan(run: Run) -> None:
@@ -318,11 +369,12 @@ def _release(run: Run):
 
 
 def execute_run(s: Settings, repo: Repo, branch: str, sha: str, mirror: Path, mode: str = "full",
-                old: str | None = None, push: list[str] | None = None) -> Run:
-    run = Run(s, repo, branch, sha, mirror, mode, old, push)
+                old: str | None = None, push: list[str] | None = None, ref: str | None = None) -> Run:
+    run = Run(s, repo, branch, sha, mirror, mode, old, push, ref)
     t0 = time.monotonic()
     run.log(f"run {run.id} started ({mode})")
-    context = f"gmshield-ci/{branch}"
+    # A hotfix reports under the context a pull request into main requires: its pass is what allows that merge.
+    context = REQUIRED_CONTEXT if branch == HOTFIX else f"gmshield-ci/{branch}"
     report_status = mode == "full" and run.on_github
     if report_status:
         github.status(s.org, repo.name, sha, "pending", context, f"roberto-server pipeline running ({run.id})")
@@ -337,6 +389,8 @@ def execute_run(s: Settings, repo: Repo, branch: str, sha: str, mirror: Path, mo
             redeploy_flow(run)
         elif branch == "main":
             main_flow(run)
+        elif branch == HOTFIX:
+            hotfix_flow(run)
         else:
             develop_flow(run)
     except Exception:
@@ -362,7 +416,8 @@ def execute_run(s: Settings, repo: Repo, branch: str, sha: str, mirror: Path, mo
     if report_status:
         state = {"passed": "success", "blocked": "failure"}.get(run.result, "failure")
         blockers = [r.title for r in run.records if r.status == "failed"]
-        desc = f"{run.result.upper()} on roberto-server" + (f": {', '.join(blockers)}" if blockers else "")
+        what = "HOTFIX checks (reduced) " if branch == HOTFIX else ""
+        desc = f"{what}{run.result.upper()} on roberto-server" + (f": {', '.join(blockers)}" if blockers else "")
         if warned and not blockers:
             desc += f" ({warned} warning{'s' if warned != 1 else ''}, see the run summary)"
         github.status(s.org, repo.name, sha, state, context, desc[:140])
@@ -383,6 +438,33 @@ def process(s: Settings, repo: Repo, branch: str, mirror: Path, last: str | None
     return execute_run(s, repo, branch, sha, mirror, "full", old=last)
 
 
+def hotfix_refs(s: Settings, mirror: Path, seen: dict) -> list[tuple[str, str]]:
+    """(branch, head) of each hotfix branch the poll must run: its head is new to `seen` and main does not hold it
+    yet (a branch just created at main, or already merged, has nothing to check). At most `max_hotfix_branches`."""
+    if not s.hotfix_prefix:
+        return []
+    main = gitops.head(mirror, "main")
+    out = []
+    for ref in gitops.branches(mirror, s.hotfix_prefix):
+        sha = gitops.head(mirror, ref)
+        if not sha or seen.get(ref) == sha:
+            continue
+        if main and gitops.is_ancestor(mirror, sha, main):
+            continue
+        out.append((ref, sha))
+    return out[:s.limit("max_hotfix_branches", 5)]
+
+
+def _record_hotfix(state: dict, state_file: Path, run: Run, live: list[str]) -> None:
+    """One entry per repo: the last hotfix run, and the head already run of every hotfix branch still there."""
+    entry = state.setdefault(run.repo.name, {}).get(HOTFIX) or {}
+    refs = {r: c for r, c in (entry.get("refs") or {}).items() if r in live}
+    refs[run.ref] = run.sha
+    state[run.repo.name][HOTFIX] = {"sha": run.sha, "run": run.id, "result": run.result, "at": now().isoformat(),
+                                    "ref": run.ref, "refs": refs}
+    _write(state_file, state)
+
+
 def poll(s: Settings) -> int:
     with single_instance(s) as ok:
         if not ok:
@@ -399,6 +481,11 @@ def poll(s: Settings) -> int:
                 except gitops.GitError as e:
                     log(f"{repo.name}: cannot sync mirror: {e}")
                     continue
+                seen = ((state.get(repo.name) or {}).get(HOTFIX) or {}).get("refs") or {}
+                for ref, sha in hotfix_refs(s, mirror, seen):      # first: a hotfix does not wait for develop
+                    log(f"{repo.name}/{ref}: hotfix {sha[:8]}")
+                    run = execute_run(s, repo, HOTFIX, sha, mirror, "full", ref=ref)
+                    _record_hotfix(state, state_file, run, gitops.branches(mirror, s.hotfix_prefix))
                 for branch in s.branches:
                     sha = gitops.head(mirror, branch)
                     last = state.get(repo.name, {}).get(branch, {}).get("sha")
@@ -442,9 +529,14 @@ def manual_run(s: Settings, repo_name: str, branch: str, sha: str | None = None)
             if not target:
                 log(f"{repo.name} has no branch {branch}")
                 return 2
+            state_file = s.state_dir / "state.json"
+            if s.hotfix_prefix and branch.startswith(s.hotfix_prefix):
+                run = execute_run(s, repo, HOTFIX, target, mirror, "full", ref=branch)
+                if target == head:
+                    _record_hotfix(_read(state_file, {}), state_file, run, gitops.branches(mirror, s.hotfix_prefix))
+                return 0 if run.result == "passed" else 1
             run = execute_run(s, repo, branch, target, mirror, "full")
             if target == head:                # the re-run result becomes the branch's current result
-                state_file = s.state_dir / "state.json"
                 _record(_read(state_file, {}), state_file, run)
             return 0 if run.result == "passed" else 1
         finally:

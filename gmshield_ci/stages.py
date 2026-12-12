@@ -973,7 +973,8 @@ def dast_public(run: "Run"):
 def promotion(run: "Run"):
     rec = run.promotions.get(run.repo.name, {}).get(run.tree)
     if rec:
-        return "ok", {"promoted": True, **rec}, [], f"same code passed develop in run {rec['run']}"
+        where = f"the hotfix checks ({rec['hotfix']})" if rec.get("hotfix") else "develop"
+        return "ok", {"promoted": True, **rec}, [], f"same code passed {where} in run {rec['run']}"
     return "ok", {"promoted": False}, [], "this exact code has not passed the develop quality gate"
 
 

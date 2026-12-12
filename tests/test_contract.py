@@ -1190,7 +1190,8 @@ class MainFlowTest(unittest.TestCase):
                 mock.patch.object(pipeline.stages, "execute", execute), \
                 mock.patch.object(pipeline.stages, "rollback", lambda run, log: calls.append("rollback") or "rolled"), \
                 mock.patch.object(pipeline.stages, "discard_previous", lambda run: calls.append("discard")), \
-                mock.patch.object(pipeline.stages, "mark_prod", lambda run: None):
+                mock.patch.object(pipeline.stages, "mark_prod", lambda run: None), \
+                mock.patch.object(pipeline, "_sync_develop", lambda run: None):   # tests/test_hotfix.py covers it
             pipeline.main_flow(run)
         return calls
 

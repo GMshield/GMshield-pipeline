@@ -85,8 +85,9 @@ poll (at most hourly) when the volume has less than 15% free.
 | Run folders | older than 30 days | the newest 20 per repo and branch, `latest`, the run in `state/state.json`, runs a release links to, `history.jsonl` |
 
 The local mirrors in `~/gmshield-ci/mirrors/` are force-synced on every poll, so their `develop`
-and `main` always equal GitHub's. Only `develop` and `main` are ever built; pull requests and forks
-are not, so no outside code runs on the server.
+and `main` always equal GitHub's. Only `develop`, `main` and `hotfix/*` branches
+([hotfix.md](hotfix.md)) are ever built; pull requests and forks are not, so no outside code runs on
+the server.
 
 ## When something fails
 

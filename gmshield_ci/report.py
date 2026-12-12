@@ -33,7 +33,7 @@ def _warned(result: str, count: int) -> str:
 
 def write_run(run: "Run") -> None:
     data = {
-        "repo": run.repo.name, "branch": run.branch, "run": run.id, "mode": run.mode, "result": run.result,
+        "repo": run.repo.name, "branch": run.branch, "ref": getattr(run, "ref", run.branch), "run": run.id, "mode": run.mode, "result": run.result,
         "sha": run.sha, "tree": run.tree, "commit": run.commit, "started": run.started.isoformat(),
         "seconds": getattr(run, "seconds", 0), "host": socket.gethostname(),
         "release": run.release_tag, "notes": run.notes, "rolled_back": run.rolled_back,
@@ -65,7 +65,7 @@ def _markdown(run: "Run", d: dict) -> str:
     verdict = _warned(verdict, len(warnings))
     if run.mode == "redeploy":
         verdict = f"REDEPLOY {verdict}"
-    lines = [f"# {run.repo.name} · {run.branch} · `{run.short}` · {verdict}", "",
+    lines = [f"# {run.repo.name} · {getattr(run, 'ref', run.branch)} · `{run.short}` · {verdict}", "",
              "| | |", "|---|---|",
              f"| Commit | `{run.sha}` {c.get('subject', '')} ({c.get('author', '')}, {c.get('date', '')}) |",
              f"| Run | {run.id} · {run.mode} · {_dur(d['seconds'])} · {d['host']} |"]

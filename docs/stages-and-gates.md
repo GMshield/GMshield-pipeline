@@ -91,9 +91,11 @@ is honoured.
 ## GitHub integration
 
 With the token in `~/.config/gmshield/github_token` (fine-grained, GMshield repositories, Commit
-statuses and Contents read/write), every full run posts a commit status (`gmshield-ci/develop` or
+statuses and Contents read/write, and Pull requests read/write for the sync pull request of
+[hotfix.md](hotfix.md)), every full run posts a commit status (`gmshield-ci/develop` or
 `gmshield-ci/main`), and every passed `main` run creates a GitHub release. The `main via pull
 request` ruleset requires `gmshield-ci/develop` to be green, so GitHub itself refuses to merge code
-the pipeline rejected. Without the token everything else still works.
+the pipeline rejected. A hotfix run posts its verdict under that same context on the hotfix
+branch's head ([hotfix.md](hotfix.md)). Without the token everything else still works.
 
-Pull requests into `develop` get one quick check on GitHub Actions (this repository's is [`.github/workflows/pr-checks.yml`](../.github/workflows/pr-checks.yml)): Gitleaks, the same pinned image as the pipeline, on the pull request's commits. It gives GitHub a fast check to require together with "branch must be up to date"; everything else runs on roberto-server after the merge. Only `develop` and `main` are ever built there, so no outside code runs on the server.
+Pull requests into `develop` get one quick check on GitHub Actions (this repository's is [`.github/workflows/pr-checks.yml`](../.github/workflows/pr-checks.yml)): Gitleaks, the same pinned image as the pipeline, on the pull request's commits. It gives GitHub a fast check to require together with "branch must be up to date"; everything else runs on roberto-server after the merge. Only `develop`, `main` and `hotfix/*` branches are ever built there, never a pull request or a fork, so no outside code runs on the server.

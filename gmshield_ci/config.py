@@ -39,6 +39,8 @@ class Settings:
     limits: dict
     gates: dict
     housekeeping: dict = field(default_factory=dict)   # tools.toml [housekeeping]
+    hotfix_prefix: str = "hotfix/"                     # repos.toml: branches run by the hotfix flow ("" turns it off)
+    sync_after_release: bool = True                    # repos.toml: open the sync pull request into develop
 
     @property
     def mirrors(self) -> Path: return self.home / "mirrors"
@@ -85,6 +87,8 @@ def load_settings() -> Settings:
         repos=repos, images=tools["images"],
         semgrep_rulesets=tools.get("semgrep", {}).get("rulesets", ["p/default"]),
         limits=tools.get("limits", {}), gates=gates, housekeeping=tools.get("housekeeping", {}),
+        hotfix_prefix=str(cfg.get("hotfix_prefix", "hotfix/")),
+        sync_after_release=bool(cfg.get("sync_after_release", True)),
     )
 
 
