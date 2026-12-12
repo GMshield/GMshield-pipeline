@@ -292,7 +292,7 @@ cmd_check() {
     if [ -z "$end" ]; then echo "WARNING: $f is not a readable certificate"; warned=1; continue; fi
     if ! openssl x509 -in "$f" -noout -checkend $((WARN_DAYS * 86400)) >/dev/null 2>&1; then
       if [ "$f" = "$CA_DIR/ca.crt" ]; then
-        echo "WARNING: the authority $f expires on $end (within $WARN_DAYS days): a new authority is needed: bash ~/gmshield-ci/runner/deploy/certs.sh authority-new (README, \"The private authority (part C)\")"
+        echo "WARNING: the authority $f expires on $end (within $WARN_DAYS days): a new authority is needed: bash ~/gmshield-ci/runner/deploy/certs.sh authority-new (docs/certificates.md, \"The private authority\")"
       else
         echo "WARNING: $f expires on $end (within $WARN_DAYS days): run deploy/certs.sh issue --renew, then deploy/stack.sh up"
       fi
@@ -401,7 +401,7 @@ cmd_authority_new() {
   for svc in "${APPS[@]}"; do app_leaf_ok "$svc" && ca_copied "$svc" || die "$CERTS/$svc does not chain to the new authority: run $NEW again"; done
   for svc in "${CLIENTS[@]}"; do ca_copied "$svc" || die "$CERTS/$svc/ca.crt is not the new authority's: run $NEW again"; done
   echo "    every leaf and ca.crt copy is from the new authority, valid until $(openssl x509 -in "$CA_DIR/ca.crt" -noout -enddate | cut -d= -f2)"
-  echo "NEXT, steps 3 to 8 of README.md, \"The private authority (part C)\", one after another, at once. From step 3 until"
+  echo "NEXT, steps 3 to 8 of docs/certificates.md, \"The private authority\", one after another, at once. From step 3 until"
   echo "each app's redeploy, that app is refused (the data services and the backend present the new leaves):"
   echo "    3. bash $RUNNER/deploy/stack.sh up"
   echo "    4. (cd $RUNNER && python3 -m gmshield_ci redeploy backend), then redeploy worker, then redeploy frontend"

@@ -465,7 +465,7 @@ class CertsTest(unittest.TestCase):
         self.assertNotIn("PRIVATE KEY", res.stdout + res.stderr)
         steps = [l.strip() for l in res.stdout.splitlines() if l.startswith("    ") and l.strip()[:2] in
                  {f"{n}." for n in range(1, 9)}]
-        self.assertEqual(steps[0], f"3. bash {REPO}/deploy/stack.sh up")          # the README's step numbers
+        self.assertEqual(steps[0], f"3. bash {REPO}/deploy/stack.sh up")          # the step numbers of docs/certificates.md
         for app in ("backend", "worker", "frontend"):
             self.assertIn(f"redeploy {app}", res.stdout)
         self.assertIn(f"bash {SCRIPT} authority-off", res.stdout)

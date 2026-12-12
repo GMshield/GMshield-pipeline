@@ -6,8 +6,8 @@ Run on roberto-server, in ~/gmshield-ci/runner, with an administrator's session:
 
 The backend (POST /api/v1/administration/sample-library) creates the reserved account and its system when missing,
 takes the file in as that account's upload, and accepts it and approves its proposals once it reaches review; the
-same file again stores nothing new ("already set up"). The file is never downloaded here: the README names the
-official URL. The backend's address and the frontend's service credential come from `docker inspect`, as `sm2`
+same file again stores nothing new ("already set up"). The file is never downloaded here: docs/product-tests.md names
+the official URL. The backend's address and the frontend's service credential come from `docker inspect`, as `sm2`
 resolves them (`sm2.resolve_target`), and the session as `sm2` keeps it (`sm2.Session`: renewed first, the file
 rewritten with mode 600). Standard output carries ids, a state and the file's size only; never the credential, the
 token or the file's content.
@@ -26,7 +26,7 @@ ROUTE = "/api/v1/administration/sample-library"
 MAX_BYTES = 90 * 1024 * 1024
 PDF_MAGIC = b"%PDF-"
 EXIT_DONE, EXIT_REFUSED, EXIT_STOPPED = 0, 1, 2
-# The official page of the SRD 5.2.1 (CC-BY-4.0); the README says where to download it from.
+# The official page of the SRD 5.2.1 (CC-BY-4.0); docs/product-tests.md says where to download it from.
 SRD_URL = "https://www.dndbeyond.com/srd"
 
 

@@ -31,7 +31,7 @@
 # them), written once with mode 600, never printed. A value already present is kept, even if it differs
 # from what this script would write: a plain run never changes a vault key, or what it protects is lost. The
 # master key is replaced only by `rotate vault-master-key` and `finish vault-master-key` (below); the index key
-# never is (README.md, "The vault's index key").
+# never is (docs/secrets.md, "The vault's index key").
 # Keep backend.env out of reach and intact; copy the vault keys off the server once (Story 10.6 part B:
 # INFRASTRUCTURE.md, "Key copy"), or a backup cannot be read.
 #
@@ -60,7 +60,7 @@
 # argument or an environment variable; it is never printed. Its line is replaced (or added), the file written whole
 # beside itself, flushed and renamed, as a rotation's. An empty value is refused and the file left as it was. Then
 # the printed steps: `redeploy` of the app that reads it, the check, and only then the old value revoked at the
-# provider (README.md, "Replacing secrets").
+# provider (docs/secrets.md, "Replacing secrets").
 # rotate vault-master-key (security report F6 part B) writes a new random master key (32 bytes in Base64) into
 # backend.env and moves the old one to GMSHIELD_VAULT_PREVIOUS_MASTER_KEY: the backend opens a data key under either,
 # and every start wraps the old ones again under the new key (its line vault.master_rewrapped). It is refused while
@@ -70,7 +70,7 @@
 # only when the running gmshield-backend holds both keys of backend.env (compared by digest) and its log since that
 # container started has vault.master_rewrapped with previousKey=true, left=0 and unreadable=0, and no
 # vault.master_key_mismatch; otherwise it names the condition that failed and changes nothing. Both write backend.env
-# as a rotation does, never print a key, never restart anything, and print the next steps (README.md, "The vault's
+# as a rotation does, never print a key, never restart anything, and print the next steps (docs/secrets.md, "The vault's
 # master key"). The old key must stay in the password manager 30 days: older backups hold data keys under it.
 # Never as root (its files would be closed to roberto), and never two runs at once: every run, plain, rotate, set or finish,
 # holds a lock on the secrets folder and a second one stops with "another run is in progress".
@@ -259,7 +259,7 @@ put_in_place() {   # put_in_place <name>: every staged copy over its file, one r
   STAGED=(); TARGETS=()
 }
 next_steps() {   # next_steps <name>: what makes the data service and the containers use the new value
-  # The words for what is down are the README's ("Replacing secrets", the table): keep the two alike.
+  # The words for what is down are those of docs/secrets.md ("Replacing secrets", the table): keep the two alike.
   local up="bash $RUNNER/deploy/stack.sh up" check="bash $RUNNER/tests/stack_check.sh" app="" first="" down=""
   local at_up="" n=1
   case $1 in
@@ -278,7 +278,7 @@ next_steps() {   # next_steps <name>: what makes the data service and the contai
     redis-probe) at_up="The site is down while up restarts the backend (Redis is created again). No app holds this one: Redis's own health check does." ;;
     *) die "no such credential" ;;
   esac
-  echo "NEXT, in this order and without a pause (README.md, \"Replacing secrets\"; for several rotations at once, its"
+  echo "NEXT, in this order and without a pause (docs/secrets.md, \"Replacing secrets\"; for several rotations at once, its"
   echo "\"Several at once\": these steps are for this rotation alone):"
   echo "    0. touch $CI_HOME/PAUSED"
   echo "       Pause CI first, and wait until \`systemctl is-active gmshield-ci\` says inactive."
@@ -401,12 +401,12 @@ set_value() {   # set_value <NAME>: a provider's new value, asked, into its env 
   else echo "    $name: replaced in $file"; fi
   unset new old
   echo "DONE: nothing secret was printed. The running $app still holds the old value."
-  echo "NEXT (README.md, \"Replacing secrets\"):"
+  echo "NEXT (docs/secrets.md, \"Replacing secrets\"):"
   echo "    1. (cd $RUNNER && python3 -m gmshield_ci redeploy $app)"
   if [ "$app" = backend ]; then echo "       The site is down while the backend is created again (until its health check passes)."
   else echo "       Questions and ingestion wait while the worker is created again."; fi
   echo "       A failed health check brings the old container back; \"try again\" means a pipeline run holds the lock."
-  echo "    2. Check that the new value works (the README's check for $name)."
+  echo "    2. Check that the new value works (the check for $name in docs/secrets.md, \"A provider's secret\")."
   echo "    3. Only then revoke the old value at the provider."
 }
 
@@ -517,7 +517,7 @@ rotate_master() {
   # this file's master key: else, once redeployed, it could open no data key.
   backend_started
   backend_holds "$MASTER" ||
-    die "$BACKEND_CONTAINER does not hold the $MASTER of $B: settle that first (README.md, \"The vault's master key\"); nothing was changed"
+    die "$BACKEND_CONTAINER does not hold the $MASTER of $B: settle that first (docs/secrets.md, \"The vault's master key\"); nothing was changed"
   start_line
   [ "$KIND" = line ] ||
     die "the log of $BACKEND_CONTAINER has no vault.master_rewrapped line since it started: its release cannot read a previous key (F6 part A, 2026-12-07), or its start is not complete; nothing was changed"
@@ -530,7 +530,7 @@ rotate_master() {
   echo "    $MASTER: replaced in $B"
   echo "    $PREVIOUS: holds the key it replaced, until finish"
   echo "DONE: nothing secret was printed. The running backend still holds the old master key alone."
-  echo "NEXT, the steps of README.md, \"The vault's master key\" (step 1, the CI pause, comes before this command:"
+  echo "NEXT, the steps of docs/secrets.md, \"The vault's master key\" (step 1, the CI pause, comes before this command:"
   echo "if $CI_HOME/PAUSED is not there yet, touch it now and wait until \`systemctl is-active gmshield-ci\` says inactive):"
   echo "    3. Store the new $MASTER in the password manager as a new entry, and keep the old key's entry"
   echo "       (INFRASTRUCTURE.md, \"Key copy\"). In your own SSH session, read it with"
@@ -556,7 +556,7 @@ finish_master() {
     die "$BACKEND_CONTAINER does not hold the $HELD_MISSING of $B: it was not created again since the rotation. Run $REDEPLOY_BACKEND first; nothing was changed"
   start_line
   [ "$MISMATCH" = 0 ] ||
-    die "the log of $BACKEND_CONTAINER has vault.master_key_mismatch: data keys open under neither key it holds. Keep both keys; README.md, \"The vault's master key\"; nothing was changed"
+    die "the log of $BACKEND_CONTAINER has vault.master_key_mismatch: data keys open under neither key it holds. Keep both keys; docs/secrets.md, \"The vault's master key\"; nothing was changed"
   if [ "$KIND" != line ]; then
     [ "$FAILED" = 0 ] ||
       die "the log of $BACKEND_CONTAINER has vault.master_rewrap_failed and no vault.master_rewrapped line: redeploy backend again; nothing was changed"
@@ -569,17 +569,17 @@ finish_master() {
   [ "$LEFT" = 0 ] ||
     die "the vault.master_rewrapped line of $BACKEND_CONTAINER says left=$LEFT: data keys are still under the old key; redeploy backend again; nothing was changed"
   [ "$UNREADABLE" = 0 ] ||
-    die "the vault.master_rewrapped line of $BACKEND_CONTAINER says unreadable=$UNREADABLE; README.md, \"The vault's master key\"; nothing was changed"
+    die "the vault.master_rewrapped line of $BACKEND_CONTAINER says unreadable=$UNREADABLE; docs/secrets.md, \"The vault's master key\"; nothing was changed"
   echo "    $BACKEND_CONTAINER holds both keys and its start left nothing under the old one (left=0, unreadable=0)"
   write_master "$(value "$B" "$MASTER")" ""
   echo "    $PREVIOUS: removed from $B"
   echo "DONE: nothing secret was printed. The running backend still holds the old key as its previous one."
-  echo "NEXT, the steps of README.md, \"The vault's master key\":"
+  echo "NEXT, the steps of docs/secrets.md, \"The vault's master key\":"
   echo "    6. $REDEPLOY_BACKEND"
   echo "       The site is down while the backend is created again. Then check its start line:"
   echo "       docker logs $BACKEND_CONTAINER 2>&1 | grep -F '\"vault.master_'"
   echo "       vault.master_rewrapped must say \"previousKey\":false, \"left\":0 and \"unreadable\":0, with no"
-  echo "       vault.master_key_mismatch line. If it does not, put the old key back as $PREVIOUS (the README's step 6"
+  echo "       vault.master_key_mismatch line. If it does not, put the old key back as $PREVIOUS (that section's step 6"
   echo "       says how, without showing it), redeploy, and run finish again once its checks pass."
   echo "    7. rm $CI_HOME/PAUSED"
   echo "    8. Keep the old key's entry in the password manager 30 days (until $(date -d '+30 days' +%F)), and delete it only"
