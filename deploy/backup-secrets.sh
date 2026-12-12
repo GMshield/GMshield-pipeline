@@ -6,7 +6,7 @@
 #                                              32 random bytes, generated once; this script never replaces it:
 #                                              without it no backup can be read. To replace it, run
 #                                              `python3 -m gmshield_ci backup-password begin`, then `finish`
-#                                              (README.md, "The backup password"): a key for the new password goes
+#                                              (docs/secrets.md, "The backup password"): a key for the new password goes
 #                                              into every repository before this file changes. Copy it off the
 #                                              server (INFRASTRUCTURE.md, "Key copy")
 #   GMSHIELD_BACKUP_OFFSITE_REPOSITORY         s3:<R2 S3 endpoint>/<bucket>/gmshield (asked: the endpoint, the bucket)

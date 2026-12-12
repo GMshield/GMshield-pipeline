@@ -118,7 +118,7 @@ finish() { echo; echo "$PASSES passed, $FAILS failed, $SKIPS skipped"; [ "$FAILS
 
 # The private authority's key is needed once a year, to renew the leaves: between renewals it lives in Dalton's
 # password manager only (deploy/certs.sh authority-off, authority-on). Old copies of an env file keep a second copy
-# of the vault keys and of replaced keys: compared with the live file, then deleted (README, "Secrets left behind").
+# of the vault keys and of replaced keys: compared with the live file, then deleted (docs/secrets.md, "Secrets left behind").
 # Names only. Every certificate row passes with the key away: `certs.sh issue` reruns with ca.crt alone.
 left_behind() {
   local found dir depth
@@ -145,7 +145,7 @@ left_behind() {
     if ! found=$(names "$dir" "${depth[@]}" \( -name '*.bak' -o -name '*.old' -o -name '*.orig' -o -name '*.save' -o -name '*~' \)); then
       fail "cannot read $dir for old copies of its files"
     elif [ -n "$found" ]; then
-      fail "old copies in $dir: $found (compare each with its live file, then delete it: README, \"Secrets left behind\")"
+      fail "old copies in $dir: $found (compare each with its live file, then delete it: docs/secrets.md, \"Secrets left behind\")"
     else pass "no old copy (*.bak, *.old, *.orig, *.save, *~) in $dir"; fi
   done
 }

@@ -53,7 +53,7 @@ SERVICES = ("backend", "frontend", "worker")
 LANGUAGES = ("en", "pt-BR")
 MAX_PHRASE_WORDS = 15
 BACKEND_PORT = 8443
-# The backend serves HTTPS only on the internal app network (L9 part B; no host port, README "Pipeline contract").
+# The backend serves HTTPS only on the internal app network (no host port; docs/certificates.md, "The backend serves HTTPS only").
 # The runner connects to the container's address there and verifies the leaf, which names the container, against
 # the private authority's certificate (certs/backend/ca.crt), as the frontend does: the URL holds the name.
 SCHEME = "https"

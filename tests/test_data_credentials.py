@@ -45,7 +45,7 @@ ROTATIONS = {
     "qdrant-key": ([(STACK_ENV, "QDRANT_API_KEY"), (WORKER, "GMSHIELD_QDRANT_API_KEY")], None,
                    ["stack.sh up", "stack_check.sh replaced", "redeploy worker)"]),
 }
-# What is down meanwhile, in the words the rotation prints and the README's table uses.
+# What is down meanwhile, in the words the rotation prints and the table of docs/secrets.md uses.
 DOWN = {
     "frontend-credential": ["the backend restarts, then refuses the frontend until it is created again"],
     "worker-credential": ["questions and ingestion fail until the worker is back: the backend refuses its calls"],
@@ -58,7 +58,7 @@ DOWN = {
     "qdrant-key": ["restarts the backend (Qdrant is created again)",
                    "indexing and search fail until the worker is back: Qdrant refuses it"],
 }
-README = " ".join((Path(__file__).resolve().parent.parent / "README.md").read_text().split())
+SECRETS_DOC = " ".join((Path(__file__).resolve().parent.parent / "docs" / "secrets.md").read_text().split())
 # Every program the script starts. A test that wraps them sees each command line the script ever built.
 TOOLS = ["openssl", "sha256sum", "sed", "tail", "install", "chmod", "dirname", "mktemp", "mv", "cat", "cut", "grep",
          "rm", "id", "flock", "sync", "python3", "date"]
@@ -534,7 +534,7 @@ class DataCredentialsTest(unittest.TestCase):
                 self.assertTrue(0 <= first < at[0] and last > at[-1], res.stdout)   # CI paused first, resumed last
                 for words in DOWN[name]:
                     self.assertIn(words, res.stdout)
-                    self.assertIn(words, README)                                   # one wording, in both places
+                    self.assertIn(words, SECRETS_DOC)                             # one wording, in both places
                 # No value, old or new, in the output or on any command line.
                 shown = res.stdout + res.stderr + log.read_text()
                 for secret in known | self.secrets():
@@ -979,9 +979,9 @@ class DataCredentialsTest(unittest.TestCase):
             self.assertIn("another run of this script is in progress", res.stderr)
         self.assertEqual(self.digests(), before)
 
-    def test_the_vault_master_key_steps_name_the_readme_section(self):
-        self.assertIn("### The vault's master key (F6 part B)", (REPO / "README.md").read_text())
-        self.assertIn("### The vault's index key", (REPO / "README.md").read_text())
+    def test_the_vault_master_key_steps_name_the_documented_section(self):
+        self.assertIn("### The vault's master key\n", (REPO / "docs" / "secrets.md").read_text())
+        self.assertIn("### The vault's index key\n", (REPO / "docs" / "secrets.md").read_text())
 
     # ---------- set <NAME> (security report F5 part B) ----------
 
