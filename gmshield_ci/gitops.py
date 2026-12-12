@@ -47,6 +47,12 @@ def head(mirror: Path, branch: str) -> str | None:
         return None
 
 
+def branches(mirror: Path, prefix: str) -> list[str]:
+    """Names of the mirror's branches under `prefix` (for example "hotfix/"), sorted."""
+    out = git("-C", str(mirror), "for-each-ref", "--format=%(refname:short)", f"refs/heads/{prefix}")
+    return sorted(b for b in out.splitlines() if b.startswith(prefix))
+
+
 def has_commit(mirror: Path, sha: str) -> bool:
     """Whether the mirror exists and holds that commit."""
     if not (mirror / "HEAD").exists():

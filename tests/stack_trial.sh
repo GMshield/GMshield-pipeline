@@ -7,8 +7,8 @@
 # against it, and with a backend image also starts that image the way the pipeline deploys it and waits
 # for its health over HTTPS (L9 part B: and nothing on 8080). It then runs tests/qdrant_owner_trial.sh (a
 # volume of its own). Everything it created is removed at the end, including the trial's own volumes.
-# Security report F5: it then replaces every credential of deploy/data-credentials.sh, as the README's "Replacing
-# secrets" does on the server (three alone, each with its own `stack.sh up`, then all of them at once), and shows
+# Security report F5: it then replaces every credential of deploy/data-credentials.sh, as "Replacing secrets"
+# (docs/secrets.md) does on the server (three alone, each with its own `stack.sh up`, then all of them at once), and shows
 # each old value refused and each new one accepted. Three stand-ins take
 # the apps' part (trial-gmshield-backend, -worker, -frontend): like an app's container, each keeps the env file it
 # was created with until it is created again, which is what `python3 -m gmshield_ci redeploy` does to an app.
@@ -146,7 +146,7 @@ old_probe=$(value "$GMSHIELD_STACK/.env" REDIS_PROBE_PASSWORD)
 olds=$(secrets_of)
 before=$(sha256sum "${FILES[@]}" "$GMSHIELD_STACK/redis-users.acl")
 
-# One rotation alone, as the README's table gives it: `stack.sh up` must apply it by itself, not only as part of
+# One rotation alone, as the table of docs/secrets.md gives it: `stack.sh up` must apply it by itself, not only as part of
 # the seven below. redis-worker changes nothing but redis-users.acl (Compose sees no change: the stamp of the last
 # `up` makes it create Redis again); db-password changes nothing but the role's password (no container replaced);
 # qdrant-key changes ~/stack/.env, which no `environment:` reads since security report F17 part C: the stamp sees
@@ -173,7 +173,7 @@ single db-password backend "no container was replaced: nothing to restart" ""
 single qdrant-key worker "secrets or start scripts changed: qdrant" trial-qdrant
 mids=$(secrets_of)
 
-# All seven at once, in the order of the README's "Several at once": every rotation, one `stack.sh up`, then the
+# All seven at once, in the order of "Several at once" (docs/secrets.md): every rotation, one `stack.sh up`, then the
 # backend, the worker and the frontend created again.
 for name in db-password redis-backend redis-worker redis-probe qdrant-key frontend-credential worker-credential; do
   run bash "$REPO/deploy/data-credentials.sh" rotate "$name"; row $? "rotate $name"

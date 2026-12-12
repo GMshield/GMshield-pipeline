@@ -71,6 +71,9 @@ def status() -> int:
             st = state.get(repo.name, {}).get(branch)
             print(f"{repo.name:<20} {branch:<8} " + (f"{st['result'].upper():<8} {st['sha'][:8]} {st['run']}"
                                                      if st else "not run yet"))
+        hf = state.get(repo.name, {}).get("hotfix")
+        if hf:
+            print(f"{repo.name:<20} {'hotfix':<8} {hf['result'].upper():<8} {hf['sha'][:8]} {hf['run']} ({hf.get('ref')})")
     return 0
 
 

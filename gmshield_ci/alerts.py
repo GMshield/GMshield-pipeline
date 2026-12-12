@@ -67,11 +67,16 @@ class Journal:
         return record
 
 
+# The file of GMshield-pipeline that holds each section a mail names.
+DOC_FILES = {"Backups and the restore test": "docs/backups.md", "Monitoring and alerts": "docs/monitoring.md"}
+
+
 class Alerts:
     """Mails an alert through the backend's Gmail sender to the address in backup.env. Never raises.
 
     `unit` and `doc` name, in the mail's last line, where the details are: the systemd unit's journal and the
-    pipeline README's section. `label` names the second line's value ("code: dump_failed", "part: postgres").
+    section of the pipeline's docs/ (`DOC_FILES` gives its file). `label` names the second line's value
+    ("code: dump_failed", "part: postgres").
     """
 
     def __init__(self, secrets_dir: Path, journal: Journal, smtp_factory=None, *,
@@ -96,8 +101,8 @@ class Alerts:
         msg["Subject"] = f"GMshield {event}: {code}"
         lines = [f"{event} on {socket.gethostname()} at {now_iso()}", f"{self.label}: {code}", ""]
         lines += [f"{k}: {v}" for k, v in fields.items()]
-        lines += ["", f"Details: journalctl -u {self.unit} on roberto-server (docs: GMshield-pipeline README, "
-                      f"\"{self.doc}\")."]
+        lines += ["", f"Details: journalctl -u {self.unit} on roberto-server (docs: GMshield-pipeline "
+                      f"{DOC_FILES.get(self.doc, 'README.md')}, \"{self.doc}\")."]
         msg.set_content("\n".join(lines) + "\n")
         try:
             with self.smtp_factory(MAIL_HOST, MAIL_PORT, timeout=SMTP_TIMEOUT) as smtp:

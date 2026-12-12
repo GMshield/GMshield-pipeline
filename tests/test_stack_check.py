@@ -535,10 +535,10 @@ class LeftBehindRowsTest(StackCheckCase):
         (self.stack / "redis-users.acl.bak").write_text("user\n")
         res, rows = self.check("left")
         self.assertEqual(rows[2], f"FAIL  old copies in {secrets}: backend.env.orig it's.old old/frontend.env.save "
-                                  "worker.env.bak (compare each with its live file, then delete it: README, "
+                                  "worker.env.bak (compare each with its live file, then delete it: docs/secrets.md, "
                                   "\"Secrets left behind\")")
         self.assertEqual(rows[3], f"FAIL  old copies in {self.stack}: .env~ redis-users.acl.bak (compare each with its "
-                                  "live file, then delete it: README, \"Secrets left behind\")")
+                                  "live file, then delete it: docs/secrets.md, \"Secrets left behind\")")
         self.assertEqual(res.returncode, 1)
 
     def test_a_folder_that_cannot_be_read_is_a_failure(self):
