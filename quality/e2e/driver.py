@@ -189,7 +189,8 @@ class Driver:
     def walk_guide(self, kind: str, steps, name: str) -> None:
         """One interactive guide of the first-run guidance, from its step's button to the end: the guide's card opens
         the list ("Open Systems") and then the form ("Open “New system”"), the driver names and creates the
-        item on the real form, and the card's "Finish" sends the browser back to the guidance."""
+        item on the real form, and the card's "Finish" ends the guide. A newer frontend stays on the created item's
+        page and shows a notification whose link leads back to the guidance; an older one goes back by itself."""
         m, page = self.m, self.page
         area = GUIDED_AREAS[kind]
         steps.get_by_role("button", name=m(f"firstRun.{kind}.show"), exact=True).click(timeout=self.ms())
@@ -201,6 +202,8 @@ class Driver:
         page.get_by_role("button", name=m(f"{area}.form.create"), exact=True).click(timeout=self.ms())
         # The created item's page ends the guide's own step; its last card is the one with "Finish".
         page.get_by_role("button", name=m("guides.finish"), exact=True).click(timeout=self.ms())
+        if m.has("guides.continueFirstRun"):
+            page.get_by_role("link", name=m("guides.continueFirstRun"), exact=True).first.click(timeout=self.ms())
         page.wait_for_url(re.compile(r"/questions(?:[?#].*)?$"), timeout=self.ms())
 
     def finish_guidance(self) -> None:
