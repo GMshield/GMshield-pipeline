@@ -8,7 +8,8 @@ machine. A systemd timer starts the Python package `gmshield_ci` once a minute; 
 and `main` branches of every GMshield repository, runs the checks in Docker containers, enforces the
 quality gates, reports the verdict to GitHub and deploys to production on the same machine. So the
 scanners, the staging copies and the reports stay on hardware the project owns, and no outside code
-runs there: only `develop` and `main` are ever built, never a pull request or a fork.
+runs there: only `develop`, `main` and `hotfix/*` branches of the GMshield repositories are ever
+built, never a pull request or a fork.
 
 GitHub Actions runs one thing only: a quick secret scan (Gitleaks) of each pull request into `develop`,
 so that GitHub has a fast check to require before a merge.
@@ -44,9 +45,12 @@ push to main ─────► only by pull request from develop, which GitHub 
   only, and one without an `[nfr1]` table skips NFR-1.
 - Earlier commits of a push with several commits each get a light run (secrets, SAST, dependencies).
 - For this repository, "deploy" means the runner updates itself, after the new code's unit tests pass.
+- An urgent fix can skip `develop`: a `hotfix/*` branch cut from `main` gets the source checks only
+  (unit tests, secrets, SAST, dependencies), and its pass allows the pull request into `main`.
+- After each release the pipeline opens the pull request that brings `main` back into `develop`.
 
 Each stage in detail: [docs/stages-and-gates.md](docs/stages-and-gates.md). The deploy and its rollback:
-[docs/deployment.md](docs/deployment.md).
+[docs/deployment.md](docs/deployment.md). The hotfix path and the sync: [docs/hotfix.md](docs/hotfix.md).
 
 ## Quality gates
 
@@ -166,6 +170,7 @@ suite fails or takes too long, the runner keeps its old version. More in
 | [docs/stages-and-gates.md](docs/stages-and-gates.md) | The flow of a `develop` and a `main` run stage by stage, the gates, SonarQube and its human review, what GitHub is told |
 | [docs/pipeline-contract.md](docs/pipeline-contract.md) | The `Dockerfile` stages and every option of `.gmshield/pipeline.toml`; signed-in scans, the log allowance, test mode |
 | [docs/deployment.md](docs/deployment.md) | Deploy and rollback on `main`; `redeploy`, which creates a container again without a release |
+| [docs/hotfix.md](docs/hotfix.md) | The hotfix path (a `hotfix/*` branch, fewer checks, straight into `main`) and the sync pull request the pipeline opens into `develop` after each release |
 | [docs/product-tests.md](docs/product-tests.md) | The end-to-end test, the SM-1 leak test, SM-1 and SM-2 with the real model, the sample library, NFR-1 |
 | [docs/operations.md](docs/operations.md) | Every command, artifacts and results, the dashboard, housekeeping, and where to look when something fails |
 | [docs/installation.md](docs/installation.md) | Setting up the runner, the first deploy of the data stack in order, the live-stack check, the pipeline's own tests |

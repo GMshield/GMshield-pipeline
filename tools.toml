@@ -50,6 +50,7 @@ startup = 180                  # time for a container to become healthy
 zap_active_minutes = 10        # active-scan budget inside ZAP
 zap_spider_minutes = 2
 max_intermediate_commits = 20  # earlier commits in one push get a light scan each
+max_hotfix_branches = 5        # hotfix branches run in one poll; the rest wait for the next
 keep_images_per_service = 3
 
 # Housekeeping (gmshield_ci/housekeeping.py): run by the poller once a day in the quiet window and once
