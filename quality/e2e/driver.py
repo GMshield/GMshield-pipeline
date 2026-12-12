@@ -232,11 +232,15 @@ class Driver:
         with page.expect_file_chooser(timeout=self.ms()) as chooser:
             dialog.get_by_role("button", name=m("upload.dialog.files.choose"), exact=True).click(timeout=self.ms())
         chooser.value.set_files(str(pdf))
-        english = dialog.get_by_role("radio", name=re.compile("^" + re.escape(m("upload.dialog.language.en.label"))))
+        # From 2026-12-12 the frontend does not ask for the file's language (it has no text for it); before, it did.
+        english = None
+        if m.has("upload.dialog.language.en.label"):
+            english = dialog.get_by_role(
+                "radio", name=re.compile("^" + re.escape(m("upload.dialog.language.en.label"))))
         send = dialog.get_by_role("button", name=m("upload.dialog.send"), exact=True)
         nxt = dialog.get_by_role("button", name=m("upload.dialog.next"), exact=True)
         for _ in range(8):
-            if english.count() > 0:
+            if english is not None and english.count() > 0:
                 english.check(timeout=self.ms())
             if send.count() > 0:
                 send.click(timeout=self.ms())

@@ -377,6 +377,70 @@ class DriverSignInAddressTest(unittest.TestCase):
         self.assertEqual(self.opened({"/sign-in": None}), ["/sign-in"])
 
 
+class DriverUploadLanguageTest(unittest.TestCase):
+    """The guided upload with and without the language question (gone from the frontend on 2026-12-12), up to its Send
+    button, with a stand-in page instead of a browser."""
+    class Sent(Exception):
+        pass
+
+    def walked(self, steps: int, language: bool) -> list[str]:
+        """What the driver does in a dialog of `steps` questions, whose last one is the language when `language`."""
+        mod, sent, done = load_driver(), self.Sent, []
+        dialog = {"title": "Add files", "files": {"choose": "Choose files"}, "next": "Next", "send": "Send"}
+        if language:
+            dialog["language"] = {"en": {"label": "English"}}
+        m = mod.Messages.__new__(mod.Messages)
+        m.data = {"shell": {"entries": {"addFile": "Add File"}}, "upload": {"dialog": dialog}}
+        at = {"step": 1}
+
+        class Item:
+            def __init__(self, name):
+                self.name = name
+                self.first = self
+
+            def count(self):
+                last = at["step"] == steps
+                return int({"Next": not last, "Send": last, "English": last and language}.get(self.name, True))
+
+            def is_visible(self, **_):
+                return True
+
+            def is_enabled(self, **_):
+                return True
+
+            def wait_for(self, **_):
+                pass
+
+            def check(self, **_):
+                done.append("check " + self.name)
+
+            def click(self, **_):
+                done.append(self.name)
+                at["step"] += self.name == "Next"
+                if self.name == "Send":
+                    raise sent
+
+            def get_by_role(self, _role, name, **_):
+                return Item(name if isinstance(name, str) else name.pattern.lstrip("^"))
+
+        class Page(Item):
+            @contextlib.contextmanager
+            def expect_file_chooser(self, **_):
+                yield type("Chooser", (), {"value": type("Value", (), {"set_files": lambda *_: None})()})()
+
+        d = mod.Driver({"base": "http://localhost:3000/", "pdf": "/in/book.pdf", "username": "u"}, Page("page"), m, None)
+        d.deadline = e2e.time.monotonic() + 60
+        with self.assertRaises(sent):
+            d.upload()
+        return done
+
+    def test_a_frontend_that_asks_the_language_gets_english(self):
+        self.assertEqual(self.walked(4, True), ["Add File", "Choose files", "Next", "Next", "Next", "check English", "Send"])
+
+    def test_a_frontend_that_does_not_ask_is_walked_to_send(self):
+        self.assertEqual(self.walked(3, False), ["Add File", "Choose files", "Next", "Next", "Send"])
+
+
 class DriverFirstRunTest(unittest.TestCase):
     """Frontend Story 10.5, with a stand-in page that plays the guidance from what the driver presses. With the
     guidance on screen, sign_in follows it (the system and the campaign with the suggested names) and accept ends it
